@@ -15,17 +15,23 @@ PanelWindow {
     signal imageFailed()
 
     screen: hostScreen
-    visible: shot !== null && hostScreen !== null && frozen.status === Image.Ready
+    // 冻结图就绪后锁住，不再跟着 Image.status 走：窗口一映射，里面的 Image 会重新加载，
+    // status 回到 Loading 又把窗口隐藏，形成「visible」绑定循环，浮层永远出不来。
+    property bool imageReady: false
+    onShotChanged: imageReady = false
+    visible: shot !== null && hostScreen !== null && imageReady
     color: "black"
     anchors.top: true
     anchors.left: true
     anchors.right: true
     anchors.bottom: true
     exclusionMode: ExclusionMode.Ignore
-    focusable: visible
+    // 焦点属性写成常量：绑在 visible 上时，Quickshell 改焦点会重建图层、回头再改 visible，形成绑定循环。
+    // 窗口只在冻结图就绪后才映射，未映射时独占键盘不起作用。
+    focusable: true
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.namespace: "xitu-capture"
-    WlrLayershell.keyboardFocus: visible ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
 
     function windowAt(x, y) {
         var windows = shot ? shot.windows : [];
@@ -56,8 +62,11 @@ PanelWindow {
             source: win.shot ? "file://" + win.shot.path.split("/").map(encodeURIComponent).join("/") : ""
             fillMode: Image.Stretch
             asynchronous: true
-            cache: false
-            onStatusChanged: if (status === Image.Error) win.imageFailed()
+            cache: true   // 同一张冻结图在窗口重建时直接取缓存，不再重新解码
+            onStatusChanged: {
+                if (status === Image.Ready) win.imageReady = true;
+                else if (status === Image.Error) win.imageFailed();
+            }
         }
 
         Item {
