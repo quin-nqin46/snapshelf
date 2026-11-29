@@ -96,6 +96,33 @@ def test_prepare_without_window_list_keeps_frozen_screen(helper, runtime, monkey
     assert list(runtime.iterdir()) == []
 
 
+def test_prepare_ignores_rounded_qt_pixel_ratio(helper, runtime, monkeypatch, capsys):
+    """Wayland 分数缩放 1.1 时 Qt 报 devicePixelRatio=2；按冻结图实际像素算缩放，不能判成屏幕不一致。"""
+    def freeze(path):
+        Image.new("RGB", (2560, 1440)).save(path)
+        return (2560, 1440)
+
+    monkeypatch.setattr(helper, "query_kwin_capture", lambda _: {"screen": "DP-8", "windows": []})
+    monkeypatch.setattr(helper, "freeze_spectacle", freeze)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert helper.main(["capture-prepare", "DP-8", "0", "0", "2327", "1309", "2"]) == 0
+    shot = json.loads(capsys.readouterr().out)
+    assert round(shot["scale"], 3) == 1.100 and round(shot["scaleY"], 3) == 1.100
+
+
+def test_prepare_rejects_frozen_image_from_other_screen(helper, runtime, monkeypatch, capsys):
+    def freeze(path):
+        Image.new("RGB", (1506, 942)).save(path)   # 冻成了另一块 16:10 的屏
+        return (1506, 942)
+
+    monkeypatch.setattr(helper, "query_kwin_capture", lambda _: {"screen": "DP-8", "windows": []})
+    monkeypatch.setattr(helper, "freeze_spectacle", freeze)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert helper.main(["capture-prepare", "DP-8", "0", "0", "2327", "1309", "2"]) != 0
+    assert capsys.readouterr().out == ""
+    assert list(runtime.iterdir()) == []
+
+
 def test_prepare_failed_spectacle_has_no_result_and_cleans_up(helper, runtime, monkeypatch, capsys):
     def run(command, **kwargs):
         Path(command[-1]).write_bytes(b"partial")

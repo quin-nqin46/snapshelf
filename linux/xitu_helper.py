@@ -1724,8 +1724,10 @@ def cmd_capture_prepare(screen, x, y, w, h, dpr):
                 except Exception as e:
                     log(f"KWin 窗口列表不可用：{e}")
                 pw, ph = image.result()
-            # 当前输出可能在快捷键触发后变化；分数缩放的逻辑尺寸允许像素取整误差。
-            if ((active and active != screen) or abs(pw - w * dpr) > 2 or abs(ph - h * dpr) > 2):
+            # 当前输出可能在快捷键触发后变化，所以核对屏名和长宽比。不用 dpr 比对像素：
+            # Wayland 分数缩放（如 1.1、1.25）时 Qt 报的 devicePixelRatio 是取整后的 2，
+            # 乘出来和冻结图对不上；裁剪用的缩放系数一律按冻结图实际像素 / 逻辑尺寸计算。
+            if (active and active != screen) or abs(pw / ph - w / h) > 0.01 * (w / h):
                 raise OSError("冻结图与目标屏幕不一致")
             shot = {"path": str(path), "screen": screen, "x": x, "y": y, "w": w, "h": h,
                     "scale": pw / w, "scaleY": ph / h, "windows": boxes}
