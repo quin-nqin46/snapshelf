@@ -65,6 +65,7 @@ ALLOWED = [
     r"No such file or directory.*\.config/quickshell",
     r"qt\.qpa\.wayland\.textinput",         # Qt 自己的输入法焦点提示
     r"I3SOCK is unset\. Trying \$SWAYSOCK",  # Quickshell.I3 在 Sway 上的正常提示（Sway 只设 SWAYSOCK）
+    r"Quickshell was built against Qt",       # Arch 的 quickshell 包落后于 Qt 小版本时的启动提示，与系图无关
 ]
 
 
