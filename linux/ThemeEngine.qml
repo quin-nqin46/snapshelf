@@ -4,7 +4,7 @@ import Quickshell.Io
 
 // 主题：内置 shared/themes/<id>.json（和 Windows 版共用），用户 ~/.local/share/Xitu/themes/<id>.json（同 id 用户优先）。
 // 颜色字面量在这里解析。"accent" 可以跟着一份外部 qml 里的 activeWorkspaceBackground，明暗看另一份
-// env 的 theme=（环境变量 XITU_ACCENT_QML / XITU_ACCENT_STATE）；两个都没设或读不到，用主题里的 accent（默认 #3D6FE0）。
+// env 的 theme=（环境变量 XITU_ACCENT_QML / XITU_ACCENT_STATE）。KDE 上没有外部覆盖时跟随系统强调色。
 // "accent-strong" 用同一色相，饱和度不低于 0.65，HSL 亮度高于 0.52 时压到 0.52。
 Item {
     id: engine
@@ -83,7 +83,10 @@ Item {
         outlineVariant: "#434850"
     })
     property var scheme: ({})
-    // 抽屉界面一律跟随 Caelestia 配色（由 shell.qml 按 uiMode 设置），不看当前绳子主题
+    property var kdeScheme: ({})
+    property bool followKde: false
+    readonly property bool hasKdePalette: followKde && !!kdeScheme.surface && !!kdeScheme.onSurface
+    // 独立抽屉和 Caelestia 嵌入的抽屉共用系统配色。
     property bool followCaelestia: false
     onFollowCaelestiaChanged: if (specReady) applyDrawer()
     property bool schemeReady: false
@@ -95,6 +98,42 @@ Item {
     property color drawerPrimary: "#3D6FE0"
     property color drawerOutline: Qt.rgba(30 / 255, 40 / 255, 70 / 255, 0.20)
 
+    readonly property bool galleryFollowsSystem: schemeReady || hasKdePalette
+    readonly property color gallerySurface: galleryFollowsSystem ? schemeColor("surface") : galleryBg
+    readonly property color galleryFrame: galleryFollowsSystem ? schemeColor("viewSurface") : "white"
+    readonly property color galleryBadge: galleryFollowsSystem
+        ? schemeColor("surfaceContainer")
+        : Qt.rgba(1, 1, 1, 200 / 255)
+    readonly property color galleryFg: galleryFollowsSystem ? schemeColor("onSurface") : "#2E3440"
+    readonly property color galleryFgDim: galleryFollowsSystem ? schemeColor("onSurfaceVariant") : "#8A8478"
+    readonly property color galleryFgDisabled: galleryFollowsSystem
+        ? Qt.rgba(galleryFg.r, galleryFg.g, galleryFg.b, 0.38) : "#B0AAA0"
+    readonly property color galleryHoverSource: !schemeReady && hasKdePalette && kdeScheme.hover ? kdeScheme.hover : galleryAccent
+    readonly property color galleryHover: galleryFollowsSystem
+        ? Qt.rgba(galleryHoverSource.r, galleryHoverSource.g, galleryHoverSource.b, 0.12) : "#EFDCD6"
+    readonly property color gallerySelected: galleryFollowsSystem
+        ? Qt.rgba(galleryAccent.r, galleryAccent.g, galleryAccent.b, 0.24) : "#EFDCD6"
+    readonly property color galleryOutline: galleryFollowsSystem ? schemeColor("outlineVariant")
+        : Qt.rgba(30 / 255, 40 / 255, 70 / 255, 0.12)
+    readonly property color galleryDivider: galleryFollowsSystem ? galleryOutline : "#E3DAC8"
+    readonly property color galleryCountBg: galleryFollowsSystem ? schemeColor("surfaceContainerHigh") : "#F0E9DC"
+    readonly property color galleryPlaceholder: galleryFollowsSystem ? schemeColor("viewAlternate") : "#E8E0D4"
+    readonly property color galleryAccent: galleryFollowsSystem ? schemeColor("primary") : clipColor
+    readonly property color galleryDanger: galleryFollowsSystem ? schemeColor("error") : clipColor
+    // 设置的纸面底色固定，控件的备用颜色保留原来的各个状态。
+    readonly property color gallerySettingsSurface: galleryFollowsSystem ? gallerySurface : "#F6F1E7"
+    readonly property color galleryControlOutline: galleryFollowsSystem ? schemeColor("outline") : "#D9D0C1"
+    readonly property color galleryInputBg: galleryFrame
+    readonly property color galleryInputFg: galleryFollowsSystem ? schemeColor("onView") : galleryFg
+    readonly property color galleryButtonBg: galleryFollowsSystem ? schemeColor("surfaceContainer") : "white"
+    readonly property color galleryButtonFg: galleryFollowsSystem ? schemeColor("onButton") : galleryFg
+    readonly property color galleryButtonHover: galleryFollowsSystem ? Qt.tint(galleryButtonBg, galleryHover) : "#F1EADF"
+    readonly property color galleryButtonPressed: galleryFollowsSystem ? Qt.tint(galleryButtonBg, gallerySelected) : "#E4DACA"
+    readonly property color galleryButtonDisabled: galleryFollowsSystem ? galleryButtonBg : "#EEE8DC"
+    readonly property color galleryButtonFgDisabled: galleryFollowsSystem ? galleryFgDisabled : galleryFgDim
+    readonly property color gallerySelectionBg: galleryFollowsSystem ? schemeColor("selection") : galleryAccent
+    readonly property color gallerySelectionFg: galleryFollowsSystem ? schemeColor("onSelection") : galleryFg
+
     property string themeLines: "polaroid-blue 主题蓝绳 + 拍立得\nred-rope 红绳\ngraphite 石墨细线\nlinen 柔和麻绳"
     property var queue: []
     property bool busy: false
@@ -103,6 +142,8 @@ Item {
         var e = Quickshell.env("XDG_STATE_HOME");
         return (e && e !== "") ? e : (home + "/.local/state");
     }
+
+    readonly property string configDir: Quickshell.env("XDG_CONFIG_HOME") || home + "/.config"
 
     // accent 外部来源：环境变量非空才读对应文件；为空时不拼任何默认路径，按「读不到」处理。
     readonly property string accentQmlPath: {
@@ -238,30 +279,99 @@ Item {
     }
 
     function schemeColor(key) {
-        if (schemeReady && scheme[key])
-            return paint("#" + scheme[key]);
-        return paint(schemeDefaults[key] || "transparent");
+        var fallback = key === "viewSurface" || key === "viewAlternate" || key === "surfaceContainerHigh"
+            ? "surfaceContainer" : key;
+        if (key === "onView" || key === "onButton") fallback = "onSurface";
+        if (key === "selection") fallback = "primary";
+        if (key === "onSelection") fallback = "surface";
+        if (schemeReady) {
+            var m3Key = key === "viewSurface" ? "surfaceContainer"
+                : key === "viewAlternate" ? "surfaceContainerHigh"
+                : key === "onSelection" ? "onPrimary"
+                : key === "onView" || key === "onButton" || key === "selection" ? fallback : key;
+            if (scheme[m3Key]) return paint("#" + scheme[m3Key]);
+            if (key === "onSelection" && scheme.surface) return paint("#" + scheme.surface);
+        } else if (followKde && (hasKdePalette || key === "primary") && kdeScheme[key]) {
+            return kdeScheme[key];
+        }
+        if (fallback === "error") return paint("#D47676");
+        return paint(schemeDefaults[fallback] || "transparent");
+    }
+
+    function kdeColor(value) {
+        var m = /^(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})$/.exec(value || "");
+        if (m && m[1] <= 255 && m[2] <= 255 && m[3] <= 255)
+            return Qt.rgba(m[1] / 255, m[2] / 255, m[3] / 255, 1);
+        return undefined;
+    }
+
+    function applyKdeGlobals(text) {
+        var values = {};
+        var section = "";
+        var lines = text.split(/\r?\n/);
+        for (var i = 0; i < lines.length; i++) {
+            var line = lines[i].trim();
+            if (line.startsWith("[")) {
+                var end = line.indexOf("]");
+                section = end >= 0 ? line.slice(0, end + 1) : "";
+            } else {
+                var equal = line.indexOf("=");
+                if (section && equal > 0 && !line.startsWith("#") && !line.startsWith(";")) {
+                    var key = line.slice(0, equal).trim().replace(/\[\$i\]$/, "");
+                    values[section + key] = line.slice(equal + 1).trim();
+                }
+            }
+        }
+        var surface = kdeColor(values["[Colors:Window]BackgroundNormal"]);
+        var fg = kdeColor(values["[Colors:Window]ForegroundNormal"]);
+        var outline = kdeColor(values["[Colors:Button]ForegroundInactive"]) || fg;
+        // 背景用 Window / Button 的正常背景；正文与次要文字用 Window 的正常 / 非活动前景。
+        // 强调色优先 General 的自选色，其次 Selection 的背景。细边框用 Button 的非活动前景，
+        // 弱边框把同一颜色以 40% 混进 Window 背景，使浅色和深色方案里的边线都更柔和。
+        var button = kdeColor(values["[Colors:Button]BackgroundNormal"]);
+        var view = kdeColor(values["[Colors:View]BackgroundNormal"]);
+        var alternate = kdeColor(values["[Colors:View]BackgroundAlternate"]);
+        kdeScheme = ({
+            surface: surface,
+            surfaceContainer: button || surface,
+            surfaceContainerHigh: alternate || button || surface,
+            viewSurface: view || button || surface,
+            viewAlternate: alternate || view || button || surface,
+            onView: kdeColor(values["[Colors:View]ForegroundNormal"]) || fg,
+            onButton: kdeColor(values["[Colors:Button]ForegroundNormal"]) || fg,
+            hover: kdeColor(values["[Colors:Window]DecorationHover"])
+                || kdeColor(values["[Colors:View]DecorationHover"]),
+            error: kdeColor(values["[Colors:Window]ForegroundNegative"]),
+            onSurface: fg,
+            onSurfaceVariant: kdeColor(values["[Colors:Window]ForegroundInactive"]) || fg,
+            primary: kdeColor(values["[General]AccentColor"])
+                || kdeColor(values["[Colors:Selection]BackgroundNormal"]),
+            selection: kdeColor(values["[Colors:Selection]BackgroundNormal"]),
+            onSelection: kdeColor(values["[Colors:Selection]ForegroundNormal"]) || surface,
+            outline: outline,
+            outlineVariant: surface && outline
+                ? Qt.tint(surface, Qt.rgba(outline.r, outline.g, outline.b, 0.4)) : undefined
+        });
+        updateAccent();
+        if (specReady) applyDrawer();
     }
 
     function applyScheme(text) {
-        var data;
-        try { data = JSON.parse(text); }
-        catch (e) {
-            scheme = ({});
-            schemeReady = false;
-            log("scheme.json 解析失败，抽屉用内置默认色");
-            if (specReady) applyDrawer();
-            return;
+        var c = {};
+        if (text.trim() !== "") {
+            try {
+                var data = JSON.parse(text);
+                for (var key in data.colours) {
+                    if (typeof data.colours[key] === "string" && /^[0-9a-f]{6}$/i.test(data.colours[key]))
+                        c[key] = data.colours[key];
+                }
+            } catch (e) {
+                log("scheme.json 解析失败");
+            }
         }
-        var c = data && data.colours;
-        if (!c || typeof c !== "object") {
-            scheme = ({});
-            schemeReady = false;
-            log("scheme.json 里没有 colours，抽屉用内置默认色");
-        } else {
-            scheme = c;
-            schemeReady = true;
-        }
+        scheme = c;
+        schemeReady = !!(c.surface && c.onSurface);
+        updateAccent();
         if (specReady) applyDrawer();
     }
 
@@ -337,7 +447,14 @@ Item {
         var m = /activeWorkspaceBackground\s*:\s*darkMode\s*\?\s*Qt\.darker\(\s*"([^"]+)"\s*,\s*([0-9.]+)\s*\)\s*:\s*"([^"]+)"/.exec(qml);
         var themeLine = /(?:^|\n)\s*theme=(light|dark)\s*(?:\n|$)/.exec(state);
         if (!m || !themeLine) {
-            note = "读不到工作区高亮色，用 #3D6FE0";
+            var systemAccent = followKde && (schemeReady && scheme.primary ? paint("#" + scheme.primary) : kdeScheme.primary);
+            if (systemAccent) {
+                next = systemAccent;
+                ready = true;
+                note = String(next) + "，来自系统配色";
+            } else {
+                note = "读不到工作区高亮色，用主题强调色";
+            }
         } else {
             var dark = themeLine[1] === "dark";
             if (dark)
@@ -404,10 +521,26 @@ Item {
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
-        onLoaded: {
-            var body = "";
-            try { body = text(); } catch (e) { body = ""; }
-            engine.applyScheme(body);
+        onLoaded: engine.applyScheme(text())
+        onLoadFailed: if (engine.schemeReady) engine.applyScheme("")
+    }
+
+    FileView {
+        id: kdeGlobals
+        path: engine.followKde ? engine.configDir + "/kdeglobals" : ""
+        printErrors: false
+        onLoaded: engine.applyKdeGlobals(text())
+        onLoadFailed: if (engine.followKde) engine.applyKdeGlobals("")
+    }
+
+    // KDE 会原子替换 kdeglobals，监听目录才能收到换入的新文件。
+    Process {
+        id: kdeWatch
+        running: engine.followKde
+        command: ["python3", engine.helper, "run", "inotifywait", "-m", "-q",
+                  "-e", "close_write,moved_to,delete,moved_from", "--format", "%f", engine.configDir]
+        stdout: SplitParser {
+            onRead: name => { if (name === "kdeglobals") kdeGlobals.reload(); }
         }
     }
 
@@ -418,6 +551,10 @@ Item {
         onTriggered: {
             engine.reloadAccent();
             schemeFile.reload();
+            if (engine.followKde && !kdeWatch.running) {
+                kdeWatch.running = true;
+                kdeGlobals.reload();
+            }
         }
     }
 

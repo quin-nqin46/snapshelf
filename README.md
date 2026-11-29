@@ -5,7 +5,7 @@
 <h1 align="center">Xitu 系图</h1>
 
 <p align="center">
-  A clothesline for your screenshots — new captures hang on a rope at the top of the screen,<br>
+  Keep new screenshots within reach at the top of your screen,<br>
   ready to copy, open, or drag into a chat.
 </p>
 
@@ -23,9 +23,9 @@
 
 ## What it is
 
-Screenshots usually vanish into a folder. Xitu keeps the last few in sight: anything that lands in your screenshot folder or clipboard drops onto a rope along the top edge of the screen, sways for a moment, and stays there until you take it down. Click to copy, double-click to open, drag a photo straight into a chat window.
+Screenshots usually vanish into a folder. Xitu keeps the last few in sight: new images in your screenshot folder or clipboard appear in a drawer or on a rope at the top of the screen and stay there until you take them down. Click to copy, double-click to open, drag a photo straight into a chat window.
 
-On Windows it is a tray app with one rope per screen. On Linux it runs on Wayland desktops (Hyprland, Sway, niri, KDE Plasma) with Quickshell, with the same rope along the top edge.
+On Windows it is a tray app with one rope per screen. On Linux it runs on Wayland desktops (Hyprland, Sway, niri, KDE Plasma) with Quickshell. Linux defaults to a floating drawer in the upper-right corner, with the rope available in Settings.
 
 
 Xitu started as a port of [Tendedero](https://github.com/alejandrobujan/tendedero) for macOS (MIT, see `NOTICE`). It has its own name and icon and is not Tendedero.
@@ -59,12 +59,14 @@ Capture with Ctrl+Shift+A. If another app (WeChat, QQ, …) already owns that ke
    sh linux/install.sh
    ```
 
-   The script checks dependencies and prints the install command for your distro when something is missing (it never runs sudo itself); copies the app to `~/.local/share/Xitu/app` and a `xitu` command to `~/.local/bin/xitu`; then sets up start at login and Ctrl+Shift+A capture for your desktop: on Hyprland it writes `~/.config/hypr/xitu.conf` and asks before adding a `source` line to `hyprland.conf`; on Sway it writes `~/.config/sway/xitu.conf` and asks before adding an `include` line to `config`; on niri it prints the two lines to add to `config.kdl` (also saved as `~/.config/niri/xitu.kdl`); on KDE it writes `~/.config/autostart/xitu.desktop` and tells you where to add the shortcut. Run inside one of these desktops, it starts Xitu right away.
+   The script checks dependencies and prints the install command for your distro when something is missing (it never runs sudo itself); copies the app to `~/.local/share/Xitu/app` and a `xitu` command to `~/.local/bin/xitu`; then sets up start at login and Ctrl+Shift+A capture for your desktop: on Hyprland it writes `~/.config/hypr/xitu.conf` and asks before adding a `source` line to `hyprland.conf`; on Sway it writes `~/.config/sway/xitu.conf` and asks before adding an `include` line to `config`; on niri it prints the two lines to add to `config.kdl` (also saved as `~/.config/niri/xitu.kdl`); on KDE it writes `~/.config/autostart/xitu.desktop` and registers the screenshot shortcut through KGlobalAccel. It preserves any existing Ctrl+Shift+A binding and prints manual setup instructions if automatic registration is unavailable. Run inside one of these desktops, it starts Xitu right away.
 3. After installing any missing packages, run `xitu start` (or log in again).
 
-Required packages: quickshell, python3 with Pillow, wl-clipboard, inotify-tools, xdg-utils, gio (glib2). Optional: grim and slurp (built-in capture), xdg-user-dirs, libnotify (notifications about missing packages), zenity or kdialog (Save As, folder picker), satty or swappy (editing). `sh linux/install.sh --check` only checks. At startup Xitu also shows a notification if a required package is missing.
+Required packages: quickshell, python3 with Pillow, wl-clipboard, inotify-tools, xdg-utils, gio (glib2). Optional: Spectacle and gdbus (capture, active output and shortcut registration on KDE), dbus-python and PyGObject (click-to-select windows on KDE), grim and slurp (built-in capture on other desktops), xdg-user-dirs, libnotify (notifications about missing packages), zenity or kdialog (Save As, folder picker), satty or swappy (editing). `sh linux/install.sh --check` checks dependencies. At startup Xitu also shows a notification if a required package is missing.
 
-Everyday commands: `xitu` (show or hide the rope), `xitu capture`, `xitu gallery`, `xitu settings`, `xitu quit`. Uninstall with `sh linux/install.sh --uninstall`; the gallery and settings are kept.
+Everyday commands: `xitu` (show or hide the drawer or rope), `xitu capture`, `xitu gallery`, `xitu settings`, `xitu quit`. Uninstall with `sh linux/install.sh --uninstall`; the gallery and settings are kept.
+
+Linux defaults to the floating drawer. Choose drawer or rope under Settings › 界面 and restart Xitu to apply the change. The choice is stored as `ui` in `settings.json` (`drawer` or `rope`). A valid `XITU_UI` environment value takes precedence. Set `"drawerStyle": "edge"` for the Caelestia-style drawer that sits against the edge.
 
 If something else is already bound to Ctrl+Shift+A, both will fire; edit the binding line in `xitu.conf`.
 
@@ -75,7 +77,7 @@ Desktop support:
 | Hyprland | full | |
 | Sway | full | clicking a window while capturing grabs that window, as on Hyprland |
 | niri, river and other wlroots compositors | full | focus and fullscreen tracking via wlr-foreign-toplevel; capture is drag or whole screen only |
-| KDE Plasma (Wayland) | partial | the shortcut drops the rope on the screen the pointer last touched; touching the top edge over a fullscreen video still drops it |
+| KDE Plasma (Wayland) | supported | Shortcuts use KWin’s active output, with the last screen touched by the pointer as a fallback. Fullscreen windows suppress edge hover, and shortcuts still open the UI. Spectacle freezes the current screen for window and region selection in Xitu. Spectacle also handles editing. Clipboard and drag-and-drop were verified on Plasma 6.8 hardware before the port. |
 | GNOME, any X11 session | not supported | no layer-shell or clipboard watching |
 
 ## Features
@@ -97,13 +99,13 @@ Windows:
 
 Linux (Wayland + Quickshell):
 
-- Settings window (library location with optional move, retention and 立即清理过期, 自动挂上, theme) matches the Windows one. The folder picker uses `zenity` or `kdialog` if installed; otherwise type the path.
+- Settings window (library location with optional move, retention and 立即清理过期, 自动挂上, and theme), plus the Linux interface choice. The folder picker uses `zenity` or `kdialog` if installed; otherwise type the path.
 - No tray menu; expand, gallery and quit are triggered with `qs ipc` (see below) or from your bar or key bindings.
-- Press and hold a card (or right-click › 编辑) to edit: `$XITU_EDITOR` if set (path appended, or use `{}` as placeholder), else satty or swappy (saving back to the image), else `xdg-open`. The card refreshes after saving (needs `inotifywait`).
-- Drag cards to reorder. Rope and card colors (themes) can be switched over IPC without restarting.
-- Drag an image from a browser or file manager onto the middle of the top edge: the rope comes down and takes it in.
+- Press and hold a card (or right-click › 编辑) to edit: `$XITU_EDITOR` if set (path appended, or use `{}` as placeholder), then Spectacle on KDE, followed by satty, swappy and `xdg-open`. The card refreshes after saving (needs `inotifywait`).
+- The drawer shows the latest image at full card width and up to six thumbnails. In rope mode, drag cards to reorder them and use IPC to switch rope themes.
+- Drag an image from a browser or file manager to the upper-right edge for the drawer or the middle of the top edge for the rope. Release to import once the UI opens.
 - Both platforms: right-click a card › 另存为… to save a copy elsewhere (the original stays in the gallery). On Linux the save dialog needs `zenity` or `kdialog`.
-- Both platforms: the rope comes down only when the pointer rests for 0.3 s on the middle of the top edge, the stretch where the photos hang (at least 320 px wide). The corners and the rest of the top edge (tabs, title bars, workspace buttons) no longer trigger it.
+- Hover at the upper-right edge to open the drawer. Rope mode uses the same trigger as Windows, a roughly 0.3-second pause at the middle of the top edge.
 
 ## Building Windows from source
 
@@ -172,13 +174,13 @@ Keyboard shortcuts and menu entries talk over IPC:
 qs ipc -p linux call xitu toggle
 ```
 
-Built-in capture, like Windows Ctrl+Shift+A (needs `grim` and `slurp`; drag a region, click a window, or click a screen). Bind it in Hyprland (on Sway: `bindsym Ctrl+Shift+a exec …`):
+Built-in capture uses Ctrl+Shift+A. On KDE, Xitu freezes the active screen and highlights the topmost window under the pointer. Click a window, drag a rectangle, or click outside any window to capture the whole screen. Press Esc or right-click to cancel. Other desktops use `grim` and `slurp` when available for region or screen selection. Hyprland and Sway also support window selection. The installer configures the shortcut by desktop. To bind it manually in Hyprland, add this line (on Sway, use `bindsym Ctrl+Shift+a exec …`):
 
 ```
 bind = CTRL SHIFT, A, exec, qs ipc -p /path/to/xitu/linux call xitu capture
 ```
 
-The shot flies from where you selected it onto the rope (as on Windows), goes into the gallery and, unless `CopyToClipboard` is `false`, is copied too. Without grim/slurp a notification says to use your system screenshot key instead (shots saved to the screenshot folder still hang up).
+The shot goes into the gallery and is copied unless `CopyToClipboard` is `false`. It flies from the selected region to the large drawer tile or its place on the rope. If KDE’s window list is unavailable, you can still drag a region or click to capture the whole screen. If freezing the screen fails, Xitu uses Spectacle’s region selector and the preview starts at the center of the target screen. If the capture tools are missing, Xitu prompts you to use the system screenshot shortcut. Images saved to the screenshot folder can still be imported automatically.
 
 Functions on IPC target `xitu`: `toggle`, `peek`, `clear`, `hang <path>`, `openLibrary`, `gallery`, `closeGallery`, `settings`, `capture`, `quit`, `setTheme <id>`, `themes`, `nextTheme`.
 
@@ -189,7 +191,7 @@ Xitu runs on its own with `qs -p linux`; Caelestia is not required.
 - Rope theme: `shared/themes/caelestia.json` is a rope theme in Caelestia's palette; switch to it with `qs ipc -p linux call xitu setTheme caelestia`.
 - Embedding: the background logic lives in `linux/XituCore.qml`, separate from the windows, so another Quickshell shell can host it.
 
-Optional accent for rope themes whose color is `accent`: point two environment variables at files provided by your desktop shell. If either is unset or unreadable, the theme's own accent is used (default `#3D6FE0`).
+The drawer, gallery, and Settings read Caelestia’s `scheme.json` first and KDE’s `kdeglobals` second, with built-in colors as a fallback. To override a rope theme’s `accent`, point both environment variables below at files provided by your shell. Without a usable override, KDE sessions use the system accent and other sessions keep the theme’s accent.
 
 - `XITU_ACCENT_QML` — a QML file containing an `activeWorkspaceBackground` color
 - `XITU_ACCENT_STATE` — an env file containing a `theme=light|dark` line

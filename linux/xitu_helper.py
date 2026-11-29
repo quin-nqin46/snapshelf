@@ -33,6 +33,9 @@
   capture                自带截图：slurp 框选（拖一块、点窗口、点屏幕），grim 截下进图库，
                          输出一行 JSON：path 和框选位置 x/y/w/h（飞上绳子的起点）；
                          CopyToClipboard 开着（默认）就同时复制。取消时不输出；没装 grim / slurp 时退出码 3
+  capture-prepare <屏名> <x> <y> <w> <h> <DPR>  KDE 冻结活动屏，输出逻辑坐标、缩放和窗口列表；
+                         标准输入收到一行或关闭后，删除冻结图并退出
+  capture-crop <冻结图> <x> <y> <w> <h> <sx> <sy> <屏x> <屏y>  按屏内逻辑坐标裁剪，输出 capture JSON
   edit <路径>            用编辑器打开系图自己的文件：$XITU_EDITOR，否则 satty / swappy（存回原文件），否则 xdg-open。
                          输出编辑器名字，不等编辑器退出
   settings-get           设置窗口用：一行 JSON，当前图库位置、保存时间、Collect、主题和各自的可选项，图库张数和占用
@@ -52,6 +55,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -64,6 +68,7 @@ DATA = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "Xitu"
 STATE_FILE = DATA / "state.json"
 SETTINGS_FILE = DATA / "settings.json"
 HASH_CACHE = DATA / "hashes.json"
+RECENT_IMPORTS = DATA / "recent-imports.json"
 OWN_CLIP = DATA / "own-clipboard.json"
 LOG_FILE = DATA / "log.txt"
 
@@ -76,6 +81,8 @@ RICH_TYPES = ("text/rtf", "application/rtf", "text/richtext")
 # X11 风格的纯文本类型名，经 XWayland 复制时会出现
 PLAIN_TEXT_ATOMS = ("utf8_string", "string", "text", "compound_text")
 OWN_CLIP_SECONDS = 30
+CLIP_MATCH_SECONDS = 15
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 FETCH_TIMEOUT = 15
 FETCH_MAX = 30 * 1024 * 1024
 
@@ -179,6 +186,46 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def pixel_hash(data):
+    """忽略编码、压缩和元数据，只比较尺寸与 RGBA 像素。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return sha256_bytes(data)
+    with Image.open(io.BytesIO(data)) as image:
+        rgba = image.convert("RGBA")
+        digest = hashlib.sha256(f"{rgba.width}x{rgba.height}:".encode("ascii"))
+        digest.update(rgba.tobytes())
+        return digest.hexdigest()
+
+
+def recent_imports(now):
+    try:
+        saved = json.loads(RECENT_IMPORTS.read_text(encoding="utf-8"))
+        return {key: t for key, t in saved.items()
+                if isinstance(t, (int, float)) and 0 <= now - t < CLIP_MATCH_SECONDS}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def file_identity(path):
+    stat = path.stat()
+    return f"{stat.st_dev}:{stat.st_ino}"
+
+
+def find_recent_pixels(root, data, recent):
+    if not recent:
+        return None
+    digest = pixel_hash(data)
+    for path in owned_files(root):
+        try:
+            if file_identity(path) in recent and pixel_hash(path.read_bytes()) == digest:
+                return path
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def load_hash_cache():
     try:
         return json.loads(HASH_CACHE.read_text(encoding="utf-8"))
@@ -194,7 +241,7 @@ def find_by_hash(root, digest):
     for f in owned_files(root):
         st = f.stat()
         key = str(f)
-        sig = f"{st.st_size}:{int(st.st_mtime)}"
+        sig = f"{st.st_size}:{st.st_mtime_ns}"
         entry = cache.get(key)
         if entry and entry.get("sig") == sig:
             h = entry["hash"]
@@ -215,8 +262,14 @@ class ImageDecodeError(Exception):
 
 
 def to_png(data):
-    """写入前完整解码一次。截断的 PNG 也有合法文件头，不能只看签名就原样保存。"""
-    from PIL import Image
+    """有 Pillow 时完整解码，无 Pillow 时只接受有完整首尾的原始 PNG。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        if (data.startswith(PNG_SIGNATURE + b"\x00\x00\x00\x0dIHDR")
+                and data.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82")):
+            return data
+        raise ImageDecodeError("需要 Pillow 解码图片") from None
     try:
         with Image.open(io.BytesIO(data)) as im:
             im.load()
@@ -261,6 +314,11 @@ def is_owned(path):
 
 
 def import_bytes(data, label, when=None):
+    path, _ = _import_bytes(data, label, when, from_clipboard=label == "剪贴板")
+    return path
+
+
+def _import_bytes(data, label, when=None, *, from_clipboard=False):
     """截图键会同时写文件夹和剪贴板，两路几乎同时进来；加锁，免得两边都以为图库里还没有而各存一份。
 
     解不开时返回 None，不写文件。
@@ -270,9 +328,9 @@ def import_bytes(data, label, when=None):
     with open(DATA / "import.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            return _import_locked(data, label, when)
+            return _import_locked(data, label, when, from_clipboard)
         except ImageDecodeError:
-            return None
+            return None, False
 
 
 def _emit_imported(path):
@@ -283,20 +341,30 @@ def _emit_imported(path):
     return 0
 
 
-def _import_locked(data, label, when):
+def _import_locked(data, label, when, from_clipboard):
     if label not in LABELS:
         label = "其他"
     png = to_png(data)
     root = library_root()
+    recent = recent_imports(time.time())
+    if from_clipboard:
+        hit = find_recent_pixels(root, png, recent)
+        if hit:
+            return hit, True
     hit = find_by_hash(root, sha256_bytes(png))
     if hit:
-        return hit
+        return hit, False
     p = unique_path(root, label, when or datetime.now())
     tmp = p.with_suffix(".tmp")
     tmp.write_bytes(png)
     tmp.replace(p)
+    # 用入库时间而非原图时间。按文件身份记，移到收藏目录后仍能匹配。
+    recent[file_identity(p)] = time.time()
+    tmp = RECENT_IMPORTS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(recent), encoding="utf-8")
+    tmp.replace(RECENT_IMPORTS)
     log(f"进图库 {p}")
-    return p
+    return p, False
 
 
 def wait_stable(path, deadline=3.0):
@@ -516,9 +584,10 @@ def cmd_clip():
         return 0
     try:
         own = json.loads(OWN_CLIP.read_text(encoding="utf-8"))
-        if own.get("hash") == sha256_bytes(data) and time.time() - own.get("time", 0) < OWN_CLIP_SECONDS:
-            return 0
-    except Exception:
+        if 0 <= time.time() - own.get("time", 0) < OWN_CLIP_SECONDS:
+            if own.get("hash") == sha256_bytes(data) or (own.get("pixels") and own["pixels"] == pixel_hash(data)):
+                return 0
+    except (OSError, ValueError, TypeError, AttributeError):
         pass
     # 截图键会同时写文件夹和剪贴板；剪贴板这路先到时，按截图记，免得来源标成「剪贴板」
     label = "剪贴板"
@@ -531,13 +600,19 @@ def cmd_clip():
                 break
         except OSError:
             pass
-    return _emit_imported(import_bytes(data, label))
+    path, recent_match = _import_bytes(data, label, from_clipboard=True)
+    return 0 if recent_match else _emit_imported(path)
 
 
 def cmd_copy(path):
     data = Path(path).read_bytes()
     DATA.mkdir(parents=True, exist_ok=True)
-    OWN_CLIP.write_text(json.dumps({"hash": sha256_bytes(data), "time": time.time()}), encoding="utf-8")
+    own = {"hash": sha256_bytes(data), "time": time.time()}
+    try:
+        own["pixels"] = pixel_hash(data)
+    except (OSError, ValueError):
+        pass
+    OWN_CLIP.write_text(json.dumps(own), encoding="utf-8")
     # wl-copy 会留在后台提供剪贴板内容，不等它
     p = subprocess.Popen(["wl-copy", "--type", "image/png"], stdin=subprocess.PIPE,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -626,8 +701,6 @@ DEPENDENCIES = (
     ("inotifywait", "截图文件夹自动挂上、编辑后刷新（inotify-tools）", True),
     ("xdg-open", "双击打开、打开图库（xdg-utils）", True),
     ("gio", "删除进回收站（glib2）", True),
-    ("grim", "自带截图 Ctrl+Shift+A", False),
-    ("slurp", "自带截图框选", False),
     ("xdg-user-dir", "找「图片」文件夹（xdg-user-dirs）", False),
 )
 
@@ -636,7 +709,12 @@ def missing_dependencies(which=None):
     """[(命令, 用途, 是否必需)]，缺的那些。Pillow 也算一项。"""
     import shutil
     which = which or shutil.which
-    missing = [d for d in DEPENDENCIES if not which(d[0])]
+    if is_kde_session():
+        capture_tools = (("spectacle", "KDE 自带截图与编辑", False),
+                         ("gdbus", "KDE 聚焦屏与快捷键登记", False))
+    else:
+        capture_tools = (("grim", "自带截图 Ctrl+Shift+A", False), ("slurp", "自带截图框选", False))
+    missing = [d for d in DEPENDENCIES + capture_tools if not which(d[0])]
     try:
         import PIL  # noqa: F401
     except ImportError:
@@ -949,6 +1027,17 @@ def save_settings(data):
     tmp.replace(SETTINGS_FILE)
 
 
+def set_setting(key, value):
+    """多个设置进程并行时，串行读改写，保留彼此写入的字段。"""
+    import fcntl
+    DATA.mkdir(parents=True, exist_ok=True)
+    with open(DATA / "settings.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        settings = read_settings_obj()
+        settings[key] = value
+        save_settings(settings)
+
+
 def _theme_template():
     path = BUILTIN_THEMES / "polaroid-blue.json"
     try:
@@ -1153,9 +1242,7 @@ def cmd_theme_set(tid):
     if spec is None:
         print(f"没有主题 {tid}", file=sys.stderr)
         return 1
-    settings = read_settings_obj()
-    settings["Theme"] = tid
-    save_settings(settings)
+    set_setting("Theme", tid)
     emit_theme(spec)
     log(f"切换主题 {tid}")
     return 0
@@ -1201,6 +1288,7 @@ def cmd_settings_get():
         "retentionOptions": [{"days": d, "label": label} for d, label in RETENTION_OPTIONS],
         "collect": collect_mode(settings),
         "collectOptions": [{"value": v, "label": label} for v, label in COLLECT_OPTIONS],
+        "ui": "rope" if settings.get("ui") == "rope" else "drawer",
         "theme": current_theme_id(),
         "themes": [{"id": tid, "name": name} for tid, name in list_themes()],
         "count": count,
@@ -1211,7 +1299,7 @@ def cmd_settings_get():
 
 
 def cmd_settings_set(key, value):
-    """只改设置窗口管的两项，其他字段原样保留。值不合法就拒绝，不写文件。"""
+    """只改设置窗口管理的字段，其他字段原样保留。"""
     if key == "RetentionDays":
         try:
             parsed = int(value)
@@ -1225,12 +1313,15 @@ def cmd_settings_set(key, value):
             print(f"Collect 只能是 {', '.join(COLLECT_MODES)}", file=sys.stderr)
             return 1
         parsed = value
+    elif key == "ui":
+        if value not in ("drawer", "rope"):
+            print("ui 只能是 drawer 或 rope", file=sys.stderr)
+            return 1
+        parsed = value
     else:
         print(f"settings-set 不管 {key}", file=sys.stderr)
         return 1
-    settings = read_settings_obj()
-    settings[key] = parsed
-    save_settings(settings)
+    set_setting(key, parsed)
     log(f"设置 {key} = {parsed}")
     print(parsed)
     return 0
@@ -1278,9 +1369,7 @@ def cmd_library_move(dest, move):
                 src = str(f.resolve())
                 shutil.move(str(f), str(out))
                 moved.append([src, str(out.resolve())])
-        settings = read_settings_obj()
-        settings["LibraryPath"] = str(new_root)
-        save_settings(settings)
+        set_setting("LibraryPath", str(new_root))
         try:
             HASH_CACHE.unlink()
         except FileNotFoundError:
@@ -1311,9 +1400,17 @@ def cmd_pick_folder(start):
 
 # ---- 编辑（同 Windows 长按 / 「用画图编辑」）----
 
+def is_kde_session(env=None):
+    env = os.environ if env is None else env
+    if env.get("HYPRLAND_INSTANCE_SIGNATURE") or env.get("SWAYSOCK"):
+        return False
+    return ("kde" in env.get("XDG_CURRENT_DESKTOP", "").lower().split(":")
+            or env.get("KDE_FULL_SESSION") == "true")
+
+
 def editor_command(path, env=None, which=None):
     """按顺序挑编辑器：$XITU_EDITOR（可带参数，路径接在最后；写了 {} 就替换成路径），
-    然后 satty、swappy（都存回原文件），都没有就交给 xdg-open。返回 (名字, 命令)。"""
+    KDE 上接着用 Spectacle，其余依次为 satty、swappy 和 xdg-open。返回 (名字, 命令)。"""
     import shlex
     import shutil
     env = os.environ if env is None else env
@@ -1330,6 +1427,8 @@ def editor_command(path, env=None, which=None):
             else:
                 parts.append(path)
             return parts[0], parts
+    if is_kde_session(env) and which("spectacle"):
+        return "spectacle", ["spectacle", "-E", path]
     if which("satty"):
         return "satty", ["satty", "--filename", path, "--output-filename", path]
     if which("swappy"):
@@ -1434,39 +1533,287 @@ def copy_to_clipboard_enabled(settings):
     return True if v is None else bool(v)
 
 
-def cmd_capture():
-    """框选（拖一块、点一个窗口，或点 / 按 Enter 选整块屏）后截图进图库，输出路径；取消时不输出。
-    没装 grim 或 slurp 时退出码 3，由界面提示改用系统截图键。"""
-    import shutil
-    missing = [t for t in ("grim", "slurp") if not shutil.which(t)]
-    if missing:
-        print("没装 " + " / ".join(missing) + "，先用系统截图键；截到截图文件夹的图会自动挂上", file=sys.stderr)
-        return 3
+def capture_grim():
     boxes = capture_boxes()
     # 没有预设框时 stdin 必须是空的：slurp 把一个空行当成「invalid box format」直接退出
     sel = subprocess.run(["slurp", "-o", "-d"], input="".join(b + "\n" for b in boxes), capture_output=True, text=True)
     geom = sel.stdout.strip()
     if sel.returncode != 0 or not geom:
         log("截图已取消")
-        return 0
+        return None, ""
     shot = subprocess.run(["grim", "-g", geom, "-"], capture_output=True)
     if shot.returncode != 0 or not shot.stdout:
-        print("grim 截图失败：" + shot.stderr.decode(errors="replace").strip(), file=sys.stderr)
+        raise OSError("grim 截图失败：" + shot.stderr.decode(errors="replace").strip())
+    return shot.stdout, geom
+
+
+def capture_spectacle():
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not os.path.isabs(runtime):
+        raise OSError("Spectacle 截图需要有效的 XDG_RUNTIME_DIR")
+    # 子目录避开截图文件夹的非递归监听，统一由本次 capture 导入。
+    with tempfile.TemporaryDirectory(prefix="xitu-capture-", dir=runtime) as directory:
+        path = Path(directory) / "capture.png"
+        subprocess.run(["spectacle", "-b", "-n", "-r", "-k", "-o", str(path)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return path.read_bytes() if path.is_file() else None
+
+
+# KWin 6 的叠放顺序从下到上；几何保留为 QRectF 对应的逻辑坐标。
+KWIN_CAPTURE_SCRIPT = """
+var windows = [];
+var stack = workspace.stackingOrder;
+var desktop = workspace.currentDesktop;
+var screen = workspace.activeScreen;
+for (var i = 0; i < stack.length; i++) {
+    var win = stack[i];
+    if (!win || win.deleted) continue;
+    var desktops = [];
+    for (var j = 0; j < win.desktops.length; j++)
+        desktops.push(win.desktops[j].id);
+    var g = win.frameGeometry;
+    windows.push({
+        app: String(win.resourceClass), output: win.output ? win.output.name : "",
+        normal: win.normalWindow, minimized: win.minimized,
+        desktops: desktops, activities: win.activities ? Array.from(win.activities) : [],
+        x: g.x, y: g.y, w: g.width, h: g.height
+    });
+}
+var cursor = workspace.cursorPos;
+callDBus("%SERVICE%", "/", "org.xitu.Capture", "windows", JSON.stringify({
+    screen: screen ? screen.name : "",
+    cursor: cursor ? {x: cursor.x, y: cursor.y} : null,
+    desktop: desktop ? desktop.id : "",
+    activity: workspace.currentActivity || "",
+    windows: windows
+}));
+"""
+
+
+def query_kwin_capture(directory):
+    """临时载入 KWin 脚本，在会话总线上收一次窗口快照。"""
+    from uuid import uuid4
+
+    import dbus.service
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+
+    name = "org.xitu.Capture.p" + uuid4().hex
+    script = directory / "windows.js"
+    script.write_text(KWIN_CAPTURE_SCRIPT.replace("%SERVICE%", name), encoding="utf-8")
+    bus = dbus.SessionBus(private=True, mainloop=DBusGMainLoop())
+    loop = GLib.MainLoop()
+    payload = None
+    run_error = None
+
+    class _QuietBusName(dbus.service.BusName):
+        # 私有连接在 finally 里已关闭，BusName 析构时再去释放名字会报 Connection is closed；
+        # 名字随连接关闭已由总线收回，这里吞掉这条无害的异常，免得 stderr 被当成截图错误弹通知
+        def __del__(self):
+            try:
+                super().__del__()
+            except Exception:
+                pass
+
+    class Receiver(dbus.service.Object):
+        @dbus.service.method("org.xitu.Capture", in_signature="s", out_signature="")
+        def windows(self, value):
+            nonlocal payload
+            payload = str(value)
+            loop.quit()
+
+    def failed(error):
+        nonlocal run_error
+        run_error = error
+        loop.quit()
+
+    def timed_out():
+        failed(TimeoutError("KWin 未返回窗口列表"))
+        return GLib.SOURCE_CONTINUE  # 统一在 finally 中移除
+
+    service = "org.kde.KWin"
+    scripting = "org.kde.kwin.Scripting"
+    try:
+        bus_name = _QuietBusName(name, bus=bus, do_not_queue=True)
+        receiver = Receiver(bus_name, "/")
+        try:
+            script_id = bus.call_blocking(service, "/Scripting", scripting, "loadScript",
+                                          "ss", (str(script), name), timeout=1)
+            if script_id < 0:
+                raise OSError("KWin 无法载入截图脚本")
+            timer = GLib.timeout_add(3000, timed_out)
+            try:
+                bus.call_async(service, f"/Scripting/Script{script_id}", "org.kde.kwin.Script",
+                               "run", "", (), lambda: None, failed, timeout=3)
+                loop.run()
+                if run_error is not None:
+                    raise run_error
+                return json.loads(payload)
+            finally:
+                GLib.source_remove(timer)
+        finally:
+            try:
+                bus.call_blocking(service, "/Scripting", scripting, "unloadScript",
+                                  "s", (name,), timeout=1)
+            finally:
+                receiver.remove_from_connection()
+    finally:
+        bus.close()
+
+
+def kwin_capture_boxes(snapshot, screen, x, y, w, h):
+    """保留当前活动、桌面和屏幕上的窗口，裁到屏内，最上层在前。"""
+    boxes = []
+    for win in reversed(snapshot["windows"]):
+        if (not win["normal"] or win["minimized"] or win["output"] != screen
+                or win["app"].lower() in {"quickshell", "org.quickshell"}):
+            continue
+        if win["desktops"] and snapshot["desktop"] not in win["desktops"]:
+            continue
+        if snapshot["activity"] and win["activities"] and snapshot["activity"] not in win["activities"]:
+            continue
+        left, top = max(0, win["x"] - x), max(0, win["y"] - y)
+        right = min(w, win["x"] - x + win["w"])
+        bottom = min(h, win["y"] - y + win["h"])
+        if right > left and bottom > top:
+            boxes.append({"x": left, "y": top, "w": right - left, "h": bottom - top})
+    return boxes
+
+
+def kwin_capture_cursor(snapshot, x, y, w, h):
+    """按快捷键时的光标位置，换算到这块屏内；不在屏上或取不到时返回 None。"""
+    cursor = snapshot.get("cursor")
+    try:
+        cx, cy = float(cursor["x"]) - x, float(cursor["y"]) - y
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {"x": cx, "y": cy} if 0 <= cx < w and 0 <= cy < h else None
+
+
+def freeze_spectacle(path):
+    from PIL import Image
+
+    # 单独启动，避免请求转发给已打开的 Spectacle 编辑窗口，导致命令提前退出。
+    result = subprocess.run(["spectacle", "-b", "-n", "-m", "--new-instance", "-o", str(path)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    if result.returncode != 0 or not path.is_file():
+        raise OSError("Spectacle 未保存当前屏幕")
+    with Image.open(path) as image:
+        return image.size
+
+
+def cmd_capture_prepare(screen, x, y, w, h, dpr):
+    from concurrent.futures import ThreadPoolExecutor
+    import math
+    import signal
+    from shutil import which
+
+    if not which("spectacle"):
+        return 3  # 由原来的 capture 路径统一提示缺少截图工具
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not os.path.isabs(runtime):
+        raise OSError("冻结截图需要有效的 XDG_RUNTIME_DIR")
+    x, y, w, h, dpr = map(float, (x, y, w, h, dpr))
+    if not screen or not all(map(math.isfinite, (x, y, w, h, dpr))) or min(w, h, dpr) <= 0:
+        raise ValueError("无有效的截图屏幕")
+
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    old_handler = signal.signal(signal.SIGTERM, terminate)
+    try:
+        with tempfile.TemporaryDirectory(prefix="xitu-capture-", dir=runtime) as directory:
+            directory = Path(directory)
+            path = directory / "frozen.png"
+            boxes = []
+            cursor = None
+            active = ""
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                image = workers.submit(freeze_spectacle, path)
+                try:
+                    snapshot = query_kwin_capture(directory)
+                    active = snapshot["screen"]
+                    boxes = kwin_capture_boxes(snapshot, screen, x, y, w, h)
+                    cursor = kwin_capture_cursor(snapshot, x, y, w, h)
+                except Exception as e:
+                    log(f"KWin 窗口列表不可用：{e}")
+                pw, ph = image.result()
+            # 当前输出可能在快捷键触发后变化，所以核对屏名和长宽比。不用 dpr 比对像素：
+            # Wayland 分数缩放（如 1.1、1.25）时 Qt 报的 devicePixelRatio 是取整后的 2，
+            # 乘出来和冻结图对不上；裁剪用的缩放系数一律按冻结图实际像素 / 逻辑尺寸计算。
+            if (active and active != screen) or abs(pw / ph - w / h) > 0.01 * (w / h):
+                raise OSError("冻结图与目标屏幕不一致")
+            shot = {"path": str(path), "screen": screen, "x": x, "y": y, "w": w, "h": h,
+                    "scale": pw / w, "scaleY": ph / h, "windows": boxes, "cursor": cursor}
+            print(json.dumps(shot, ensure_ascii=False), flush=True)
+            # 界面关闭或裁剪完成后释放 stdin；临时图始终由创建它的进程清理。
+            sys.stdin.readline()
+    finally:
+        signal.signal(signal.SIGTERM, old_handler)
+    return 0
+
+
+def cmd_capture_crop(path, x, y, w, h, sx, sy, screen_x, screen_y):
+    import math
+
+    from PIL import Image
+
+    x, y, w, h, sx, sy, screen_x, screen_y = values = tuple(
+        map(float, (x, y, w, h, sx, sy, screen_x, screen_y)))
+    if not all(map(math.isfinite, values)) or min(w, h, sx, sy) <= 0:
+        raise ValueError("截图裁剪区域无效")
+    with Image.open(path) as image:
+        left, top = max(0, x), max(0, y)
+        right, bottom = min(image.width / sx, x + w), min(image.height / sy, y + h)
+        if right <= left or bottom <= top:
+            raise ValueError("截图裁剪区域在屏幕外")
+        pixels = (math.floor(left * sx), math.floor(top * sy),
+                  min(image.width, math.ceil(right * sx)), min(image.height, math.ceil(bottom * sy)))
+        data = io.BytesIO()
+        image.crop(pixels).save(data, format="PNG")
+    # 飞行动画沿用全局逻辑坐标；只有裁剪本身使用物理像素。
+    box = {"x": screen_x + left, "y": screen_y + top, "w": right - left, "h": bottom - top}
+    return finish_capture(data.getvalue(), box, "KWin")
+
+
+def cmd_capture():
+    """框选截图进图库，输出 JSON；取消时无输出。"""
+    import shutil
+    kde = is_kde_session()
+    missing = [tool for tool in (("spectacle",) if kde else ("grim", "slurp"))
+               if not shutil.which(tool)]
+    use_spectacle = kde or bool(missing and shutil.which("spectacle"))
+    if missing and (kde or not use_spectacle):
+        print("没装 " + " / ".join(missing) + "，先用系统截图键；截到截图文件夹的图会自动挂上", file=sys.stderr)
+        return 3
+    try:
+        data, geom = (capture_spectacle(), "") if use_spectacle else capture_grim()
+    except OSError as e:
+        print(str(e), file=sys.stderr)
         return 1
-    dest = import_bytes(shot.stdout, "截图")
+    if not data:
+        return 0
+    box = parse_geometry(geom)
+    if use_spectacle:
+        # PNG 的 IHDR 里是图片尺寸，供无框选坐标时按原比例从屏幕中央起飞。
+        box = {"imageWidth": int.from_bytes(data[16:20], "big"),
+               "imageHeight": int.from_bytes(data[20:24], "big")}
+    return finish_capture(data, box, geom or "Spectacle")
+
+
+def finish_capture(data, geometry, description):
+    dest = import_bytes(data, "截图")
     if dest is None:
         print("截到的图解不开", file=sys.stderr)
         return 1
-    log(f"截图 {geom} {dest}")
+    log(f"截图 {description} {dest}")
     if copy_to_clipboard_enabled(load_settings()):
         try:
             cmd_copy(str(dest))
         except Exception as e:
             log(f"截图复制失败：{e}")
     out = {"path": str(Path(dest).resolve())}
-    box = parse_geometry(geom)
-    if box:
-        out.update(box)
+    out.update(geometry or {})
     json.dump(out, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
     return 0
@@ -1583,6 +1930,10 @@ def main(argv):
             return cmd_save_as(args[0], args[1] if len(args) > 1 else None)
         if cmd == "capture":
             return cmd_capture()
+        if cmd == "capture-prepare":
+            return cmd_capture_prepare(*args)
+        if cmd == "capture-crop":
+            return cmd_capture_crop(*args)
         if cmd == "edit":
             return cmd_edit(args[0])
         if cmd == "settings-get":

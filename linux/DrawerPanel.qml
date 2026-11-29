@@ -1,14 +1,17 @@
 import QtQuick
+import QtQuick.Window
 import QtQuick.Shapes
+import QtQuick.Effects
 import Qt.labs.platform as Native
+import Quickshell
 import Quickshell.Widgets
 import "layout.js" as L
 import "fonts.js" as F
 
-// 抽屉的本体（展开态的全部内容）：Caelestia 风格的底板 + 左边最新大图 + 右边 3×2 小格。
+// 抽屉本体：浮动卡片和贴边样式共用条目、拖放与右键菜单。
 // 窗口壳和悬停逻辑在 DrawerWindow.qml；这里只依赖 shell 的现有函数，
-// 所以能在 _test 里配一个假 shell 离屏渲染。
-// 坐标：底板右缘贴窗口右缘（即屏幕右边框内沿），顶缘贴屏幕顶边框内沿，
+// 所以能在 tools 里配一个假 shell 离屏渲染。
+// edge 坐标：底板右缘贴窗口右缘（即屏幕右边框内沿），顶缘贴屏幕顶边框内沿，
 // 窗口比底板多出左侧和下方的内凹圆角空间（layout.js 的 DrawerConcave）。
 // bare：不画底板和内凹角，只放内容（并进 Caelestia 时底板由外壳的抽屉底色画），尺寸就是 DrawerW × DrawerH。
 Item {
@@ -21,10 +24,14 @@ Item {
     property string flashPath: ""     // 新图到达：大图位置的缩放+淡入
     property bool dropHover: false    // 外部拖着东西悬在抽屉上：描边 +「松手放进系图」
     property bool ownDragging: false  // 自己的格子正在往外拖，不当外部拖入
+    // 屏幕倍率：Wayland 分数缩放时 Screen 报的是取整后的输出倍率（1.25 屏报 2），略微超采样，缩小显示更清晰
+    readonly property real pixelRatio: Math.max(1, Screen.devicePixelRatio || 1)
 
+    property string variant: "edge"
+    readonly property bool card: !bare && variant === "card"
     readonly property real w: width
     readonly property real h: height
-    readonly property real conc: bare ? 0 : L.DrawerConcave
+    readonly property real conc: bare || card ? 0 : L.DrawerConcave
     readonly property real bodyW: w - conc
     readonly property real bodyH: h - conc
 
@@ -32,21 +39,34 @@ Item {
 
     // ---- 数据：live 条目、最新在前，大图 1 张 + 小格最多 6 张 ----
     ListModel { id: items }
+    property int liveCount: 0
+
+    implicitHeight: card ? L.cardDrawerHeight(liveCount) : 0
 
     function sync() {
         var ids = [];
         var rows = [];
-        for (var i = shell.line.count - 1; i >= 0 && rows.length < 1 + L.DrawerTileCount; i--) {
+        var count = 0;
+        var limit = 1 + (card ? L.CardCols * L.CardRows : L.DrawerTileCount);
+        for (var i = shell.line.count - 1; i >= 0; i--) {
+            if (!card && rows.length >= limit) break;
             var e = shell.line.get(i);
             if (e.gone) continue;
+            count++;
+            if (rows.length >= limit) continue;
             ids.push(e.entryId);
             rows.push({ entryId: e.entryId, path: e.path });
         }
+        liveCount = count;
         if (ids.length === items.count) {
             var same = true;
             for (var j = 0; j < ids.length; j++)
                 if (items.get(j).entryId !== ids[j]) { same = false; break; }
-            if (same) return;
+            if (same) {
+                for (var k = 0; k < rows.length; k++)
+                    if (items.get(k).path !== rows[k].path) items.setProperty(k, "path", rows[k].path);
+                return;
+            }
         }
         items.clear();
         for (var k = 0; k < rows.length; k++) items.append(rows[k]);
@@ -59,9 +79,148 @@ Item {
     }
     Component.onCompleted: panel.sync()
 
+    Rectangle {
+        visible: panel.card
+        anchors.fill: parent
+        radius: L.CardRadius
+        color: panel.theme.drawerSurface
+        border.width: panel.dropHover ? 2 : 1
+        border.color: panel.dropHover ? panel.theme.drawerPrimary : panel.theme.drawerOutline
+
+        layer.enabled: panel.card
+        layer.effect: MultiEffect {
+            shadowEnabled: true
+            shadowVerticalOffset: 4
+            shadowBlur: 0.55
+            shadowOpacity: 0.30
+            blurMax: 10
+        }
+    }
+
+    component HeaderButton: Rectangle {
+        required property string label
+        required property string glyph
+        property var icons: []
+        signal activated()
+
+        width: L.CardHeaderH
+        height: L.CardHeaderH
+        radius: L.CardTileRadius
+        color: buttonMouse.containsMouse ? panel.theme.drawerSurfaceHigh : "transparent"
+        Accessible.role: Accessible.Button
+        Accessible.name: label
+        Accessible.onPressAction: activated()
+
+        // 优先用系统图标主题里的图标（KDE 下是 Breeze），找不到再退回字符
+        IconImage {
+            id: themeIcon
+            anchors.centerIn: parent
+            implicitSize: 16
+            source: {
+                for (var i = 0; i < parent.icons.length; i++) {
+                    var p = Quickshell.iconPath(parent.icons[i], true);
+                    if (p) return p;
+                }
+                return "";
+            }
+            visible: status === Image.Ready
+        }
+        Text {
+            anchors.centerIn: parent
+            visible: !themeIcon.visible
+            text: parent.glyph
+            color: panel.theme.drawerFg
+            font.pixelSize: 18
+        }
+        MouseArea {
+            id: buttonMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: parent.activated()
+        }
+    }
+
+    Item {
+        visible: panel.card
+        z: 1
+        x: L.CardPad
+        y: L.CardPad
+        width: L.CardBigW
+        height: L.CardHeaderH
+
+        Row {
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: L.CardGap
+
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: "系图"
+                font.family: F.ui
+                color: panel.theme.drawerFg
+                font.pixelSize: 14
+                font.weight: Font.Medium
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: panel.liveCount + " 张"
+                font.family: F.ui
+                color: panel.theme.drawerFgDim
+                font.pixelSize: 12
+            }
+        }
+
+        Row {
+            anchors.right: parent.right
+            spacing: 4
+
+            HeaderButton {
+                label: "截图"
+                glyph: "⛶"
+                icons: ["camera-photo-symbolic", "camera-photo"]
+                onActivated: panel.shell.capture()
+            }
+            HeaderButton {
+                label: "图库"
+                glyph: "▧"
+                icons: ["view-preview-symbolic", "folder-pictures-symbolic", "image-x-generic-symbolic", "folder-pictures"]
+                onActivated: panel.shell.openGallery()
+            }
+        }
+    }
+
+    Item {
+        visible: panel.card && items.count === 0
+        x: L.CardPad
+        y: L.CardContentY
+        width: L.CardBigW
+        height: panel.height - y - L.CardPad
+
+        Column {
+            anchors.centerIn: parent
+            spacing: 2
+
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "还没有截图"
+                font.family: F.ui
+                color: panel.theme.drawerFg
+                font.pixelSize: 13
+            }
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "截一张图，或把图片拖到这里"
+                font.family: F.ui
+                color: panel.theme.drawerFgDim
+                font.pixelSize: 12
+            }
+        }
+    }
+
     // 底板路径：顺时针一圈。两个贴边框的角（左上、右下）内凹，左下大圆角，右上顺着屏幕角小圆角。
     Shape {
-        visible: !panel.bare
+        visible: !panel.bare && !panel.card
         anchors.fill: parent
         preferredRendererType: Shape.CurveRenderer
         asynchronous: false
@@ -109,11 +268,11 @@ Item {
     Rectangle {
         visible: panel.dropHover
         z: 20
-        x: panel.conc + L.DrawerPad - 2
-        y: L.DrawerPad - 2
-        width: panel.bodyW - 2 * L.DrawerPad + 4
-        height: panel.bodyH - 2 * L.DrawerPad + 4
-        radius: 12
+        x: panel.card ? L.CardPad : panel.conc + L.DrawerPad - 2
+        y: panel.card ? L.CardContentY : L.DrawerPad - 2
+        width: panel.card ? L.CardBigW : panel.bodyW - 2 * L.DrawerPad + 4
+        height: panel.card ? panel.height - y - L.CardPad : panel.bodyH - 2 * L.DrawerPad + 4
+        radius: panel.card ? L.CardBigRadius : 12
         color: Qt.rgba(panel.theme.drawerSurface.r, panel.theme.drawerSurface.g,
                        panel.theme.drawerSurface.b, 0.8)
         // 没有底板描边时，主色描边画在这层上
@@ -137,7 +296,7 @@ Item {
         color: panel.theme.drawerFgDim
         font.pixelSize: 13
         font.family: F.ui
-        visible: items.count === 0
+        visible: !panel.card && items.count === 0
     }
 
     // ---- 条目 ----
@@ -160,12 +319,17 @@ Item {
             readonly property url fileUrl: "file://" + path
             readonly property bool flashing: panel.flashPath !== "" && panel.flashPath === path && big
 
-            x: panel.conc + (big ? L.DrawerPad
+            readonly property real corner: panel.card ? (big ? L.CardBigRadius : L.CardTileRadius) : (big ? 12 : 8)
+
+            x: panel.card ? L.CardPad + (big ? 0 : (index - 1) % L.CardCols * (L.CardTileW + L.CardGap))
+               : panel.conc + (big ? L.DrawerPad
                    : L.DrawerPad + L.DrawerBigW + L.DrawerGap + (index - 1) % L.DrawerCols * (L.DrawerTileW + L.DrawerGap))
-            y: big ? L.DrawerPad
+            y: panel.card ? (big ? L.CardContentY : L.CardContentY + L.CardBigH + L.CardGap
+                           + Math.floor((index - 1) / L.CardCols) * (L.CardTileH + L.CardGap))
+               : big ? L.DrawerPad
                    : L.DrawerPad + Math.floor((index - 1) / L.DrawerCols) * (L.DrawerTileH + L.DrawerGap)
-            width: big ? L.DrawerBigW : L.DrawerTileW
-            height: big ? L.DrawerBigH : L.DrawerTileH
+            width: panel.card ? (big ? L.CardBigW : L.CardTileW) : (big ? L.DrawerBigW : L.DrawerTileW)
+            height: panel.card ? (big ? L.CardBigH : L.CardTileH) : (big ? L.DrawerBigH : L.DrawerTileH)
             transformOrigin: Item.Center
 
             // 新图入场：缩放 + 淡入
@@ -187,13 +351,18 @@ Item {
 
             ClippingRectangle {
                 anchors.fill: parent
-                radius: tile.big ? 12 : 8
+                radius: tile.corner
                 color: panel.theme.drawerSurfaceHigh
 
                 Image {
                     anchors.fill: parent
-                    source: tile.fileUrl
-                    sourceSize.width: tile.big ? 480 : 160
+                    source: {
+                        var rev = typeof panel.shell.thumbRev === "function" ? panel.shell.thumbRev(tile.path) : 0;
+                        return rev > 0 ? String(tile.fileUrl) + "?v=" + rev : tile.fileUrl;
+                    }
+                    // 按格子实际大小 × 屏幕倍率解码，分数缩放（如 1.25）下也不拉伸发糊；
+                    // PNG 本来就要整张解码，加大目标尺寸只多一点显存（7 张合计约 1 MB）
+                    sourceSize: Qt.size(Math.ceil(width * panel.pixelRatio), Math.ceil(height * panel.pixelRatio))
                     asynchronous: true
                     cache: true
                     fillMode: Image.PreserveAspectCrop
@@ -204,7 +373,7 @@ Item {
                 // 悬停描边
                 Rectangle {
                     anchors.fill: parent
-                    radius: tile.big ? 12 : 8
+                    radius: tile.corner
                     color: "transparent"
                     border.width: hitArea.containsMouse ? 2 : 0
                     border.color: panel.theme.drawerPrimary
@@ -274,6 +443,26 @@ Item {
                 Component.onCompleted: requestPaint()
             }
 
+            Rectangle {
+                visible: panel.card && copiedTimer.running
+                anchors.centerIn: parent
+                width: copiedLabel.implicitWidth + 14
+                height: 22
+                radius: L.CardTileRadius
+                color: panel.theme.drawerSurface
+
+                Text {
+                    id: copiedLabel
+                    anchors.centerIn: parent
+                    text: "已复制"
+                    font.family: F.ui
+                    color: panel.theme.drawerFg
+                    font.pixelSize: 12
+                }
+            }
+
+            Timer { id: copiedTimer; interval: L.CopiedHint }
+
             MouseArea {
                 id: hitArea
                 anchors.fill: parent
@@ -283,6 +472,7 @@ Item {
 
                 property point pressAt
                 property bool moved: false
+                property bool held: false
                 property real lastClick: 0
 
                 onPressed: mouse => {
@@ -294,21 +484,26 @@ Item {
                     }
                     pressAt = Qt.point(mouse.x, mouse.y);
                     moved = false;
+                    held = false;
+                    if (typeof panel.shell.editFile === "function") holdTimer.restart();
                 }
 
                 onPositionChanged: mouse => {
                     // hoverEnabled 时不按键移动也会进来；只有按住左键才算拖
-                    if (moved || !(mouse.buttons & Qt.LeftButton)) return;
+                    if (moved || held || !(mouse.buttons & Qt.LeftButton)) return;
                     var dx = mouse.x - pressAt.x;
                     var dy = mouse.y - pressAt.y;
                     if (Math.hypot(dx, dy) < 6) return;
                     moved = true;
+                    holdTimer.stop();
                     clickTimer.stop();
                     tile.startExternalDrag();
                 }
 
-                onReleased: {
-                    if (moved) return;
+                onReleased: mouse => {
+                    if (mouse.button !== Qt.LeftButton) return;
+                    holdTimer.stop();
+                    if (moved || held) return;
                     var now = Date.now();
                     if (now - lastClick < L.ClickDelay) {
                         // 双击：只打开，不复制
@@ -321,13 +516,26 @@ Item {
                     clickTimer.restart();
                 }
 
-                onCanceled: moved = false
+                onCanceled: holdTimer.stop()
+            }
+
+            Timer {
+                id: holdTimer
+                interval: L.HoldToEdit
+                onTriggered: {
+                    hitArea.held = true;
+                    clickTimer.stop();
+                    panel.shell.editFile(tile.path);
+                }
             }
 
             Timer {
                 id: clickTimer
                 interval: L.ClickDelay
-                onTriggered: panel.shell.copyFile(tile.path)
+                onTriggered: {
+                    panel.shell.copyFile(tile.path);
+                    if (panel.card) copiedTimer.restart();
+                }
             }
 
             // 拖出一份给别的程序（只 Copy，图留在抽屉里）
@@ -373,7 +581,17 @@ Item {
         Native.MenuItem { text: "打开图库"; onTriggered: panel.shell.openGallery() }
         Native.MenuSeparator {}
         Native.MenuItem { text: "复制"; visible: !!panel.picked; onTriggered: panel.shell.copyFile(panel.picked.path) }
+        Native.MenuItem {
+            text: "另存为…"
+            visible: !!panel.picked && typeof panel.shell.saveAs === "function"
+            onTriggered: panel.shell.saveAs(panel.picked.path)
+        }
         Native.MenuItem { text: "打开"; visible: !!panel.picked; onTriggered: panel.shell.openFile(panel.picked.path) }
+        Native.MenuItem {
+            text: "编辑"
+            visible: !!panel.picked && typeof panel.shell.editFile === "function"
+            onTriggered: panel.shell.editFile(panel.picked.path)
+        }
         Native.MenuItem {
             visible: !!panel.picked
             text: panel.picked && panel.picked.favorite ? "取消收藏" : "收藏"

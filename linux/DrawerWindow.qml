@@ -3,9 +3,7 @@ import Quickshell
 import Quickshell.Wayland
 import "layout.js" as L
 
-// 一块屏上的抽屉（drawer 界面）。从顶边右上角「长出来」：
-// 窗口贴着顶边框和右边框的内沿（BorderInset），底板右缘、顶缘都贴到窗口边缘，
-// 左侧和下方多出 DrawerConcave 的空间画内凹圆角。
+// 每块屏的独立抽屉。贴边样式保留内凹圆角，浮动样式在卡片四周给阴影留空间。
 // 平时整块点击穿透，只有感应区和展开后的抽屉本体接收鼠标。
 PanelWindow {
     id: win
@@ -13,26 +11,29 @@ PanelWindow {
     required property var modelData
     required property var shell      // shell.qml 根对象
 
+    property string variant: "card"
+    readonly property bool card: variant === "card"
+
     readonly property real conc: L.DrawerConcave
-    readonly property real winW: L.DrawerW + conc
-    readonly property real winH: L.DrawerH + conc
+    readonly property real winW: card ? L.CardShadowPad + L.CardDrawerW + L.CardInset : L.DrawerW + conc
+    readonly property real winH: card ? L.CardInset + drawerPanel.implicitHeight + L.CardShadowPad : L.DrawerH + conc
 
     screen: modelData
     anchors.top: true
     anchors.right: true
     margins {
-        top: L.BorderInset
-        right: L.BorderInset
+        top: win.card ? 0 : L.BorderInset
+        right: win.card ? 0 : L.BorderInset
     }
     implicitWidth: winW
     implicitHeight: winH
-    // Normal + exclusiveZone 0：不占位，但被放在 Caelestia 边框（保留区）内侧
-    exclusionMode: ExclusionMode.Normal
     exclusiveZone: 0
+    // 贴边样式在 Caelestia 边框（保留区）内侧，浮动卡片按屏幕边缘定位。
+    exclusionMode: card ? ExclusionMode.Ignore : ExclusionMode.Normal
     color: "transparent"
     focusable: false
     surfaceFormat.opaque: false
-    visible: revealed || stage.y > -winH + 1
+    visible: revealed || (card ? stage.opacity > 0 : stage.y > -winH + 1)
 
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.namespace: "xitu-drawer"
@@ -48,7 +49,7 @@ PanelWindow {
     property bool dropHold: false      // 刚拖入，先别收，让新图入场动画播完
 
     // ---- 展开 / 收起 ----
-    // 真全屏（看视频、玩游戏）不展开，判断和 RopeWindow 相同。
+    // 与绳子共用桌面后端。KWin 由全屏窗口遮住感应条，主动唤出仍可见。
     function fullscreenHere() { return shell.desktop.fullscreenOn(win.modelData); }
 
     property bool pendingPin: false
@@ -72,10 +73,14 @@ PanelWindow {
         pinned = !!pin;
         everHovered = false;
         retractTimer.stop();
-        if (!revealed) revealed = true;
+        if (!revealed) {
+            revealed = true;
+            if (shell.debugReveal) shell.log("展开抽屉 " + monitorName);
+        }
     }
 
     function retract() {
+        if (revealed && shell.debugReveal) shell.log("收起抽屉 " + monitorName);
         revealed = false;
         pinned = false;
         peekTimer.stop();
@@ -96,6 +101,30 @@ PanelWindow {
         drawerPanel.flashPath = path;
         reveal(false);
         peekTimer.restart();
+    }
+
+    // 以右上锚点计算大图落点，贴边样式在有右边栏的屏幕上也和抽屉对齐。
+    function flyIn(shot) {
+        if (fullscreenHere()) return false;
+        flight.settle();
+        var target = card
+            ? Qt.rect(-L.CardInset - L.CardDrawerW + L.CardPad,
+                      L.CardInset + L.CardContentY, L.CardBigW, L.CardBigH)
+            : Qt.rect(-L.BorderInset - L.DrawerW + L.DrawerPad,
+                      L.BorderInset + L.DrawerPad, L.DrawerBigW, L.DrawerBigH);
+        peek();
+        flight.start(shot, target, 0);
+        return true;
+    }
+
+    CaptureFlight {
+        id: flight
+        screen: win.modelData
+        shell: win.shell
+        framed: false
+        alignRight: true
+        exclusionMode: win.exclusionMode
+        onLanded: file => win.shell.hang(file, false, win.modelData)
     }
 
     Timer {
@@ -184,16 +213,49 @@ PanelWindow {
         noteDrag(false);
     }
 
-    // 接收鼠标的范围：展开时抽屉本体，收起时为零。拖入期间放宽到整窗。
-    mask: Region { item: hit }
-
-    Item {
-        id: hit
+    // 浮动样式的输入区跟随卡片位移。贴边样式在拖入期间仍放宽到整窗。
+    // 两条矩形加四个圆角圆（PanelWindow 里不能用内联 component，四个圆直接写开）。
+    mask: Region {
         readonly property bool wide: win.externalDrag || drawerPanel.ownDragging
-        x: win.revealed ? (wide ? 0 : win.conc) : 0
-        y: 0
-        width: win.revealed ? (wide ? win.winW : win.winW - win.conc) : 0
-        height: win.revealed ? (wide ? win.winH : win.winH - win.conc) : 0
+        x: win.card ? stage.x + L.CardRadius : (win.revealed && !wide ? win.conc : 0)
+        y: win.card ? Math.round(stage.y) : 0
+        width: !win.revealed ? 0 : (win.card ? stage.width - 2 * L.CardRadius : wide ? win.winW : win.winW - win.conc)
+        height: !win.revealed ? 0 : (win.card ? stage.height : wide ? win.winH : win.winH - win.conc)
+
+        Region {
+            x: stage.x
+            y: Math.round(stage.y) + L.CardRadius
+            width: win.card && win.revealed ? stage.width : 0
+            height: width > 0 ? stage.height - 2 * L.CardRadius : 0
+        }
+        Region {
+            shape: RegionShape.Ellipse
+            width: win.card && win.revealed ? 2 * L.CardRadius : 0
+            height: width
+            x: Math.round(stage.x)
+            y: Math.round(stage.y)
+        }
+        Region {
+            shape: RegionShape.Ellipse
+            width: win.card && win.revealed ? 2 * L.CardRadius : 0
+            height: width
+            x: Math.round(stage.x + stage.width - width)
+            y: Math.round(stage.y)
+        }
+        Region {
+            shape: RegionShape.Ellipse
+            width: win.card && win.revealed ? 2 * L.CardRadius : 0
+            height: width
+            x: Math.round(stage.x)
+            y: Math.round(stage.y + stage.height - height)
+        }
+        Region {
+            shape: RegionShape.Ellipse
+            width: win.card && win.revealed ? 2 * L.CardRadius : 0
+            height: width
+            x: Math.round(stage.x + stage.width - width)
+            y: Math.round(stage.y + stage.height - height)
+        }
     }
 
     DropArea {
@@ -203,45 +265,58 @@ PanelWindow {
         onExited: win.noteDrag(false)
         onDropped: drop => win.takeDrop(drop)
 
-    Item {
-        id: stage
-        width: win.width
-        height: win.height
-        y: win.revealed ? 0 : -winH
-        Behavior on y {
-            NumberAnimation {
-                duration: win.revealed ? L.DrawerRevealMs : L.DrawerHideMs
-                // 出场带一点回弹，进场直接收上去
-                easing.type: win.revealed ? Easing.OutBack : Easing.InCubic
-                easing.overshoot: 0.8
-            }
-        }
-
-        HoverHandler {
-            id: panelHover
-            onHoveredChanged: {
-                if (hovered) {
-                    win.everHovered = true;
-                    retractTimer.stop();
-                    peekTimer.stop();
-                } else if (drawerPanel.menuOpen > 0) {
-                    return;
-                } else if (win.externalDrag) {
-                    return;
-                } else if (win.revealed && (!win.pinned || win.everHovered)) {
-                    win.dropHold = false;
-                    retractTimer.restart();
+        Item {
+            id: stage
+            x: win.card ? L.CardShadowPad : 0
+            width: win.card ? L.CardDrawerW : win.width
+            height: win.card ? drawerPanel.implicitHeight : win.height
+            y: win.card ? L.CardInset - (win.revealed ? 0 : L.CardSlide)
+                        : (win.revealed ? 0 : -win.winH)
+            opacity: win.card && !win.revealed ? 0 : 1
+            Behavior on y {
+                NumberAnimation {
+                    duration: win.revealed ? (win.card ? L.CardRevealMs : L.DrawerRevealMs)
+                                           : (win.card ? L.CardHideMs : L.DrawerHideMs)
+                    easing.type: win.revealed ? (win.card ? Easing.OutCubic : Easing.OutBack) : Easing.InCubic
+                    easing.overshoot: 0.8
                 }
             }
-        }
+            Behavior on opacity {
+                enabled: win.card
+                NumberAnimation {
+                    duration: win.revealed ? L.CardRevealMs : L.CardHideMs
+                    easing.type: win.revealed ? Easing.OutCubic : Easing.InCubic
+                }
+            }
 
-        DrawerPanel {
-            id: drawerPanel
-            anchors.fill: parent
-            shell: win.shell
-            dropHover: win.externalDrag && !ownDragging
+            HoverHandler {
+                id: panelHover
+                onHoveredChanged: {
+                    if (hovered) {
+                        win.shell.desktop.noteScreen(win.modelData);
+                        win.everHovered = true;
+                        retractTimer.stop();
+                        peekTimer.stop();
+                    } else if (drawerPanel.menuOpen > 0) {
+                        return;
+                    } else if (win.externalDrag) {
+                        return;
+                    } else if (win.revealed && (!win.pinned || win.everHovered)) {
+                        win.dropHold = false;
+                        retractTimer.restart();
+                    }
+                }
+            }
+
+            DrawerPanel {
+                id: drawerPanel
+                anchors.fill: parent
+                shell: win.shell
+                variant: win.variant
+                dropHover: win.externalDrag && !ownDragging
+                onMenuOpenChanged: if (menuOpen === 0) win.maybeRetract()
+            }
         }
-    }
     }
 
     // ---- 顶边感应区：顶边右段一条 4 像素窄带，鼠标停 0.25 秒展开 ----
@@ -250,12 +325,12 @@ PanelWindow {
         screen: win.modelData
         anchors.top: true
         anchors.right: true
-        implicitWidth: L.DrawerSensorW
+        implicitWidth: win.card ? L.CardSensorW : L.DrawerSensorW
         implicitHeight: L.DrawerSensorH
         exclusionMode: ExclusionMode.Ignore
         color: "transparent"
         focusable: false
-        WlrLayershell.layer: WlrLayer.Overlay
+        WlrLayershell.layer: win.shell.desktop.edgeLayer
         WlrLayershell.namespace: "xitu-drawer-edge"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
@@ -279,6 +354,7 @@ PanelWindow {
                 id: edgeHover
                 onHoveredChanged: {
                     if (hovered) {
+                        win.shell.desktop.noteScreen(win.modelData);
                         edgeTimer.restart();
                         retractTimer.stop();
                     } else {

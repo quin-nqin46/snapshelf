@@ -10,6 +10,7 @@ import "fonts.js" as F
 // 同一个窗口铺满整屏，面板以外的透明区域接收点击就关。namespace xitu-gallery。
 PanelWindow {
     id: win
+    readonly property var galleryTheme: shell.theme
 
     required property var shell
 
@@ -93,8 +94,7 @@ PanelWindow {
     }
 
     // 没开就在聚焦屏打开；同一块屏上已开就关。开在别的屏上时，卸掉旧的再在聚焦屏打开。
-    function toggle() {
-        var s = focusedScreen();
+    function toggle(s) {
         if (!s) return;
         var same = hostScreen && hostScreen.name === s.name;
         if (open && same) {
@@ -571,6 +571,10 @@ PanelWindow {
         anchors.fill: parent
         acceptedButtons: Qt.AllButtons
         onClicked: if (!win.ignoreOutside) win.requestClose("outside")
+
+        HoverHandler {
+            onHoveredChanged: if (hovered) win.shell.desktop.noteScreen(win.hostScreen)
+        }
     }
 
     Item {
@@ -605,9 +609,9 @@ PanelWindow {
             anchors.fill: parent
             radius: 18
             clip: true
-            color: win.shell.theme.galleryBg
+            color: win.galleryTheme.gallerySurface
             border.width: 1
-            border.color: Qt.rgba(30 / 255, 40 / 255, 70 / 255, 0.12)
+            border.color: win.galleryTheme.galleryOutline
 
             // 点在面板上不关。铺在内容下面，空处的点击落在这里。
             MouseArea {
@@ -648,7 +652,7 @@ PanelWindow {
             Text {
                 id: title
                 text: "图库"
-                color: "#2E3440"
+                color: win.galleryTheme.galleryFg
                 font.pixelSize: 20
                 font.weight: Font.DemiBold
                 font.family: F.ui
@@ -661,7 +665,7 @@ PanelWindow {
             Text {
                 id: settingsLink
                 text: "设置…"
-                color: win.shell.theme.clipColor
+                color: win.galleryTheme.galleryAccent
                 font.pixelSize: 12
                 font.family: F.ui
                 anchors.left: parent.left
@@ -681,7 +685,7 @@ PanelWindow {
             Text {
                 id: foot
                 text: "保存 " + win.retention + " · 占用 " + win.formatSize(win.occupied)
-                color: "#8A8478"
+                color: win.galleryTheme.galleryFgDim
                 font.pixelSize: 11
                 font.family: F.ui
                 wrapMode: Text.Wrap
@@ -709,7 +713,7 @@ PanelWindow {
                     anchors.leftMargin: 8
                     anchors.rightMargin: 8
                     radius: 8
-                    color: "#EFDCD6"
+                    color: win.galleryTheme.gallerySelected
                     Behavior on y { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
                 }
 
@@ -732,7 +736,7 @@ PanelWindow {
                                 anchors.topMargin: 1
                                 anchors.bottomMargin: 1
                                 radius: 8
-                                color: "#F0E9DC"
+                                color: win.galleryTheme.galleryCountBg
                                 opacity: rowMouse.containsMouse ? 1 : 0
                                 Behavior on opacity { NumberAnimation { duration: 120 } }
                             }
@@ -741,7 +745,7 @@ PanelWindow {
                                 x: 20
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: modelData.label
-                                color: "#2E3440"
+                                color: win.galleryTheme.galleryFg
                                 font.pixelSize: 13
                                 font.family: F.ui
                             }
@@ -751,7 +755,7 @@ PanelWindow {
                                 anchors.rightMargin: 20
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: win.countOf(modelData.key)
-                                color: "#8A8478"
+                                color: win.galleryTheme.galleryFgDim
                                 font.pixelSize: 12
                                 font.family: F.ui
                             }
@@ -774,7 +778,7 @@ PanelWindow {
             anchors.top: parent.top
             anchors.bottom: parent.bottom
             width: 1
-            color: "#E3DAC8"
+            color: win.galleryTheme.galleryDivider
         }
 
         Item {
@@ -810,7 +814,7 @@ PanelWindow {
                         x: 16
                         y: 10
                         text: modelData.kind === "header" ? modelData.text : ""
-                        color: "#2E3440"
+                        color: win.galleryTheme.galleryFg
                         font.pixelSize: 14
                         font.weight: Font.DemiBold
                         font.family: F.ui
@@ -834,7 +838,7 @@ PanelWindow {
                 visible: win.loaded && win.order.length === 0
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
-                color: "#8A8478"
+                color: win.galleryTheme.galleryFgDim
                 font.pixelSize: 14
                 font.family: F.ui
                 text: "还没有图。截一张试试：" + win.capture
@@ -863,9 +867,9 @@ PanelWindow {
                     width: 196
                     height: menuCol.implicitHeight + 8
                     radius: 10
-                    color: win.shell.theme.galleryBg
+                    color: win.galleryTheme.gallerySurface
                     border.width: 1
-                    border.color: Qt.rgba(30 / 255, 40 / 255, 70 / 255, 0.12)
+                    border.color: win.galleryTheme.galleryOutline
                     clip: true
 
                     Column {
@@ -874,7 +878,7 @@ PanelWindow {
                         width: parent.width
 
                         MenuRow {
-                            label: "挂回绳上"
+                            label: "重新挂上"
                             onTriggered: {
                                 win.menuOpen = false;
                                 win.shell.hangBack(win.selectedInOrder());
@@ -915,11 +919,11 @@ PanelWindow {
                             width: parent.width - 16
                             x: 8
                             height: 1
-                            color: "#E3DAC8"
+                            color: win.galleryTheme.galleryDivider
                         }
                         MenuRow {
                             label: "删除"
-                            fg: win.shell.theme.clipColor
+                            fg: win.galleryTheme.galleryDanger
                             onTriggered: win.askDelete()
                         }
                     }
@@ -943,9 +947,9 @@ PanelWindow {
                     height: confirmCol.implicitHeight + 28
                     anchors.centerIn: parent
                     radius: 12
-                    color: win.shell.theme.galleryBg
+                    color: win.galleryTheme.gallerySurface
                     border.width: 1
-                    border.color: Qt.rgba(30 / 255, 40 / 255, 70 / 255, 0.12)
+                    border.color: win.galleryTheme.galleryOutline
 
                     MouseArea {
                         anchors.fill: parent
@@ -965,7 +969,7 @@ PanelWindow {
                             width: parent.width
                             text: win.confirmText
                             wrapMode: Text.Wrap
-                            color: "#2E3440"
+                            color: win.galleryTheme.galleryFg
                             font.pixelSize: 13
                             font.family: F.ui
                         }
@@ -978,14 +982,14 @@ PanelWindow {
                                 width: cancelText.implicitWidth + 28
                                 height: 32
                                 radius: 8
-                                color: cancelHit.containsMouse ? "#EFDCD6" : "transparent"
+                                color: cancelHit.containsMouse ? win.galleryTheme.galleryHover : "transparent"
                                 border.width: 1
-                                border.color: Qt.rgba(30 / 255, 40 / 255, 70 / 255, 0.12)
+                                border.color: win.galleryTheme.galleryOutline
                                 Text {
                                     id: cancelText
                                     anchors.centerIn: parent
                                     text: "取消"
-                                    color: "#2E3440"
+                                    color: win.galleryTheme.galleryFg
                                     font.pixelSize: 13
                                     font.family: F.ui
                                 }
@@ -1002,14 +1006,14 @@ PanelWindow {
                                 width: okText.implicitWidth + 28
                                 height: 32
                                 radius: 8
-                                color: okHit.containsMouse ? "#EFDCD6" : "transparent"
+                                color: okHit.containsMouse ? win.galleryTheme.galleryHover : "transparent"
                                 border.width: 1
-                                border.color: win.shell.theme.clipColor
+                                border.color: win.galleryTheme.galleryAccent
                                 Text {
                                     id: okText
                                     anchors.centerIn: parent
                                     text: "确定"
-                                    color: win.shell.theme.clipColor
+                                    color: win.galleryTheme.galleryAccent
                                     font.pixelSize: 13
                                     font.family: F.ui
                                 }
@@ -1031,17 +1035,17 @@ PanelWindow {
     component MenuRow: Rectangle {
         id: menuRow
         property string label: ""
-        property color fg: "#2E3440"
+        property color fg: win.galleryTheme.galleryFg
         property bool enabledRow: true
         signal triggered()
         width: parent ? parent.width : 196
         height: 32
-        color: rowHit.containsMouse && enabledRow ? "#EFDCD6" : "transparent"
+        color: rowHit.containsMouse && enabledRow ? win.galleryTheme.galleryHover : "transparent"
         Text {
             x: 12
             anchors.verticalCenter: parent.verticalCenter
             text: menuRow.label
-            color: menuRow.enabledRow ? menuRow.fg : "#B0AAA0"
+            color: menuRow.enabledRow ? menuRow.fg : win.galleryTheme.galleryFgDisabled
             font.pixelSize: 13
             font.family: F.ui
         }
@@ -1095,7 +1099,7 @@ PanelWindow {
                 id: plate
                 anchors.fill: parent
                 radius: 10
-                color: "white"
+                color: win.galleryTheme.galleryFrame
             }
 
             Rectangle {
@@ -1104,7 +1108,7 @@ PanelWindow {
                 width: 152
                 height: 120
                 radius: 6
-                color: photo.status === Image.Ready ? "transparent" : "#E8E0D4"
+                color: photo.status === Image.Ready ? "transparent" : win.galleryTheme.galleryPlaceholder
 
                 Image {
                     id: photo
@@ -1130,7 +1134,7 @@ PanelWindow {
                 x: 8
                 y: 134
                 text: String(thumb.item.time).slice(11, 16)
-                color: "#8A8478"
+                color: win.galleryTheme.galleryFgDim
                 font.pixelSize: 11
                 font.family: F.ui
             }
@@ -1140,7 +1144,7 @@ PanelWindow {
                 radius: 10
                 color: "transparent"
                 border.width: 2
-                border.color: win.shell.theme.clipColor
+                border.color: win.galleryTheme.galleryAccent
                 opacity: thumb.on ? 1 : 0
                 Behavior on opacity { NumberAnimation { duration: 120 } }
             }
@@ -1156,7 +1160,7 @@ PanelWindow {
                 Rectangle {
                     anchors.fill: parent
                     radius: 13
-                    color: Qt.rgba(1, 1, 1, 200 / 255)
+                    color: win.galleryTheme.galleryBadge
                     opacity: thumb.item.favorite ? 0 : 1
                 }
 
@@ -1182,7 +1186,7 @@ PanelWindow {
                             ctx.fillStyle = win.shell.theme.clipCss;
                             ctx.fill();
                         } else {
-                            ctx.strokeStyle = "#8A8478";
+                            ctx.strokeStyle = win.galleryTheme.galleryFgDim;
                             ctx.lineWidth = 1.4 / s;
                             ctx.lineJoin = "round";
                             ctx.stroke();

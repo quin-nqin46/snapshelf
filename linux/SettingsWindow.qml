@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -13,21 +14,20 @@ FloatingWindow {
 
     title: "系图设置"
     visible: false
-    color: "#F6F1E7"
+    color: paletteTheme.gallerySettingsSurface
     implicitWidth: 520
     implicitHeight: 600
     minimumSize: Qt.size(460, 520)
 
     readonly property string fontFamily: F.ui
-    readonly property color ink: "#2E3440"
-    readonly property color mute: "#8A8478"
-    readonly property color line: "#D9D0C1"
-    readonly property color accent: shell.theme.clipColor
+    readonly property var paletteTheme: shell.theme
 
     property bool loaded: false
     property var info: ({})
     property string pathText: ""
     property string status: ""
+    property string uiStatus: ""
+    property bool savingUi: false
     property string cleanResult: ""
     property bool busy: false
     property string pendingDest: ""
@@ -35,6 +35,7 @@ FloatingWindow {
 
     function show() {
         status = "";
+        uiStatus = "";
         cleanResult = "";
         askMove = false;
         reload();
@@ -54,6 +55,11 @@ FloatingWindow {
     }
 
     function setValue(key, value) {
+        if (key === "ui") {
+            if (savingUi || value === info.ui) return;
+            savingUi = true;
+            uiStatus = "";
+        }
         setJob.createObject(win, { key: key, value: String(value) });
     }
 
@@ -106,13 +112,28 @@ FloatingWindow {
                 onStreamFinished: {
                     if (text.trim() !== "") {
                         win.shell.log("设置 " + setProc.key + " = " + text.trim());
-                        win.shell.libraryTick++;
+                        if (setProc.key === "ui") {
+                            win.uiStatus = win.shell.uiOverride !== ""
+                                ? "已保存。取消 XITU_UI 并重启系图后生效。"
+                                : "已保存。重启系图后生效。";
+                        } else {
+                            win.shell.libraryTick++;
+                        }
                     }
-                    win.reload();
-                    setProc.destroy();
                 }
             }
-            stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") win.status = text.trim() }
+            stderr: StdioCollector {
+                onStreamFinished: {
+                    if (text.trim() === "") return;
+                    if (setProc.key === "ui") win.uiStatus = text.trim();
+                    else win.status = text.trim();
+                }
+            }
+            onExited: {
+                if (key === "ui") win.savingUi = false;
+                win.reload();
+                setProc.destroy();
+            }
         }
     }
 
@@ -169,16 +190,16 @@ FloatingWindow {
         stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") { win.busy = false; win.cleanResult = text.trim(); } }
     }
 
-    // ---- 小部件（内联组件看不到外面的 id，颜色写死，强调色从外面传）----
+    // ---- 小部件与窗口使用同一套配色 ----
     component Heading: Text {
-        color: "#2E3440"
+        color: win.paletteTheme.galleryFg
         font.family: F.ui
         font.pixelSize: 13
         font.weight: Font.DemiBold
     }
 
     component Note: Text {
-        color: "#8A8478"
+        color: win.paletteTheme.galleryFgDim
         font.family: F.ui
         font.pixelSize: 12
         wrapMode: Text.Wrap
@@ -187,18 +208,23 @@ FloatingWindow {
     component PlainButton: Rectangle {
         id: btn
         property string text
+        property bool danger: false
         signal clicked()
         implicitWidth: label.implicitWidth + 28
         implicitHeight: 28
         radius: 6
-        color: !btn.enabled ? "#EEE8DC" : area.pressed ? "#E4DACA" : area.containsMouse ? "#F1EADF" : "#FFFFFF"
-        border.color: "#D9D0C1"
+        color: !enabled ? win.paletteTheme.galleryButtonDisabled
+            : area.pressed ? win.paletteTheme.galleryButtonPressed
+            : area.containsMouse ? win.paletteTheme.galleryButtonHover : win.paletteTheme.galleryButtonBg
+        border.color: win.paletteTheme.galleryControlOutline
         border.width: 1
         Text {
             id: label
             anchors.centerIn: parent
             text: btn.text
-            color: btn.enabled ? "#2E3440" : "#8A8478"
+            color: !btn.enabled ? win.paletteTheme.galleryButtonFgDisabled
+                : btn.danger && win.paletteTheme.galleryFollowsSystem ? win.paletteTheme.galleryDanger
+                : win.paletteTheme.galleryButtonFg
             font.family: F.ui
             font.pixelSize: 12
         }
@@ -216,7 +242,6 @@ FloatingWindow {
         id: choice
         property string text
         property bool checked: false
-        property color accent: "#3D6FE0"
         signal picked()
         implicitWidth: row.implicitWidth
         implicitHeight: 26
@@ -227,26 +252,36 @@ FloatingWindow {
             Rectangle {
                 width: 14; height: 14; radius: 7
                 anchors.verticalCenter: parent.verticalCenter
-                color: "#FFFFFF"
-                border.color: choice.checked ? choice.accent : "#D9D0C1"
+                color: {
+                    var theme = win.paletteTheme;
+                    if (theme.galleryFollowsSystem) {
+                        if (choice.checked) return Qt.tint(theme.galleryInputBg, theme.gallerySelected);
+                        if (choiceHit.containsMouse && choice.enabled) return Qt.tint(theme.galleryInputBg, theme.galleryHover);
+                    }
+                    return theme.galleryInputBg;
+                }
+                border.color: choice.checked ? win.paletteTheme.galleryAccent : win.paletteTheme.galleryControlOutline
                 border.width: choice.checked ? 2 : 1
                 Rectangle {
                     anchors.centerIn: parent
                     width: 6; height: 6; radius: 3
-                    color: choice.accent
+                    color: win.paletteTheme.galleryAccent
                     visible: choice.checked
                 }
             }
             Text {
                 text: choice.text
-                color: "#2E3440"
+                color: !choice.enabled && win.paletteTheme.galleryFollowsSystem
+                    ? win.paletteTheme.galleryFgDisabled : win.paletteTheme.galleryFg
                 font.family: F.ui
                 font.pixelSize: 12
                 anchors.verticalCenter: parent.verticalCenter
             }
         }
         MouseArea {
+            id: choiceHit
             anchors.fill: parent
+            hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: if (!choice.checked) choice.picked()
         }
@@ -275,8 +310,8 @@ FloatingWindow {
                     width: parent.width - change.width - browse.width - 16
                     height: 28
                     radius: 6
-                    color: "#FFFFFF"
-                    border.color: pathInput.activeFocus ? win.accent : win.line
+                    color: win.paletteTheme.galleryInputBg
+                    border.color: pathInput.activeFocus ? win.paletteTheme.galleryAccent : win.paletteTheme.galleryControlOutline
                     border.width: pathInput.activeFocus ? 1.5 : 1
                     TextInput {
                         id: pathInput
@@ -287,7 +322,16 @@ FloatingWindow {
                         clip: true
                         text: win.pathText
                         onTextEdited: win.pathText = text
-                        color: win.ink
+                        color: !enabled && win.paletteTheme.galleryFollowsSystem
+                            ? win.paletteTheme.galleryFgDisabled : win.paletteTheme.galleryInputFg
+                        Binding on selectionColor {
+                            when: win.paletteTheme.galleryFollowsSystem
+                            value: win.paletteTheme.gallerySelectionBg
+                        }
+                        Binding on selectedTextColor {
+                            when: win.paletteTheme.galleryFollowsSystem
+                            value: win.paletteTheme.gallerySelectionFg
+                        }
                         selectByMouse: true
                         font.family: win.fontFamily
                         font.pixelSize: 12
@@ -318,8 +362,9 @@ FloatingWindow {
                 width: parent.width
                 height: askCol.implicitHeight + 20
                 radius: 8
-                color: "#FFFFFF"
-                border.color: win.line
+                color: win.paletteTheme.galleryFrame
+                border.color: win.paletteTheme.galleryFollowsSystem
+                    ? win.paletteTheme.galleryOutline : win.paletteTheme.galleryControlOutline
                 visible: win.askMove
                 Column {
                     id: askCol
@@ -328,7 +373,7 @@ FloatingWindow {
                     spacing: 8
                     Text {
                         text: "把现有 " + (win.info.count || 0) + " 张图搬到新位置吗？"
-                        color: win.ink
+                        color: win.paletteTheme.galleryInputFg
                         font.family: win.fontFamily
                         font.pixelSize: 12
                     }
@@ -352,19 +397,19 @@ FloatingWindow {
                     model: win.info.retentionOptions || []
                     Choice {
                         required property var modelData
-                        accent: win.accent
                         text: modelData.label
                         checked: win.info.retentionDays === modelData.days
                         onPicked: win.setValue("RetentionDays", modelData.days)
                     }
                 }
             }
-            Note { text: "收藏的和挂在绳上的不会被清理，过期的进回收站。"; width: parent.width }
+            Note { text: "过期图片会移到回收站。已收藏或仍在抽屉或绳子上的图片会保留。"; width: parent.width }
             Note { text: "图库 " + (win.info.count || 0) + " 张 · 占用 " + win.formatSize(win.info.occupied || 0); width: parent.width }
             Row {
                 spacing: 8
                 PlainButton {
                     text: sweepNow.running ? "清理中…" : "立即清理过期"
+                    danger: true
                     enabled: !win.busy && !sweepNow.running
                     onClicked: {
                         win.cleanResult = "";
@@ -384,7 +429,6 @@ FloatingWindow {
                 model: win.info.collectOptions || []
                 Choice {
                     required property var modelData
-                    accent: win.accent
                     text: modelData.label
                     checked: win.info.collect === modelData.value
                     onPicked: win.setValue("Collect", modelData.value)
@@ -392,13 +436,37 @@ FloatingWindow {
             }
             Note { text: "拖进来的和用快捷键挂上的不受这项影响。"; width: parent.width }
 
+            Item { width: 1; height: 12; visible: win.shell.standalone }
+            Heading { text: "界面"; visible: win.shell.standalone }
+            Row {
+                visible: win.shell.standalone
+                enabled: win.loaded && !win.savingUi
+                spacing: 14
+                Choice {
+                    text: "抽屉"
+                    checked: win.info.ui === "drawer"
+                    onPicked: win.setValue("ui", "drawer")
+                }
+                Choice {
+                    text: "绳子"
+                    checked: win.info.ui === "rope"
+                    onPicked: win.setValue("ui", "rope")
+                }
+            }
+            Note {
+                visible: win.shell.standalone
+                text: win.uiStatus || (win.shell.uiOverride !== ""
+                    ? "当前界面由 XITU_UI 覆盖。"
+                    : "更改后重启系图即可切换界面。")
+                width: parent.width
+            }
+
             Item { width: 1; height: 12 }
             Heading { text: "主题" }
             Repeater {
                 model: win.info.themes || []
                 Choice {
                     required property var modelData
-                    accent: win.accent
                     text: modelData.name
                     checked: win.shell.theme.themeId === modelData.id
                     onPicked: win.shell.theme.setTheme(modelData.id)

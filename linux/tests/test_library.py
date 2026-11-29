@@ -2,8 +2,10 @@
 
 import json
 import subprocess
+import sys
 import time
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -278,8 +280,8 @@ def test_auto_import_skips_non_screenshots_in_pictures_root(helper, library, sam
     assert "截图_" in capsys.readouterr().out
 
 
-def test_libc_has_prctl(helper):
-    assert helper._libc() is not None
+def test_libc_prctl_is_linux_only(helper):
+    assert (helper._libc() is not None) == sys.platform.startswith("linux")
 
 
 def test_run_missing_command_does_not_spin(helper, monkeypatch):
@@ -322,6 +324,34 @@ def test_clip_imports_plain_image(helper, library, monkeypatch, sample_png, caps
     assert helper.cmd_clip() == 0
     out = capsys.readouterr().out.strip()
     assert "剪贴板_" in out
+
+
+@pytest.mark.parametrize("elapsed, suppressed", [(14, True), (15, False)])
+def test_clip_matches_recent_pixels_after_reencoding(helper, library, monkeypatch, sample_png, capsys,
+                                              elapsed, suppressed):
+    clock = [1000.0]
+    monkeypatch.setattr(helper.time, "time", lambda: clock[0])
+    original = helper.import_bytes(sample_png, "截图", WHEN)
+    # 收藏后路径改变，像素和入库时间不变。
+    assert helper.cmd_favorite(str(original), "1") == 0
+    capsys.readouterr()
+    encoded = make_image(mode="RGBA", color=(200, 30, 60, 255))
+    assert encoded != sample_png
+    monkeypatch.setattr(subprocess, "run", FakeWlPaste(["image/png"], {"image/png": encoded}))
+    clock[0] += elapsed
+    assert helper.cmd_clip() == 0
+    assert (capsys.readouterr().out == "") is suppressed
+    assert len(list(helper.owned_files(library))) == (1 if suppressed else 2)
+
+
+def test_clip_pixel_match_falls_back_to_bytes_without_pillow(helper, library, monkeypatch, sample_png, capsys):
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    assert helper.pixel_hash(sample_png) == helper.sha256_bytes(sample_png)
+    assert helper.import_bytes(sample_png, "文件") is not None
+    monkeypatch.setattr(subprocess, "run", FakeWlPaste(["image/png"], {"image/png": sample_png}))
+    assert helper.cmd_clip() == 0
+    assert capsys.readouterr().out == ""
+    assert len(list(helper.owned_files(library))) == 1
 
 
 def test_clip_ignores_text(helper, library, monkeypatch, capsys):
@@ -458,6 +488,7 @@ def test_settings_get_defaults(helper, library, capsys):
     assert data["retentionDays"] == 30
     assert [o["days"] for o in data["retentionOptions"]] == [7, 30, 90, 365, 0]
     assert data["collect"] == "all"
+    assert data["ui"] == "drawer"
     assert [o["value"] for o in data["collectOptions"]] == ["all", "screenshots", "own"]
     assert data["theme"] == "polaroid-blue"
     assert any(t["id"] == "red-rope" for t in data["themes"])
@@ -465,7 +496,10 @@ def test_settings_get_defaults(helper, library, capsys):
     assert data["occupied"] > 0
 
 
-@pytest.mark.parametrize("key, value, stored", [("RetentionDays", "7", 7), ("RetentionDays", "0", 0), ("Collect", "own", "own")])
+@pytest.mark.parametrize("key, value, stored", [
+    ("RetentionDays", "7", 7), ("RetentionDays", "0", 0), ("Collect", "own", "own"),
+    ("ui", "rope", "rope"), ("ui", "drawer", "drawer"),
+])
 def test_settings_set_keeps_other_fields(helper, library, key, value, stored):
     assert helper.cmd_settings_set(key, value) == 0
     data = json.loads(helper.SETTINGS_FILE.read_text(encoding="utf-8"))
@@ -473,7 +507,10 @@ def test_settings_set_keeps_other_fields(helper, library, key, value, stored):
     assert data["LibraryPath"] == str(library)
 
 
-@pytest.mark.parametrize("key, value", [("RetentionDays", "14"), ("RetentionDays", "x"), ("Collect", "nope"), ("Theme", "red-rope")])
+@pytest.mark.parametrize("key, value", [
+    ("RetentionDays", "14"), ("RetentionDays", "x"), ("Collect", "nope"), ("Theme", "red-rope"),
+    ("ui", "edge"),
+])
 def test_settings_set_rejects_bad_values(helper, library, key, value):
     before = helper.SETTINGS_FILE.read_text(encoding="utf-8")
     assert helper.cmd_settings_set(key, value) == 1
@@ -652,6 +689,58 @@ def test_capture_cancelled(helper, library, monkeypatch, capsys):
     assert not any(c[0] == "grim" for c in calls)
 
 
+@pytest.mark.parametrize("env, expected", [
+    ({"XDG_CURRENT_DESKTOP": "wayland:kDe"}, True),
+    ({"KDE_FULL_SESSION": "true"}, True),
+    ({"XDG_CURRENT_DESKTOP": "mockKDE"}, False),
+    ({"XDG_CURRENT_DESKTOP": "KDE", "SWAYSOCK": "/sway"}, False),
+    ({"KDE_FULL_SESSION": "true", "HYPRLAND_INSTANCE_SIGNATURE": "hypr"}, False),
+])
+def test_kde_session_and_editor(helper, env, expected):
+    assert helper.is_kde_session(env) is expected
+    name, command = helper.editor_command("/p/a.png", env, _which("spectacle", "satty"))
+    assert name == ("spectacle" if expected else "satty")
+    if expected:
+        assert command == ["spectacle", "-E", "/p/a.png"]
+        assert helper.editor_command("/p/a.png", dict(env, XITU_EDITOR="custom"), _which("spectacle"))[0] == "custom"
+
+
+@pytest.mark.parametrize("kde, save, copy", [
+    (True, True, True), (True, False, True), (False, True, False),
+])
+def test_capture_spectacle(helper, library, monkeypatch, tmp_path, sample_png, capsys, kde, save, copy):
+    if kde:
+        monkeypatch.setenv("XDG_CURRENT_DESKTOP", "plasma:KDE")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr("shutil.which", _which(*(["spectacle", "grim", "slurp"] if kde else ["spectacle"])))
+    helper.SETTINGS_FILE.write_text(json.dumps({"LibraryPath": str(library), "CopyToClipboard": copy}))
+    copied = []
+    monkeypatch.setattr(helper, "cmd_copy", copied.append)
+
+    def run(cmd, **kwargs):
+        assert cmd[:-1] == ["spectacle", "-b", "-n", "-r", "-k", "-o"]
+        out = Path(cmd[-1])
+        assert out.parent.parent == tmp_path
+        assert out.name.endswith(".png")
+        if save:
+            out.write_bytes(sample_png)
+        return SimpleNamespace(returncode=0 if save else 1)
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    assert helper.cmd_capture() == 0
+    assert list(tmp_path.glob("xitu-capture-*")) == []
+    out, err = capsys.readouterr()
+    assert err == ""
+    if save:
+        result = json.loads(out)
+        assert set(result) == {"path", "imageWidth", "imageHeight"}
+        assert (result["imageWidth"], result["imageHeight"]) == (8, 6)
+        assert Path(result["path"]).read_bytes() == sample_png
+        assert copied == ([result["path"]] if copy else [])
+    else:
+        assert out == "" and copied == [] and not list(helper.owned_files(library))
+
+
 @pytest.mark.parametrize("clients, want", [
     ([], ""),   # 空工作区、Sway 等没有 hyprctl：不能给 slurp 一个空行，否则它报 invalid box format 退出
     ([{"at": [1, 2], "size": [3, 4], "workspace": {"id": 1}, "title": "t"}], "1,2 3x4 t\n"),
@@ -741,8 +830,15 @@ def test_capture_boxes_by_desktop(helper, monkeypatch, env, want):
 
 
 def test_capture_without_tools(helper, library, monkeypatch):
-    monkeypatch.setattr("shutil.which", lambda name: None if name == "slurp" else "/usr/bin/" + name)
+    monkeypatch.setattr("shutil.which", _which("grim"))
     assert helper.cmd_capture() == 3
+
+
+def test_capture_kde_requires_spectacle(helper, monkeypatch, capsys):
+    monkeypatch.setenv("KDE_FULL_SESSION", "true")
+    monkeypatch.setattr("shutil.which", _which("grim", "slurp"))
+    assert helper.cmd_capture() == 3
+    assert "Spectacle".lower() in capsys.readouterr().err.lower()
 
 
 # ---- 另存为 ----

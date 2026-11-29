@@ -6,9 +6,10 @@
         - ipc peek 放下绳子
         - 全屏窗口时 ipc peek 不放下
   kwin  kwin_wayland --virtual（KDE 的合成器，无头，两块虚拟屏），没有 foreign-toplevel：
-        - 启动后桌面后端是 other，两块屏各有一根绳子，没有 QML 报错
-        - ipc peek 放下绳子（兜底在第一块屏）
-        - 全屏窗口时照样放下（README 写明的 KDE 限制，这里只记录，不算失败）
+        - 启动后桌面后端是 kwin，顶边感应条在 Top 层
+        - ipc peek 放下绳子，主动唤出在全屏时仍有效
+        - 没装 Spectacle 时截图给出提示
+        - Spectacle 保存当前屏后映射截图选区浮层
 
 没法在 KWin 上截屏（不支持 wlr-screencopy），所以放没放下看日志：XITU_DEBUG_REVEAL=1 时
 RopeWindow 每次放下记「放下 <屏>」，因全屏不放下记「全屏，不放下 <屏>」。
@@ -38,6 +39,9 @@ class DesktopRun(Run):
         self.qs = None
         self.env["XITU_DEBUG_REVEAL"] = "1"
         self.env["XDG_CURRENT_DESKTOP"] = {"niri": "niri", "kwin": "KDE"}[desktop]
+        if desktop == "kwin":
+            self.env["WAYLAND_DEBUG"] = "client"
+            Path(self.env["XDG_CONFIG_HOME"]).mkdir(parents=True, exist_ok=True)
 
     def wayland_sockets(self):
         rt = Path(self.env["XDG_RUNTIME_DIR"])
@@ -141,14 +145,17 @@ class DesktopRun(Run):
 
 
 def scenario(r: DesktopRun):
-    want_screens = 2 if r.desktop == "kwin" else 1
+    kwin = r.desktop == "kwin"
+    backend = "kwin" if kwin else "other"
 
-    @r.step("启动：桌面后端 other，不碰 Hyprland")
+    @r.step(f"启动：桌面后端 {backend}")
     def _():
-        r.wait_log(r"\[xitu\] 桌面后端：other", 3, "桌面后端：other")
+        r.wait_log(rf"\[xitu\] 桌面后端：{backend}", 3)
         if re.search(r"[Hh]yprland", r.log_text()):
             raise AssertionError("不该加载 Quickshell.Hyprland")
-        return f"{want_screens} 块屏"
+        if kwin:
+            # layer-shell 协议里 Top 为 2，Overlay 为 3。
+            r.wait_log(r'get_layer_surface\([^\n]+, 2, "xitu-edge"\)', 4, "两块屏的 Top 层感应条", count=2)
     _()
 
     @r.step("ipc peek 放下绳子")
@@ -156,6 +163,8 @@ def scenario(r: DesktopRun):
         n = r.reveals()
         r.ipc("peek")
         r.wait_until(lambda: r.reveals() > n, 4, "日志「放下」")
+        if kwin:
+            r.wait_log(r'get_layer_surface\([^\n]+, 3, "xitu-rope"\)', 4, "绳子主体在 Overlay 层")
         time.sleep(0.6)
         r.maybe_shot("peek")
         return re.findall(r"\[xitu\] 放下 (\S+)", r.log_text())[-1]
@@ -171,9 +180,10 @@ def scenario(r: DesktopRun):
             time.sleep(1.5)
             r.maybe_shot("全屏时-peek")
             revealed, blocked = r.reveals() > n, r.blocked() > b
-            if r.desktop == "kwin":
-                # KDE 不给窗口信息：已知会放下，只记录
-                return "放下了（KDE 已知限制）" if revealed else ("没放下" if blocked else "没反应")
+            if kwin:
+                if not revealed or blocked:
+                    raise AssertionError("KWin 全屏时主动 peek 仍应放下")
+                return "主动唤出生效"
             if revealed or not blocked:
                 raise AssertionError(f"全屏时应该不放下：放下={revealed} 拦下={blocked}")
             return "没放下"
@@ -193,11 +203,37 @@ def scenario(r: DesktopRun):
     @r.step("图库窗口能打开")
     def _():
         r.ipc("gallery")
+        r.wait_log(r"\[xitu\] 图库打开于 ", 4)
         time.sleep(1.5)
         r.maybe_shot("图库")
         r.ipc("closeGallery")
         time.sleep(0.5)
     _()
+
+    if kwin:
+        @r.step("缺 Spectacle 时截图给出提示")
+        def _():
+            r.ipc("capture")
+            r.wait_until(lambda: any("spectacle" in line for line in r.calls("notify-send")),
+                         4, "缺 Spectacle 的截图通知")
+        _()
+
+        @r.step("冻结当前屏后显示截图浮层")
+        def _():
+            # 虚拟 KWin 不需要安装或授权 Spectacle。用与输出等大的 PNG 验证界面路径。
+            r.sample("frozen.png", (1280, 720), (40, 45, 50), "KWin")
+            stub = r.tmp / "stubs/spectacle"
+            stub.write_text(
+                '#!/bin/sh\n'
+                '[ "$#" = 6 ] && [ "$1 $2 $3 $4 $5" = "-b -n -m --new-instance -o" ] || exit 1\n'
+                'cp "$(dirname "$0")/../frozen.png" "$6"\n'
+            )
+            stub.chmod(0o755)
+            r.ipc("capture")
+            r.wait_log(r'get_layer_surface\([^\n]+, 3, "dock"\)', 8, "截图浮层在 Overlay 层，KWin 下不参与窗口动画")
+            runtime = Path(r.env["XDG_RUNTIME_DIR"])
+            assert list(runtime.glob("xitu-capture-*/frozen.png")), "选区浮层需要保持冻结图可用"
+        _()
 
 
 def main():

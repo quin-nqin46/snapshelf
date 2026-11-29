@@ -35,12 +35,15 @@ def helper(tmp_path, monkeypatch):
     monkeypatch.setattr(h, "STATE_FILE", data / "state.json")
     monkeypatch.setattr(h, "SETTINGS_FILE", data / "settings.json")
     monkeypatch.setattr(h, "HASH_CACHE", data / "hashes.json")
+    monkeypatch.setattr(h, "RECENT_IMPORTS", data / "recent-imports.json")
     monkeypatch.setattr(h, "OWN_CLIP", data / "own-clipboard.json")
     monkeypatch.setattr(h, "LOG_FILE", data / "log.txt")
     monkeypatch.setattr(h, "pictures_dir", lambda: pictures)
     monkeypatch.setattr(h, "_xdg_screenshots_dir", lambda: None)
     monkeypatch.delenv("XITU_SCREENSHOT_DIR", raising=False)
     monkeypatch.delenv("XDG_SCREENSHOTS_DIR", raising=False)
+    monkeypatch.delenv("KDE_FULL_SESSION", raising=False)
+    monkeypatch.delenv("XDG_CURRENT_DESKTOP", raising=False)
     return h
 
 
