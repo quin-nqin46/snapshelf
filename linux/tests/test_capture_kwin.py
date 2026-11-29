@@ -66,6 +66,7 @@ def test_prepare_filters_clips_and_reverses_window_stack(helper, runtime, monkey
                 {"x": 130, "y": 75.5, "w": 30, "h": 24.5},
                 {"x": 0, "y": 0, "w": 79.5, "h": 41},
             ],
+            "cursor": None,   # 替身快照不带光标
         }
         return "done\n"
 
@@ -108,6 +109,25 @@ def test_prepare_ignores_rounded_qt_pixel_ratio(helper, runtime, monkeypatch, ca
     assert helper.main(["capture-prepare", "DP-8", "0", "0", "2327", "1309", "2"]) == 0
     shot = json.loads(capsys.readouterr().out)
     assert round(shot["scale"], 3) == 1.100 and round(shot["scaleY"], 3) == 1.100
+
+
+@pytest.mark.parametrize("cursor, expected", [
+    ({"x": 1700.5, "y": 300}, {"x": 194.5, "y": 300.0}),   # 右边那块屏，减去屏幕偏移
+    ({"x": 1200, "y": 300}, None),                          # 在左边的笔记本屏上
+    (None, None),                                           # 脚本取不到光标
+])
+def test_prepare_reports_cursor_inside_target_screen(helper, runtime, monkeypatch, capsys, cursor, expected):
+    """浮层映射前就按光标所在窗口高亮，避免先整屏压暗再亮起的一闪。"""
+    def freeze(path):
+        Image.new("RGB", (2560, 1440)).save(path)
+        return (2560, 1440)
+
+    monkeypatch.setattr(helper, "query_kwin_capture",
+                        lambda _: {"screen": "DP-8", "windows": [], "cursor": cursor})
+    monkeypatch.setattr(helper, "freeze_spectacle", freeze)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert helper.main(["capture-prepare", "DP-8", "1506", "0", "2327", "1309", "2"]) == 0
+    assert json.loads(capsys.readouterr().out)["cursor"] == expected
 
 
 def test_prepare_rejects_frozen_image_from_other_screen(helper, runtime, monkeypatch, capsys):

@@ -1579,8 +1579,10 @@ for (var i = 0; i < stack.length; i++) {
         x: g.x, y: g.y, w: g.width, h: g.height
     });
 }
+var cursor = workspace.cursorPos;
 callDBus("%SERVICE%", "/", "org.xitu.Capture", "windows", JSON.stringify({
     screen: screen ? screen.name : "",
+    cursor: cursor ? {x: cursor.x, y: cursor.y} : null,
     desktop: desktop ? desktop.id : "",
     activity: workspace.currentActivity || "",
     windows: windows
@@ -1678,6 +1680,16 @@ def kwin_capture_boxes(snapshot, screen, x, y, w, h):
     return boxes
 
 
+def kwin_capture_cursor(snapshot, x, y, w, h):
+    """按快捷键时的光标位置，换算到这块屏内；不在屏上或取不到时返回 None。"""
+    cursor = snapshot.get("cursor")
+    try:
+        cx, cy = float(cursor["x"]) - x, float(cursor["y"]) - y
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {"x": cx, "y": cy} if 0 <= cx < w and 0 <= cy < h else None
+
+
 def freeze_spectacle(path):
     from PIL import Image
 
@@ -1714,6 +1726,7 @@ def cmd_capture_prepare(screen, x, y, w, h, dpr):
             directory = Path(directory)
             path = directory / "frozen.png"
             boxes = []
+            cursor = None
             active = ""
             with ThreadPoolExecutor(max_workers=1) as workers:
                 image = workers.submit(freeze_spectacle, path)
@@ -1721,6 +1734,7 @@ def cmd_capture_prepare(screen, x, y, w, h, dpr):
                     snapshot = query_kwin_capture(directory)
                     active = snapshot["screen"]
                     boxes = kwin_capture_boxes(snapshot, screen, x, y, w, h)
+                    cursor = kwin_capture_cursor(snapshot, x, y, w, h)
                 except Exception as e:
                     log(f"KWin 窗口列表不可用：{e}")
                 pw, ph = image.result()
@@ -1730,7 +1744,7 @@ def cmd_capture_prepare(screen, x, y, w, h, dpr):
             if (active and active != screen) or abs(pw / ph - w / h) > 0.01 * (w / h):
                 raise OSError("冻结图与目标屏幕不一致")
             shot = {"path": str(path), "screen": screen, "x": x, "y": y, "w": w, "h": h,
-                    "scale": pw / w, "scaleY": ph / h, "windows": boxes}
+                    "scale": pw / w, "scaleY": ph / h, "windows": boxes, "cursor": cursor}
             print(json.dumps(shot, ensure_ascii=False), flush=True)
             # 界面关闭或裁剪完成后释放 stdin；临时图始终由创建它的进程清理。
             sys.stdin.readline()

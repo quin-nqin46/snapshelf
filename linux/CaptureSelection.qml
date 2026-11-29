@@ -19,7 +19,13 @@ PanelWindow {
     // 冻结图就绪后锁住，不再跟着 Image.status 走：窗口一映射，里面的 Image 会重新加载，
     // status 回到 Loading 又把窗口隐藏，形成「visible」绑定循环，浮层永远出不来。
     property bool imageReady: false
-    onShotChanged: imageReady = false
+    // 浮层刚映射时合成器还没把光标交给它，先按快捷键时的光标位置高亮窗口；
+    // 否则头一两帧整屏压暗、随后光标下的窗口才亮起，看着像闪了一下。
+    property bool pointerSeen: false
+    onShotChanged: {
+        imageReady = false;
+        pointerSeen = false;
+    }
     visible: shot !== null && hostScreen !== null && imageReady
     color: "black"
     anchors.top: true
@@ -78,7 +84,9 @@ PanelWindow {
             anchors.fill: parent
             readonly property color tint: Qt.rgba(0, 0, 0, 0.35)
             readonly property rect box: pointer.dragging ? pointer.dragBox
-                : pointer.containsMouse ? win.windowAt(pointer.mouseX, pointer.mouseY) : Qt.rect(0, 0, 0, 0)
+                : pointer.containsMouse ? win.windowAt(pointer.mouseX, pointer.mouseY)
+                : !win.pointerSeen && win.shot && win.shot.cursor ? win.windowAt(win.shot.cursor.x, win.shot.cursor.y)
+                : Qt.rect(0, 0, 0, 0)
             readonly property bool marked: box.width > 0 && box.height > 0
 
             Rectangle { width: parent.width; height: shade.marked ? shade.box.y : parent.height; color: shade.tint }
@@ -145,6 +153,7 @@ PanelWindow {
             property point start
             property bool dragging: false
             property rect dragBox
+            onContainsMouseChanged: if (containsMouse) win.pointerSeen = true
 
             function updateDrag(px, py) {
                 var dx = px - start.x, dy = py - start.y;
