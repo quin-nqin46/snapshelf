@@ -120,6 +120,19 @@ Item {
     readonly property color galleryPlaceholder: galleryFollowsSystem ? schemeColor("viewAlternate") : "#E8E0D4"
     readonly property color galleryAccent: galleryFollowsSystem ? schemeColor("primary") : clipColor
     readonly property color galleryDanger: galleryFollowsSystem ? schemeColor("error") : clipColor
+    // 设置的纸面底色固定，控件的备用颜色保留原来的各个状态。
+    readonly property color gallerySettingsSurface: galleryFollowsSystem ? gallerySurface : "#F6F1E7"
+    readonly property color galleryControlOutline: galleryFollowsSystem ? schemeColor("outline") : "#D9D0C1"
+    readonly property color galleryInputBg: galleryFrame
+    readonly property color galleryInputFg: galleryFollowsSystem ? schemeColor("onView") : galleryFg
+    readonly property color galleryButtonBg: galleryFollowsSystem ? schemeColor("surfaceContainer") : "white"
+    readonly property color galleryButtonFg: galleryFollowsSystem ? schemeColor("onButton") : galleryFg
+    readonly property color galleryButtonHover: galleryFollowsSystem ? Qt.tint(galleryButtonBg, galleryHover) : "#F1EADF"
+    readonly property color galleryButtonPressed: galleryFollowsSystem ? Qt.tint(galleryButtonBg, gallerySelected) : "#E4DACA"
+    readonly property color galleryButtonDisabled: galleryFollowsSystem ? galleryButtonBg : "#EEE8DC"
+    readonly property color galleryButtonFgDisabled: galleryFollowsSystem ? galleryFgDisabled : galleryFgDim
+    readonly property color gallerySelectionBg: galleryFollowsSystem ? schemeColor("selection") : galleryAccent
+    readonly property color gallerySelectionFg: galleryFollowsSystem ? schemeColor("onSelection") : galleryFg
 
     property string themeLines: "polaroid-blue 主题蓝绳 + 拍立得\nred-rope 红绳\ngraphite 石墨细线\nlinen 柔和麻绳"
     property var queue: []
@@ -266,15 +279,21 @@ Item {
     }
 
     function schemeColor(key) {
+        var fallback = key === "viewSurface" || key === "viewAlternate" || key === "surfaceContainerHigh"
+            ? "surfaceContainer" : key;
+        if (key === "onView" || key === "onButton") fallback = "onSurface";
+        if (key === "selection") fallback = "primary";
+        if (key === "onSelection") fallback = "surface";
         if (schemeReady) {
             var m3Key = key === "viewSurface" ? "surfaceContainer"
-                : key === "viewAlternate" ? "surfaceContainerHigh" : key;
+                : key === "viewAlternate" ? "surfaceContainerHigh"
+                : key === "onSelection" ? "onPrimary"
+                : key === "onView" || key === "onButton" || key === "selection" ? fallback : key;
             if (scheme[m3Key]) return paint("#" + scheme[m3Key]);
+            if (key === "onSelection" && scheme.surface) return paint("#" + scheme.surface);
         } else if (followKde && (hasKdePalette || key === "primary") && kdeScheme[key]) {
             return kdeScheme[key];
         }
-        var fallback = key === "viewSurface" || key === "viewAlternate" || key === "surfaceContainerHigh"
-            ? "surfaceContainer" : key;
         if (fallback === "error") return paint("#D47676");
         return paint(schemeDefaults[fallback] || "transparent");
     }
@@ -318,6 +337,8 @@ Item {
             surfaceContainerHigh: alternate || button || surface,
             viewSurface: view || button || surface,
             viewAlternate: alternate || view || button || surface,
+            onView: kdeColor(values["[Colors:View]ForegroundNormal"]) || fg,
+            onButton: kdeColor(values["[Colors:Button]ForegroundNormal"]) || fg,
             hover: kdeColor(values["[Colors:Window]DecorationHover"])
                 || kdeColor(values["[Colors:View]DecorationHover"]),
             error: kdeColor(values["[Colors:Window]ForegroundNegative"]),
@@ -325,6 +346,8 @@ Item {
             onSurfaceVariant: kdeColor(values["[Colors:Window]ForegroundInactive"]) || fg,
             primary: kdeColor(values["[General]AccentColor"])
                 || kdeColor(values["[Colors:Selection]BackgroundNormal"]),
+            selection: kdeColor(values["[Colors:Selection]BackgroundNormal"]),
+            onSelection: kdeColor(values["[Colors:Selection]ForegroundNormal"]) || surface,
             outline: outline,
             outlineVariant: surface && outline
                 ? Qt.tint(surface, Qt.rgba(outline.r, outline.g, outline.b, 0.4)) : undefined

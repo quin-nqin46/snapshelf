@@ -62,7 +62,7 @@ Capture with Ctrl+Shift+A. If another app (WeChat, QQ, …) already owns that ke
    The script checks dependencies and prints the install command for your distro when something is missing (it never runs sudo itself); copies the app to `~/.local/share/Xitu/app` and a `xitu` command to `~/.local/bin/xitu`; then sets up start at login and Ctrl+Shift+A capture for your desktop: on Hyprland it writes `~/.config/hypr/xitu.conf` and asks before adding a `source` line to `hyprland.conf`; on Sway it writes `~/.config/sway/xitu.conf` and asks before adding an `include` line to `config`; on niri it prints the two lines to add to `config.kdl` (also saved as `~/.config/niri/xitu.kdl`); on KDE it writes `~/.config/autostart/xitu.desktop` and registers the screenshot shortcut through KGlobalAccel. It preserves any existing Ctrl+Shift+A binding and prints manual setup instructions if automatic registration is unavailable. Run inside one of these desktops, it starts Xitu right away.
 3. After installing any missing packages, run `xitu start` (or log in again).
 
-Required packages: quickshell, python3 with Pillow, wl-clipboard, inotify-tools, xdg-utils, gio (glib2). Optional: Spectacle and gdbus (capture, active output and shortcut registration on KDE), grim and slurp (built-in capture on other desktops), xdg-user-dirs, libnotify (notifications about missing packages), zenity or kdialog (Save As, folder picker), satty or swappy (editing). `sh linux/install.sh --check` only checks. At startup Xitu also shows a notification if a required package is missing.
+Required packages: quickshell, python3 with Pillow, wl-clipboard, inotify-tools, xdg-utils, gio (glib2). Optional: Spectacle and gdbus (capture, active output and shortcut registration on KDE), dbus-python and PyGObject (click-to-select windows on KDE), grim and slurp (built-in capture on other desktops), xdg-user-dirs, libnotify (notifications about missing packages), zenity or kdialog (Save As, folder picker), satty or swappy (editing). `sh linux/install.sh --check` checks dependencies. At startup Xitu also shows a notification if a required package is missing.
 
 Everyday commands: `xitu` (show or hide the drawer or rope), `xitu capture`, `xitu gallery`, `xitu settings`, `xitu quit`. Uninstall with `sh linux/install.sh --uninstall`; the gallery and settings are kept.
 
@@ -77,7 +77,7 @@ Desktop support:
 | Hyprland | full | |
 | Sway | full | clicking a window while capturing grabs that window, as on Hyprland |
 | niri, river and other wlroots compositors | full | focus and fullscreen tracking via wlr-foreign-toplevel; capture is drag or whole screen only |
-| KDE Plasma (Wayland) | supported | shortcuts use KWin’s active output, with the last screen touched by the pointer as a fallback. Fullscreen windows suppress edge hover, and shortcuts still open the UI. Capture and editing use Spectacle. Clipboard and drag-and-drop were verified on Plasma 6.8 hardware before the port. |
+| KDE Plasma (Wayland) | supported | Shortcuts use KWin’s active output, with the last screen touched by the pointer as a fallback. Fullscreen windows suppress edge hover, and shortcuts still open the UI. Spectacle freezes the current screen for window and region selection in Xitu. Spectacle also handles editing. Clipboard and drag-and-drop were verified on Plasma 6.8 hardware before the port. |
 | GNOME, any X11 session | not supported | no layer-shell or clipboard watching |
 
 ## Features
@@ -174,13 +174,13 @@ Keyboard shortcuts and menu entries talk over IPC:
 qs ipc -p linux call xitu toggle
 ```
 
-Built-in capture uses Ctrl+Shift+A. KDE selects a region with `spectacle`. Other desktops use `grim` and `slurp` when available, with support for selecting a region, window, or screen. The installer configures the shortcut by desktop. To bind it manually in Hyprland, add this line (on Sway, use `bindsym Ctrl+Shift+a exec …`):
+Built-in capture uses Ctrl+Shift+A. On KDE, Xitu freezes the active screen and highlights the topmost window under the pointer. Click a window, drag a rectangle, or click outside any window to capture the whole screen. Press Esc or right-click to cancel. Other desktops use `grim` and `slurp` when available for region or screen selection. Hyprland and Sway also support window selection. The installer configures the shortcut by desktop. To bind it manually in Hyprland, add this line (on Sway, use `bindsym Ctrl+Shift+a exec …`):
 
 ```
 bind = CTRL SHIFT, A, exec, qs ipc -p /path/to/xitu/linux call xitu capture
 ```
 
-The shot goes into the gallery and is copied unless `CopyToClipboard` is `false`. It flies from the selected region to the large drawer tile or its place on the rope. Spectacle provides no region coordinates, so its preview starts at the center of the target screen. If the capture tools are missing, Xitu prompts you to use the system screenshot shortcut. Images saved to the screenshot folder can still be imported automatically.
+The shot goes into the gallery and is copied unless `CopyToClipboard` is `false`. It flies from the selected region to the large drawer tile or its place on the rope. If KDE’s window list is unavailable, you can still drag a region or click to capture the whole screen. If freezing the screen fails, Xitu uses Spectacle’s region selector and the preview starts at the center of the target screen. If the capture tools are missing, Xitu prompts you to use the system screenshot shortcut. Images saved to the screenshot folder can still be imported automatically.
 
 Functions on IPC target `xitu`: `toggle`, `peek`, `clear`, `hang <path>`, `openLibrary`, `gallery`, `closeGallery`, `settings`, `capture`, `quit`, `setTheme <id>`, `themes`, `nextTheme`.
 
@@ -191,7 +191,7 @@ Xitu runs on its own with `qs -p linux`; Caelestia is not required.
 - Rope theme: `shared/themes/caelestia.json` is a rope theme in Caelestia's palette; switch to it with `qs ipc -p linux call xitu setTheme caelestia`.
 - Embedding: the background logic lives in `linux/XituCore.qml`, separate from the windows, so another Quickshell shell can host it.
 
-The drawer and gallery read Caelestia’s `scheme.json` first and KDE’s `kdeglobals` second, with built-in colors as a fallback. To override a rope theme’s `accent`, point both environment variables below at files provided by your shell. Without a usable override, KDE sessions use the system accent and other sessions keep the theme’s accent.
+The drawer, gallery, and Settings read Caelestia’s `scheme.json` first and KDE’s `kdeglobals` second, with built-in colors as a fallback. To override a rope theme’s `accent`, point both environment variables below at files provided by your shell. Without a usable override, KDE sessions use the system accent and other sessions keep the theme’s accent.
 
 - `XITU_ACCENT_QML` — a QML file containing an `activeWorkspaceBackground` color
 - `XITU_ACCENT_STATE` — an env file containing a `theme=light|dark` line

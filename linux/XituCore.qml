@@ -340,24 +340,101 @@ Scope {
     property var flyHandler: null
     property bool capturePending: false
     property string captureScreenName: ""
+    property var preparedCapture: null
     function flightHandled(shot, screen) {
         if (!flyHandler) return false;
         try { return !!flyHandler(shot, screen); } catch (e) { log("飞行失败：" + e); return false; }
     }
 
     function capture() {
-        if (capturePending || captureProc.running) return;
+        if (capturePending || captureProc.running || prepareProc.running) return;
         capturePending = true;
         desktop.withFocusedScreen(screen => {
             root.captureScreenName = screen ? screen.name : "";
-            captureProc.running = true;
+            if (desktop.isKWin && screen) {
+                prepareProc.ready = false;
+                prepareProc.command = ["python3", root.helper, "capture-prepare", screen.name]
+                    .concat([screen.x, screen.y, screen.width, screen.height, screen.devicePixelRatio].map(String));
+                prepareProc.running = true;
+            } else {
+                root.startLegacyCapture();
+            }
             root.capturePending = false;
         });
     }
 
+    function startLegacyCapture() {
+        captureProc.command = ["python3", helper, "capture"];
+        captureProc.running = true;
+    }
+
+    function releaseCapture() {
+        preparedCapture = null;
+        if (prepareProc.running) prepareProc.write("done\n");
+    }
+
+    Process {
+        id: prepareProc
+        property bool ready: false
+        stdinEnabled: true
+        stdout: SplitParser {
+            onRead: line => {
+                var shot;
+                try { shot = JSON.parse(line); }
+                catch (e) {
+                    root.log("capture-prepare 读不懂：" + e);
+                    root.releaseCapture();
+                    return;
+                }
+                if (!desktop.screenNamed(shot.screen)) {
+                    root.releaseCapture();
+                    return;
+                }
+                prepareProc.ready = true;
+                root.preparedCapture = shot;
+            }
+        }
+        stderr: StdioCollector {
+            onStreamFinished: if (text.trim() !== "") root.log(text.trim())
+        }
+        onExited: {
+            if (!ready || root.preparedCapture) {
+                root.preparedCapture = null;
+                root.startLegacyCapture();
+            }
+        }
+    }
+
+    CaptureSelection {
+        shot: root.preparedCapture
+        hostScreen: desktop.screenNamed(root.captureScreenName)
+        accent: themeEngine.galleryAccent
+        onHostScreenChanged: if (!hostScreen && root.preparedCapture) root.releaseCapture()
+        onCanceled: root.releaseCapture()
+        onImageFailed: {
+            root.releaseCapture();
+            root.startLegacyCapture();
+        }
+        onSelected: box => {
+            var frozen = root.preparedCapture;
+            root.preparedCapture = null;
+            captureProc.cropping = true;
+            captureProc.command = ["python3", root.helper, "capture-crop", frozen.path]
+                .concat([box.x, box.y, box.width, box.height, frozen.scale, frozen.scaleY,
+                         frozen.x, frozen.y].map(String));
+            captureProc.running = true;
+        }
+    }
+
     Process {
         id: captureProc
-        command: ["python3", root.helper, "capture"]
+        property bool cropping: false
+        onExited: {
+            if (cropping) {
+                cropping = false;
+                root.releaseCapture();
+            }
+        }
         stdout: StdioCollector {
             onStreamFinished: {
                 var t = text.trim();

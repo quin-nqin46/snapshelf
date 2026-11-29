@@ -9,6 +9,7 @@
         - 启动后桌面后端是 kwin，顶边感应条在 Top 层
         - ipc peek 放下绳子，主动唤出在全屏时仍有效
         - 没装 Spectacle 时截图给出提示
+        - Spectacle 保存当前屏后映射截图选区浮层
 
 没法在 KWin 上截屏（不支持 wlr-screencopy），所以放没放下看日志：XITU_DEBUG_REVEAL=1 时
 RopeWindow 每次放下记「放下 <屏>」，因全屏不放下记「全屏，不放下 <屏>」。
@@ -215,6 +216,23 @@ def scenario(r: DesktopRun):
             r.ipc("capture")
             r.wait_until(lambda: any("spectacle" in line for line in r.calls("notify-send")),
                          4, "缺 Spectacle 的截图通知")
+        _()
+
+        @r.step("冻结当前屏后显示截图浮层")
+        def _():
+            # 虚拟 KWin 不需要安装或授权 Spectacle。用与输出等大的 PNG 验证界面路径。
+            r.sample("frozen.png", (1280, 720), (40, 45, 50), "KWin")
+            stub = r.tmp / "stubs/spectacle"
+            stub.write_text(
+                '#!/bin/sh\n'
+                '[ "$#" = 6 ] && [ "$1 $2 $3 $4 $5" = "-b -n -m --new-instance -o" ] || exit 1\n'
+                'cp "$(dirname "$0")/../frozen.png" "$6"\n'
+            )
+            stub.chmod(0o755)
+            r.ipc("capture")
+            r.wait_log(r'get_layer_surface\([^\n]+, 3, "xitu-capture"\)', 8, "截图浮层在 Overlay 层")
+            runtime = Path(r.env["XDG_RUNTIME_DIR"])
+            assert list(runtime.glob("xitu-capture-*/frozen.png")), "选区浮层需要保持冻结图可用"
         _()
 
 

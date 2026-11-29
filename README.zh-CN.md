@@ -62,7 +62,7 @@ Windows 版是托盘程序，每块屏幕一根绳。Linux 版用 Quickshell 跑
    脚本会检查依赖，缺什么就按你的发行版打印安装命令（不会自己用 sudo 装）；把程序装到 `~/.local/share/Xitu/app`，命令装到 `~/.local/bin/xitu`；再按你用的桌面设好登录时自启和 Ctrl+Shift+A 截图：Hyprland 写 `~/.config/hypr/xitu.conf` 并问要不要在 `hyprland.conf` 末尾 `source` 它；Sway 写 `~/.config/sway/xitu.conf` 并问要不要在 `config` 末尾 `include` 它；niri 打印要加进 `config.kdl` 的两行（也存在 `~/.config/niri/xitu.kdl`）；KDE 写 `~/.config/autostart/xitu.desktop`，通过 KGlobalAccel 登记截图快捷键。Ctrl+Shift+A 已被占用时保留原绑定，无法自动登记时会打印手动设置步骤。在这些桌面里运行时，装完直接启动。
 3. 缺的包装好以后，运行 `xitu start`（或重新登录）。
 
-需要的包：quickshell、python3 和 Pillow、wl-clipboard、inotify-tools、xdg-utils、gio（glib2）。可选：Spectacle 和 gdbus（KDE 截图、活动屏和快捷键）、grim 和 slurp（其他桌面的自带截图）、xdg-user-dirs、libnotify（缺东西时弹通知）、zenity 或 kdialog（另存为、选文件夹）、satty 或 swappy（编辑）。`sh linux/install.sh --check` 只检查、不安装。系图运行时如果发现缺了必需的包，会弹一条通知。
+需要的包：quickshell、python3 和 Pillow、wl-clipboard、inotify-tools、xdg-utils、gio（glib2）。可选：Spectacle 和 gdbus（KDE 截图、活动屏和快捷键）、dbus-python 和 PyGObject（KDE 点选窗口）、grim 和 slurp（其他桌面的自带截图）、xdg-user-dirs、libnotify（缺东西时弹通知）、zenity 或 kdialog（另存为、选文件夹）、satty 或 swappy（编辑）。`sh linux/install.sh --check` 只检查依赖。系图运行时如果发现缺了必需的包，会弹一条通知。
 
 常用命令：`xitu`（展开或收起界面）、`xitu capture`、`xitu gallery`、`xitu settings`、`xitu quit`。卸载：`sh linux/install.sh --uninstall`，图库和设置会留着。
 
@@ -77,7 +77,7 @@ Linux 默认使用浮动抽屉。可在设置 › 界面选抽屉或绳子，重
 | Hyprland | 完整 | |
 | Sway | 完整 | 截图时点一下窗口就截那个窗口，同 Hyprland |
 | niri、river 等 wlroots 系 | 完整 | 聚焦屏和全屏判断靠 wlr-foreign-toplevel；截图只能拖框或选整块屏 |
-| KDE Plasma（Wayland） | 支持 | 快捷键优先落在 KWin 的活动输出，查询失败时用鼠标最近停过的屏；全屏时顶边悬停不会触发，仍可主动唤出；截图与编辑使用 Spectacle，剪贴板与拖放已在 Plasma 6.8 真机验证（移植前） |
+| KDE Plasma（Wayland） | 支持 | 快捷键优先落在 KWin 的活动输出，查询失败时用鼠标最近停过的屏。全屏时顶边悬停不会触发，仍可主动唤出。Spectacle 冻结当前屏，系图支持点选窗口和拖框。编辑使用 Spectacle。剪贴板与拖放已在 Plasma 6.8 真机验证（移植前） |
 | GNOME、任何 X11 会话 | 不支持 | 缺系图要用的 layer-shell 和剪贴板监听 |
 
 ## 功能
@@ -174,13 +174,13 @@ qs -p linux
 qs ipc -p linux call xitu toggle
 ```
 
-自带截图对应 Ctrl+Shift+A。KDE 用 `spectacle` 框选，其他桌面优先用 `grim` 和 `slurp`，可拖一块、点窗口或点一块屏幕。安装脚本按桌面配置快捷键。在 Hyprland 手动绑定可加这一行（Sway 对应 `bindsym Ctrl+Shift+a exec …`）：
+自带截图对应 Ctrl+Shift+A。KDE 会先冻结活动屏，悬停时高亮光标下最上层的窗口。可以点窗口、拖矩形，或点空白处截整屏，按 Esc 或右键取消。其他桌面优先用 `grim` 和 `slurp`，也支持拖框、点屏幕，Hyprland 和 Sway 还可以点窗口。安装脚本按桌面配置快捷键。在 Hyprland 手动绑定可加这一行（Sway 对应 `bindsym Ctrl+Shift+a exec …`）：
 
 ```
 bind = CTRL SHIFT, A, exec, qs ipc -p /path/to/xitu/linux call xitu capture
 ```
 
-截图会进图库，并在 `CopyToClipboard` 没设为 `false` 时复制。图像从框选处飞到抽屉的大图位置或绳子的挂点。Spectacle 不返回框选坐标，图像从目标屏中央飞入。缺少截图工具时会提示使用系统截图键，保存到截图目录的图仍可自动导入。
+截图会进图库，并在 `CopyToClipboard` 没设为 `false` 时复制。图像从所选区域飞到抽屉的大图位置或绳子的挂点。KDE 读取不到窗口列表时仍可拖框或单击截整屏。冻结截图失败时改用 Spectacle 的框选界面，图像从目标屏中央飞入。缺少截图工具时会提示使用系统截图键，保存到截图目录的图仍可自动导入。
 
 IPC target `xitu` 上的函数：`toggle`、`peek`、`clear`、`hang <路径>`、`openLibrary`、`gallery`、`closeGallery`、`settings`、`capture`、`quit`、`setTheme <id>`、`themes`、`nextTheme`。
 
@@ -191,7 +191,7 @@ IPC target `xitu` 上的函数：`toggle`、`peek`、`clear`、`hang <路径>`�
 - 绳子主题：`shared/themes/caelestia.json` 是按 Caelestia 配色做的一套绳子主题，用 `qs ipc -p linux call xitu setTheme caelestia` 切换。
 - 嵌入：后台逻辑单独放在 `linux/XituCore.qml`，与窗口分开，别的 Quickshell 外壳可以自己承载。
 
-抽屉和图库依次读取 Caelestia 的 `scheme.json` 和 KDE 的 `kdeglobals`，读不到时使用原有配色。绳子主题的 `accent` 可通过下列环境变量覆盖。没有可用的外部覆盖时，KDE 会话使用系统强调色，其余情况沿用主题的强调色。
+抽屉、图库和设置依次读取 Caelestia 的 `scheme.json` 和 KDE 的 `kdeglobals`，读不到时使用原有配色。绳子主题的 `accent` 可通过下列环境变量覆盖。没有可用的外部覆盖时，KDE 会话使用系统强调色，其余情况沿用主题的强调色。
 
 - `XITU_ACCENT_QML`：含 `activeWorkspaceBackground` 颜色的 QML 文件
 - `XITU_ACCENT_STATE`：含 `theme=light|dark` 一行的 env 文件

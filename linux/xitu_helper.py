@@ -33,6 +33,9 @@
   capture                自带截图：slurp 框选（拖一块、点窗口、点屏幕），grim 截下进图库，
                          输出一行 JSON：path 和框选位置 x/y/w/h（飞上绳子的起点）；
                          CopyToClipboard 开着（默认）就同时复制。取消时不输出；没装 grim / slurp 时退出码 3
+  capture-prepare <屏名> <x> <y> <w> <h> <DPR>  KDE 冻结活动屏，输出逻辑坐标、缩放和窗口列表；
+                         标准输入收到一行或关闭后，删除冻结图并退出
+  capture-crop <冻结图> <x> <y> <w> <h> <sx> <sy> <屏x> <屏y>  按屏内逻辑坐标裁剪，输出 capture JSON
   edit <路径>            用编辑器打开系图自己的文件：$XITU_EDITOR，否则 satty / swappy（存回原文件），否则 xdg-open。
                          输出编辑器名字，不等编辑器退出
   settings-get           设置窗口用：一行 JSON，当前图库位置、保存时间、Collect、主题和各自的可选项，图库张数和占用
@@ -1556,6 +1559,207 @@ def capture_spectacle():
         return path.read_bytes() if path.is_file() else None
 
 
+# KWin 6 的叠放顺序从下到上；几何保留为 QRectF 对应的逻辑坐标。
+KWIN_CAPTURE_SCRIPT = """
+var windows = [];
+var stack = workspace.stackingOrder;
+var desktop = workspace.currentDesktop;
+var screen = workspace.activeScreen;
+for (var i = 0; i < stack.length; i++) {
+    var win = stack[i];
+    if (!win || win.deleted) continue;
+    var desktops = [];
+    for (var j = 0; j < win.desktops.length; j++)
+        desktops.push(win.desktops[j].id);
+    var g = win.frameGeometry;
+    windows.push({
+        app: String(win.resourceClass), output: win.output ? win.output.name : "",
+        normal: win.normalWindow, minimized: win.minimized,
+        desktops: desktops, activities: win.activities ? Array.from(win.activities) : [],
+        x: g.x, y: g.y, w: g.width, h: g.height
+    });
+}
+callDBus("%SERVICE%", "/", "org.xitu.Capture", "windows", JSON.stringify({
+    screen: screen ? screen.name : "",
+    desktop: desktop ? desktop.id : "",
+    activity: workspace.currentActivity || "",
+    windows: windows
+}));
+"""
+
+
+def query_kwin_capture(directory):
+    """临时载入 KWin 脚本，在会话总线上收一次窗口快照。"""
+    from uuid import uuid4
+
+    import dbus.service
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+
+    name = "org.xitu.Capture.p" + uuid4().hex
+    script = directory / "windows.js"
+    script.write_text(KWIN_CAPTURE_SCRIPT.replace("%SERVICE%", name), encoding="utf-8")
+    bus = dbus.SessionBus(private=True, mainloop=DBusGMainLoop())
+    loop = GLib.MainLoop()
+    payload = None
+    run_error = None
+
+    class _QuietBusName(dbus.service.BusName):
+        # 私有连接在 finally 里已关闭，BusName 析构时再去释放名字会报 Connection is closed；
+        # 名字随连接关闭已由总线收回，这里吞掉这条无害的异常，免得 stderr 被当成截图错误弹通知
+        def __del__(self):
+            try:
+                super().__del__()
+            except Exception:
+                pass
+
+    class Receiver(dbus.service.Object):
+        @dbus.service.method("org.xitu.Capture", in_signature="s", out_signature="")
+        def windows(self, value):
+            nonlocal payload
+            payload = str(value)
+            loop.quit()
+
+    def failed(error):
+        nonlocal run_error
+        run_error = error
+        loop.quit()
+
+    def timed_out():
+        failed(TimeoutError("KWin 未返回窗口列表"))
+        return GLib.SOURCE_CONTINUE  # 统一在 finally 中移除
+
+    service = "org.kde.KWin"
+    scripting = "org.kde.kwin.Scripting"
+    try:
+        bus_name = _QuietBusName(name, bus=bus, do_not_queue=True)
+        receiver = Receiver(bus_name, "/")
+        try:
+            script_id = bus.call_blocking(service, "/Scripting", scripting, "loadScript",
+                                          "ss", (str(script), name), timeout=1)
+            if script_id < 0:
+                raise OSError("KWin 无法载入截图脚本")
+            timer = GLib.timeout_add(3000, timed_out)
+            try:
+                bus.call_async(service, f"/Scripting/Script{script_id}", "org.kde.kwin.Script",
+                               "run", "", (), lambda: None, failed, timeout=3)
+                loop.run()
+                if run_error is not None:
+                    raise run_error
+                return json.loads(payload)
+            finally:
+                GLib.source_remove(timer)
+        finally:
+            try:
+                bus.call_blocking(service, "/Scripting", scripting, "unloadScript",
+                                  "s", (name,), timeout=1)
+            finally:
+                receiver.remove_from_connection()
+    finally:
+        bus.close()
+
+
+def kwin_capture_boxes(snapshot, screen, x, y, w, h):
+    """保留当前活动、桌面和屏幕上的窗口，裁到屏内，最上层在前。"""
+    boxes = []
+    for win in reversed(snapshot["windows"]):
+        if (not win["normal"] or win["minimized"] or win["output"] != screen
+                or win["app"].lower() in {"quickshell", "org.quickshell"}):
+            continue
+        if win["desktops"] and snapshot["desktop"] not in win["desktops"]:
+            continue
+        if snapshot["activity"] and win["activities"] and snapshot["activity"] not in win["activities"]:
+            continue
+        left, top = max(0, win["x"] - x), max(0, win["y"] - y)
+        right = min(w, win["x"] - x + win["w"])
+        bottom = min(h, win["y"] - y + win["h"])
+        if right > left and bottom > top:
+            boxes.append({"x": left, "y": top, "w": right - left, "h": bottom - top})
+    return boxes
+
+
+def freeze_spectacle(path):
+    from PIL import Image
+
+    # 单独启动，避免请求转发给已打开的 Spectacle 编辑窗口，导致命令提前退出。
+    result = subprocess.run(["spectacle", "-b", "-n", "-m", "--new-instance", "-o", str(path)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    if result.returncode != 0 or not path.is_file():
+        raise OSError("Spectacle 未保存当前屏幕")
+    with Image.open(path) as image:
+        return image.size
+
+
+def cmd_capture_prepare(screen, x, y, w, h, dpr):
+    from concurrent.futures import ThreadPoolExecutor
+    import math
+    import signal
+    from shutil import which
+
+    if not which("spectacle"):
+        return 3  # 由原来的 capture 路径统一提示缺少截图工具
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not os.path.isabs(runtime):
+        raise OSError("冻结截图需要有效的 XDG_RUNTIME_DIR")
+    x, y, w, h, dpr = map(float, (x, y, w, h, dpr))
+    if not screen or not all(map(math.isfinite, (x, y, w, h, dpr))) or min(w, h, dpr) <= 0:
+        raise ValueError("无有效的截图屏幕")
+
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    old_handler = signal.signal(signal.SIGTERM, terminate)
+    try:
+        with tempfile.TemporaryDirectory(prefix="xitu-capture-", dir=runtime) as directory:
+            directory = Path(directory)
+            path = directory / "frozen.png"
+            boxes = []
+            active = ""
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                image = workers.submit(freeze_spectacle, path)
+                try:
+                    snapshot = query_kwin_capture(directory)
+                    active = snapshot["screen"]
+                    boxes = kwin_capture_boxes(snapshot, screen, x, y, w, h)
+                except Exception as e:
+                    log(f"KWin 窗口列表不可用：{e}")
+                pw, ph = image.result()
+            # 当前输出可能在快捷键触发后变化；分数缩放的逻辑尺寸允许像素取整误差。
+            if ((active and active != screen) or abs(pw - w * dpr) > 2 or abs(ph - h * dpr) > 2):
+                raise OSError("冻结图与目标屏幕不一致")
+            shot = {"path": str(path), "screen": screen, "x": x, "y": y, "w": w, "h": h,
+                    "scale": pw / w, "scaleY": ph / h, "windows": boxes}
+            print(json.dumps(shot, ensure_ascii=False), flush=True)
+            # 界面关闭或裁剪完成后释放 stdin；临时图始终由创建它的进程清理。
+            sys.stdin.readline()
+    finally:
+        signal.signal(signal.SIGTERM, old_handler)
+    return 0
+
+
+def cmd_capture_crop(path, x, y, w, h, sx, sy, screen_x, screen_y):
+    import math
+
+    from PIL import Image
+
+    x, y, w, h, sx, sy, screen_x, screen_y = values = tuple(
+        map(float, (x, y, w, h, sx, sy, screen_x, screen_y)))
+    if not all(map(math.isfinite, values)) or min(w, h, sx, sy) <= 0:
+        raise ValueError("截图裁剪区域无效")
+    with Image.open(path) as image:
+        left, top = max(0, x), max(0, y)
+        right, bottom = min(image.width / sx, x + w), min(image.height / sy, y + h)
+        if right <= left or bottom <= top:
+            raise ValueError("截图裁剪区域在屏幕外")
+        pixels = (math.floor(left * sx), math.floor(top * sy),
+                  min(image.width, math.ceil(right * sx)), min(image.height, math.ceil(bottom * sy)))
+        data = io.BytesIO()
+        image.crop(pixels).save(data, format="PNG")
+    # 飞行动画沿用全局逻辑坐标；只有裁剪本身使用物理像素。
+    box = {"x": screen_x + left, "y": screen_y + top, "w": right - left, "h": bottom - top}
+    return finish_capture(data.getvalue(), box, "KWin")
+
+
 def cmd_capture():
     """框选截图进图库，输出 JSON；取消时无输出。"""
     import shutil
@@ -1573,24 +1777,27 @@ def cmd_capture():
         return 1
     if not data:
         return 0
+    box = parse_geometry(geom)
+    if use_spectacle:
+        # PNG 的 IHDR 里是图片尺寸，供无框选坐标时按原比例从屏幕中央起飞。
+        box = {"imageWidth": int.from_bytes(data[16:20], "big"),
+               "imageHeight": int.from_bytes(data[20:24], "big")}
+    return finish_capture(data, box, geom or "Spectacle")
+
+
+def finish_capture(data, geometry, description):
     dest = import_bytes(data, "截图")
     if dest is None:
         print("截到的图解不开", file=sys.stderr)
         return 1
-    log(f"截图 {geom or 'Spectacle'} {dest}")
+    log(f"截图 {description} {dest}")
     if copy_to_clipboard_enabled(load_settings()):
         try:
             cmd_copy(str(dest))
         except Exception as e:
             log(f"截图复制失败：{e}")
     out = {"path": str(Path(dest).resolve())}
-    box = parse_geometry(geom)
-    if box:
-        out.update(box)
-    elif use_spectacle:
-        # PNG 的 IHDR 里是图片尺寸，供无框选坐标时按原比例从屏幕中央起飞。
-        out.update(imageWidth=int.from_bytes(data[16:20], "big"),
-                   imageHeight=int.from_bytes(data[20:24], "big"))
+    out.update(geometry or {})
     json.dump(out, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
     return 0
@@ -1707,6 +1914,10 @@ def main(argv):
             return cmd_save_as(args[0], args[1] if len(args) > 1 else None)
         if cmd == "capture":
             return cmd_capture()
+        if cmd == "capture-prepare":
+            return cmd_capture_prepare(*args)
+        if cmd == "capture-crop":
+            return cmd_capture_crop(*args)
         if cmd == "edit":
             return cmd_edit(args[0])
         if cmd == "settings-get":
