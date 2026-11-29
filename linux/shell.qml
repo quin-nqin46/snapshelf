@@ -4,53 +4,74 @@ import Quickshell
 import Quickshell.Io
 
 // 系图 Linux 版（Quickshell）独立运行的壳。启动：qs -p <本目录>
-// 后台逻辑在 XituCore.qml；这里给每块屏建一根绳子（开发用的抽屉见 uiMode）。
-// 抽屉若已经并进 Caelestia 外壳的 xitu 模块，就不必再起这个进程；这个壳仍用于绳子模式，以及不依赖 Caelestia 的独立运行。
+// 后台逻辑在 XituCore.qml；这里按界面设置给每块屏建一个抽屉或一根绳子。
 ShellRoot {
     id: root
 
     XituCore {
         id: core
         followCaelestia: root.uiMode === "drawer"
-        onPopRequested: path => {
-            var w = root.focusedUi();
+        standalone: true
+        onPopRequested: (path, screen) => root.withFocusedUi(screen, w => {
             if (!w) return;
             if (root.uiMode === "drawer") w.popNew(path);
             else w.peek();
-        }
-        onPeekRequested: { var w = root.focusedUi(); if (w) w.peek(); }
-        onToggleRequested: { var w = root.focusedUi(); if (w) w.toggle(); }
+        })
+        onPeekRequested: root.withFocusedUi(null, w => { if (w) w.peek(); })
+        onToggleRequested: root.withFocusedUi(null, w => { if (w) w.toggle(); })
         onQuitRequested: Qt.quit()
     }
 
-    // ---- 界面模式：发行版只有绳子（和 Windows 一样）----
-    // 抽屉（DrawerWindow）只留作开发用：设了环境变量 XITU_UI=drawer 才出现，settings.json 不再能打开它。
-    readonly property string uiMode: Quickshell.env("XITU_UI") === "drawer" ? "drawer" : "rope"
-    readonly property bool uiChecked: true
+    readonly property string uiMode: {
+        var env = core.uiOverride;
+        if (env !== "") return env;
+        return options.ui === "rope" ? "rope" : "drawer";
+    }
+    property var options: ({})
+    property bool uiChecked: false
 
-    function focusedIn(list) {
-        var s = core.desktop.focusedScreen();
+    FileView {
+        id: settingsFile
+        path: (Quickshell.env("XDG_DATA_HOME") || core.home + "/.local/share") + "/Xitu/settings.json"
+        blockLoading: true
+        printErrors: false
+    }
+
+    function activeWindows() { return uiMode === "drawer" ? drawers.instances : ropes.instances; }
+
+    function windowOn(list, s) {
         var name = s ? s.name : "";
         for (var i = 0; i < list.length; i++)
             if (list[i].monitorName === name) return list[i];
         return list.length > 0 ? list[0] : null;
     }
 
-    // 截图飞上绳子：交给框选起点所在那块屏的绳子；全屏或找不到屏时返回 false，由 core 直接挂
-    function flyCapture(shot) {
-        if (uiMode !== "rope") return false;
-        var list = ropes.instances;
-        for (var i = 0; i < list.length; i++) {
-            var s = list[i].modelData;
-            if (shot.x >= s.x && shot.x < s.x + s.width && shot.y >= s.y && shot.y < s.y + s.height)
-                return list[i].flyIn(shot);
-        }
-        return false;
+    function withFocusedUi(screen, callback) {
+        if (screen) callback(windowOn(activeWindows(), screen));
+        else core.desktop.withFocusedScreen(s => callback(windowOn(activeWindows(), s)));
     }
 
-    Component.onCompleted: core.flyHandler = flyCapture
+    // 有框选坐标时用起点所在的屏。Spectacle 只给图片，沿用开始截图时选中的屏。
+    function flyCapture(shot, screen) {
+        var list = activeWindows();
+        if (shot.w > 0 && shot.h > 0) {
+            for (var i = 0; i < list.length; i++) {
+                var s = list[i].modelData;
+                if (shot.x >= s.x && shot.x < s.x + s.width && shot.y >= s.y && shot.y < s.y + s.height)
+                    return list[i].flyIn(shot);
+            }
+            return false;
+        }
+        var w = windowOn(list, screen || core.desktop.focusedScreen());
+        return w ? w.flyIn(shot) : false;
+    }
 
-    function focusedUi() { return focusedIn(uiMode === "drawer" ? drawers.instances : ropes.instances); }
+    Component.onCompleted: {
+        try { options = JSON.parse(settingsFile.text()) || {}; } catch (e) { options = {}; }
+        core.flyHandler = flyCapture;
+        uiChecked = true;
+        core.log("界面：" + uiMode);
+    }
 
     // ---- 微风：7–16 秒一次 ----
     Timer {
@@ -79,6 +100,7 @@ ShellRoot {
         model: root.uiChecked && root.uiMode === "drawer" ? Quickshell.screens : []
         DrawerWindow {
             shell: core
+            variant: root.options.drawerStyle === "edge" ? "edge" : "card"
         }
     }
 }

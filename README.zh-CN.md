@@ -5,7 +5,7 @@
 <h1 align="center">系图 Xitu</h1>
 
 <p align="center">
-  给截图一根晾衣绳：新截的图挂在屏幕顶上，<br>
+  把新截的图留在屏幕顶上，<br>
   随手复制、打开，或者直接拖进聊天框。
 </p>
 
@@ -23,9 +23,9 @@
 
 ## 是什么
 
-截图平时一截就沉进文件夹。系图把最近的几张留在眼前：截图文件夹或剪贴板里来了新图，它就落到屏幕顶边的一根绳子上，轻轻晃一晃，一直挂着，直到你把它取下。单击复制，双击打开，也能直接把照片拖进聊天窗口。
+截图平时一截就沉进文件夹。系图把最近的几张留在眼前：截图文件夹或剪贴板里来了新图，就会出现在屏幕顶边的抽屉或绳子上，直到你把它取下。单击复制，双击打开，也能直接把照片拖进聊天窗口。
 
-Windows 版是托盘程序，每块屏幕一根绳。Linux 版跑在 Wayland 桌面（Hyprland、Sway、niri、KDE Plasma）+ Quickshell 上，同样是顶边的一根绳子。
+Windows 版是托盘程序，每块屏幕一根绳。Linux 版用 Quickshell 跑在 Wayland 桌面（Hyprland、Sway、niri、KDE Plasma）上，默认是右上角的浮动抽屉，可在设置中切换到绳子。
 
 
 系图最初移植自 macOS 上的 [Tendedero](https://github.com/alejandrobujan/tendedero)（MIT，见 `NOTICE`），有自己的名字和图标，不是 Tendedero。
@@ -59,12 +59,14 @@ Windows 版是托盘程序，每块屏幕一根绳。Linux 版跑在 Wayland 桌
    sh linux/install.sh
    ```
 
-   脚本会检查依赖，缺什么就按你的发行版打印安装命令（不会自己用 sudo 装）；把程序装到 `~/.local/share/Xitu/app`，命令装到 `~/.local/bin/xitu`；再按你用的桌面设好登录时自启和 Ctrl+Shift+A 截图：Hyprland 写 `~/.config/hypr/xitu.conf` 并问要不要在 `hyprland.conf` 末尾 `source` 它；Sway 写 `~/.config/sway/xitu.conf` 并问要不要在 `config` 末尾 `include` 它；niri 打印要加进 `config.kdl` 的两行（也存在 `~/.config/niri/xitu.kdl`）；KDE 写 `~/.config/autostart/xitu.desktop`，快捷键按提示在系统设置里加。在这些桌面里运行时，装完直接启动。
+   脚本会检查依赖，缺什么就按你的发行版打印安装命令（不会自己用 sudo 装）；把程序装到 `~/.local/share/Xitu/app`，命令装到 `~/.local/bin/xitu`；再按你用的桌面设好登录时自启和 Ctrl+Shift+A 截图：Hyprland 写 `~/.config/hypr/xitu.conf` 并问要不要在 `hyprland.conf` 末尾 `source` 它；Sway 写 `~/.config/sway/xitu.conf` 并问要不要在 `config` 末尾 `include` 它；niri 打印要加进 `config.kdl` 的两行（也存在 `~/.config/niri/xitu.kdl`）；KDE 写 `~/.config/autostart/xitu.desktop`，通过 KGlobalAccel 登记截图快捷键。Ctrl+Shift+A 已被占用时保留原绑定，无法自动登记时会打印手动设置步骤。在这些桌面里运行时，装完直接启动。
 3. 缺的包装好以后，运行 `xitu start`（或重新登录）。
 
-需要的包：quickshell、python3 和 Pillow、wl-clipboard、inotify-tools、xdg-utils、gio（glib2）。可选：grim 和 slurp（自带截图）、xdg-user-dirs、libnotify（缺东西时弹通知）、zenity 或 kdialog（另存为、选文件夹）、satty 或 swappy（编辑）。`sh linux/install.sh --check` 只检查、不安装。系图运行时如果发现缺了必需的包，会弹一条通知。
+需要的包：quickshell、python3 和 Pillow、wl-clipboard、inotify-tools、xdg-utils、gio（glib2）。可选：Spectacle 和 gdbus（KDE 截图、活动屏和快捷键）、grim 和 slurp（其他桌面的自带截图）、xdg-user-dirs、libnotify（缺东西时弹通知）、zenity 或 kdialog（另存为、选文件夹）、satty 或 swappy（编辑）。`sh linux/install.sh --check` 只检查、不安装。系图运行时如果发现缺了必需的包，会弹一条通知。
 
-常用命令：`xitu`（放下或收起绳子）、`xitu capture`、`xitu gallery`、`xitu settings`、`xitu quit`。卸载：`sh linux/install.sh --uninstall`，图库和设置会留着。
+常用命令：`xitu`（展开或收起界面）、`xitu capture`、`xitu gallery`、`xitu settings`、`xitu quit`。卸载：`sh linux/install.sh --uninstall`，图库和设置会留着。
+
+Linux 默认使用浮动抽屉。可在设置 › 界面选抽屉或绳子，重启系图后生效。设置保存在 `settings.json` 的 `ui` 字段（`drawer` 或 `rope`），有效的 `XITU_UI` 环境变量优先。可用 `"drawerStyle": "edge"` 切换到 Caelestia 风格的贴边抽屉。
 
 如果已经有别的程序绑了 Ctrl+Shift+A，两个都会触发；改 `xitu.conf` 里绑定的那行即可。
 
@@ -75,7 +77,7 @@ Windows 版是托盘程序，每块屏幕一根绳。Linux 版跑在 Wayland 桌
 | Hyprland | 完整 | |
 | Sway | 完整 | 截图时点一下窗口就截那个窗口，同 Hyprland |
 | niri、river 等 wlroots 系 | 完整 | 聚焦屏和全屏判断靠 wlr-foreign-toplevel；截图只能拖框或选整块屏 |
-| KDE Plasma（Wayland） | 部分 | 快捷键在鼠标最近停过的那块屏上放下绳子；全屏看视频时碰顶边也会放下 |
+| KDE Plasma（Wayland） | 支持 | 快捷键优先落在 KWin 的活动输出，查询失败时用鼠标最近停过的屏；全屏时顶边悬停不会触发，仍可主动唤出；截图与编辑使用 Spectacle，剪贴板与拖放已在 Plasma 6.8 真机验证（移植前） |
 | GNOME、任何 X11 会话 | 不支持 | 缺系图要用的 layer-shell 和剪贴板监听 |
 
 ## 功能
@@ -97,13 +99,13 @@ Windows：
 
 Linux（Wayland + Quickshell）：
 
-- 设置窗口和 Windows 版对齐：图库位置（可选把图搬过去）、保存时间和「立即清理过期」、自动挂上、主题。选文件夹用 `zenity` 或 `kdialog`，都没装就直接在框里输入路径。
+- 设置窗口和 Windows 版对齐：图库位置（可选把图搬过去）、保存时间和「立即清理过期」、自动挂上、主题，并可切换 Linux 界面。选文件夹用 `zenity` 或 `kdialog`，都没装就直接在框里输入路径。
 - 没有托盘菜单；展开、图库、退出用 `qs ipc`（见下）或由顶栏、按键绑定触发。
-- 长按卡片（或右键 › 编辑）打开编辑器：设了 `XITU_EDITOR` 就用它（路径接在最后，或写 `{}` 占位），否则 satty、swappy（存回原图），都没有就用 `xdg-open`。存盘后卡片自动刷新（需要 `inotifywait`）。
-- 拖动卡片换位置。绳子和卡片的颜色（主题）可通过 IPC 切换，不用重启。
-- 从浏览器或文件管理器把图片拖到屏幕顶边的中间，绳子会放下来把它收进来。
+- 长按卡片（或右键 › 编辑）打开编辑器：设了 `XITU_EDITOR` 就用它（路径接在最后，或写 `{}` 占位），接着依次选择 KDE 上的 Spectacle、satty、swappy，最后用 `xdg-open`。存盘后卡片自动刷新（需要 `inotifywait`）。
+- 抽屉显示最新一张大图和最多六张小图。绳子模式支持拖动卡片换位置，可通过 IPC 切换绳子主题。
+- 从浏览器或文件管理器把图片拖到右上角（抽屉）或顶边中间（绳子），界面展开后松手即可导入。
 - 两边一样：卡片右键 › 另存为… 把图另存一份到别处，图库里的原图不动。Linux 的保存对话框需要 `zenity` 或 `kdialog`。
-- 两边一样：指针停在屏幕顶边的中间那一段（挂照片的那一段，至少 320 像素宽）0.3 秒，绳子才放下来。两角和顶边的其他地方（标签页、标题栏、工作区按钮）碰了不再触发。
+- 抽屉在右上角悬停展开。绳子模式和 Windows 一样，指针要在屏幕顶边中央的感应段停留约 0.3 秒。
 
 ## Windows 从源码构建
 
@@ -172,13 +174,13 @@ qs -p linux
 qs ipc -p linux call xitu toggle
 ```
 
-自带截图，对应 Windows 的 Ctrl+Shift+A（需要 `grim` 和 `slurp`；拖一块、点一个窗口，或点一块屏幕）。在 Hyprland 里绑键（Sway 是 `bindsym Ctrl+Shift+a exec …`）：
+自带截图对应 Ctrl+Shift+A。KDE 用 `spectacle` 框选，其他桌面优先用 `grim` 和 `slurp`，可拖一块、点窗口或点一块屏幕。安装脚本按桌面配置快捷键。在 Hyprland 手动绑定可加这一行（Sway 对应 `bindsym Ctrl+Shift+a exec …`）：
 
 ```
 bind = CTRL SHIFT, A, exec, qs ipc -p /path/to/xitu/linux call xitu capture
 ```
 
-截到的图从框选处飞上绳子（同 Windows），进图库，`CopyToClipboard` 没设成 `false` 时也会复制。没装 grim / slurp 时会弹通知，请改用系统截图键（存进截图文件夹的图照样会挂上）。
+截图会进图库，并在 `CopyToClipboard` 没设为 `false` 时复制。图像从框选处飞到抽屉的大图位置或绳子的挂点。Spectacle 不返回框选坐标，图像从目标屏中央飞入。缺少截图工具时会提示使用系统截图键，保存到截图目录的图仍可自动导入。
 
 IPC target `xitu` 上的函数：`toggle`、`peek`、`clear`、`hang <路径>`、`openLibrary`、`gallery`、`closeGallery`、`settings`、`capture`、`quit`、`setTheme <id>`、`themes`、`nextTheme`。
 
@@ -189,7 +191,7 @@ IPC target `xitu` 上的函数：`toggle`、`peek`、`clear`、`hang <路径>`�
 - 绳子主题：`shared/themes/caelestia.json` 是按 Caelestia 配色做的一套绳子主题，用 `qs ipc -p linux call xitu setTheme caelestia` 切换。
 - 嵌入：后台逻辑单独放在 `linux/XituCore.qml`，与窗口分开，别的 Quickshell 外壳可以自己承载。
 
-绳子主题里颜色写成 `accent` 的部分，可以跟随桌面外壳的强调色：用两个环境变量指向外壳提供的文件。任一个没设或读不到，就用主题自带的强调色（默认 `#3D6FE0`）。
+抽屉和图库依次读取 Caelestia 的 `scheme.json` 和 KDE 的 `kdeglobals`，读不到时使用原有配色。绳子主题的 `accent` 可通过下列环境变量覆盖。没有可用的外部覆盖时，KDE 会话使用系统强调色，其余情况沿用主题的强调色。
 
 - `XITU_ACCENT_QML`：含 `activeWorkspaceBackground` 颜色的 QML 文件
 - `XITU_ACCENT_STATE`：含 `theme=light|dark` 一行的 env 文件

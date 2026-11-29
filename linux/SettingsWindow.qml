@@ -28,6 +28,8 @@ FloatingWindow {
     property var info: ({})
     property string pathText: ""
     property string status: ""
+    property string uiStatus: ""
+    property bool savingUi: false
     property string cleanResult: ""
     property bool busy: false
     property string pendingDest: ""
@@ -35,6 +37,7 @@ FloatingWindow {
 
     function show() {
         status = "";
+        uiStatus = "";
         cleanResult = "";
         askMove = false;
         reload();
@@ -54,6 +57,11 @@ FloatingWindow {
     }
 
     function setValue(key, value) {
+        if (key === "ui") {
+            if (savingUi || value === info.ui) return;
+            savingUi = true;
+            uiStatus = "";
+        }
         setJob.createObject(win, { key: key, value: String(value) });
     }
 
@@ -106,13 +114,28 @@ FloatingWindow {
                 onStreamFinished: {
                     if (text.trim() !== "") {
                         win.shell.log("设置 " + setProc.key + " = " + text.trim());
-                        win.shell.libraryTick++;
+                        if (setProc.key === "ui") {
+                            win.uiStatus = win.shell.uiOverride !== ""
+                                ? "已保存。取消 XITU_UI 并重启系图后生效。"
+                                : "已保存。重启系图后生效。";
+                        } else {
+                            win.shell.libraryTick++;
+                        }
                     }
-                    win.reload();
-                    setProc.destroy();
                 }
             }
-            stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") win.status = text.trim() }
+            stderr: StdioCollector {
+                onStreamFinished: {
+                    if (text.trim() === "") return;
+                    if (setProc.key === "ui") win.uiStatus = text.trim();
+                    else win.status = text.trim();
+                }
+            }
+            onExited: {
+                if (key === "ui") win.savingUi = false;
+                win.reload();
+                setProc.destroy();
+            }
         }
     }
 
@@ -359,7 +382,7 @@ FloatingWindow {
                     }
                 }
             }
-            Note { text: "收藏的和挂在绳上的不会被清理，过期的进回收站。"; width: parent.width }
+            Note { text: "过期图片会移到回收站。已收藏或仍在抽屉或绳子上的图片会保留。"; width: parent.width }
             Note { text: "图库 " + (win.info.count || 0) + " 张 · 占用 " + win.formatSize(win.info.occupied || 0); width: parent.width }
             Row {
                 spacing: 8
@@ -391,6 +414,33 @@ FloatingWindow {
                 }
             }
             Note { text: "拖进来的和用快捷键挂上的不受这项影响。"; width: parent.width }
+
+            Item { width: 1; height: 12; visible: win.shell.standalone }
+            Heading { text: "界面"; visible: win.shell.standalone }
+            Row {
+                visible: win.shell.standalone
+                enabled: win.loaded && !win.savingUi
+                spacing: 14
+                Choice {
+                    accent: win.accent
+                    text: "抽屉"
+                    checked: win.info.ui === "drawer"
+                    onPicked: win.setValue("ui", "drawer")
+                }
+                Choice {
+                    accent: win.accent
+                    text: "绳子"
+                    checked: win.info.ui === "rope"
+                    onPicked: win.setValue("ui", "rope")
+                }
+            }
+            Note {
+                visible: win.shell.standalone
+                text: win.uiStatus || (win.shell.uiOverride !== ""
+                    ? "当前界面由 XITU_UI 覆盖。"
+                    : "更改后重启系图即可切换界面。")
+                width: parent.width
+            }
 
             Item { width: 1; height: 12 }
             Heading { text: "主题" }

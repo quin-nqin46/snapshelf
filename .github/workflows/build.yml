@@ -105,8 +105,11 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - name: Drive the UI
+      - name: Drive the rope UI
         run: python linux/tests/ui/drive.py --out ui-shots
+
+      - name: Smoke test the default drawer
+        run: python linux/tests/ui/drive.py --drawer --out ui-drawer-shots
 
       # 截图推到单独的分支（每次覆盖），GitHub 网页上打开就能看，不用下载 zip
       - name: Publish screenshots to a branch
@@ -133,6 +136,13 @@ jobs:
           path: ui-shots/
           retention-days: 14
 
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-ui-drawer-shots
+          path: ui-drawer-shots/
+          retention-days: 14
+
   # Sway 之外的桌面：niri（嵌在无头 Sway 里）和 KDE 的 KWin（--virtual 无头）
   linux-desktops:
     name: Linux UI (${{ matrix.desktop }})
@@ -147,7 +157,7 @@ jobs:
       - name: Install packages
         run: |
           common="quickshell foot wl-clipboard inotify-tools python python-pillow wqy-microhei ttf-dejavu mesa adwaita-cursors libcap grim"
-          if [ "${{ matrix.desktop }}" = niri ]; then extra="niri sway swaybg"; else extra="kwin dbus"; fi
+          if [ "${{ matrix.desktop }}" = niri ]; then extra="niri sway swaybg"; else extra="kwin dbus glib2"; fi
           pacman -Syu --noconfirm --needed $common $extra
           # 同 linux-ui：Arch 的 sway / kwin 带文件能力，容器里 exec 会被拒
           setcap -r /usr/bin/sway 2>/dev/null || true

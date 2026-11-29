@@ -2,7 +2,7 @@
 """Linux 界面自动测试：在无头 Sway 里真的跑起系图（qs -p linux），
 用 ipc 和虚拟鼠标/键盘把主要功能走一遍，每步用 grim 截图，最后检查日志里有没有 QML 报错。
 
-用法：python3 linux/tests/ui/drive.py --out ui-shots
+用法：python3 linux/tests/ui/drive.py [--drawer] --out ui-shots
 需要：sway swaybg grim slurp wl-clipboard quickshell inotify-tools python-pillow
 （CI 在 Arch 容器里装，见 .github/workflows/build.yml 的 linux-ui 任务）
 
@@ -41,6 +41,7 @@ SPACING = 174
 CARD_W = 150
 TRIGGER_MIN_HALF = 160
 TRIGGER_MARGIN = 14
+DRAWER_BOX = (W - 370, 8, W, 130)
 
 
 def slot_x(i, n, width=W):
@@ -68,7 +69,7 @@ ALLOWED = [
 
 
 class Run:
-    def __init__(self, out):
+    def __init__(self, out, drawer=False):
         self.out = Path(out).resolve()
         if self.out.exists():
             shutil.rmtree(self.out)
@@ -80,6 +81,11 @@ class Run:
         self.pointer = None
         self.cur_shots = []
         self.env = self.make_env()
+        self.drawer = drawer
+        if drawer:
+            self.env.pop("XITU_UI", None)  # 空的设置目录，验证默认启动抽屉
+        else:
+            self.env["XITU_UI"] = "rope"
         self.qs_log = self.out / "quickshell.log"
 
     # ---------- 环境 ----------
@@ -91,7 +97,7 @@ class Run:
             d.mkdir(parents=True, exist_ok=True)
         rt.chmod(0o700)
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("WAYLAND_", "HYPRLAND_", "SWAYSOCK", "XDG_", "DISPLAY"))}
+               if not k.startswith(("WAYLAND_", "HYPRLAND_", "SWAYSOCK", "XDG_", "DISPLAY", "KDE_FULL_SESSION"))}
         env.update({
             "HOME": str(home),
             "XDG_RUNTIME_DIR": str(rt),
@@ -281,6 +287,9 @@ class Run:
         # 绳子在屏幕最上面 0..220 这一条；收起时这里全是底色
         return self.painted((200, 0, W - 200, 220)) > 0.01
 
+    def drawer_shown(self):
+        return self.painted(DRAWER_BOX) > 0.15
+
     def state_paths(self):
         f = Path(self.env["XDG_DATA_HOME"]) / "Xitu/state.json"
         if not f.exists():
@@ -305,7 +314,7 @@ class Run:
                     self.results.append((title, False, f"{type(e).__name__}: {e}", list(self.cur_shots)))
                     print(f"✘ {title}: {e}", flush=True)
                     traceback.print_exc()
-                # 每步之间回到「指针在屏幕中间、绳子收起」
+                # 每步之间让指针离开界面
                 try:
                     self.ensure_idle()
                 except Exception:  # noqa: BLE001
@@ -319,7 +328,8 @@ class Run:
         time.sleep(0.2)
         if self.qs.poll() is None:
             end = time.time() + 4
-            while time.time() < end and self.rope_shown():
+            shown = self.drawer_shown if self.drawer else self.rope_shown
+            while time.time() < end and shown():
                 time.sleep(0.2)
 
     def hover_reveal(self, n):
@@ -706,18 +716,70 @@ def scenario(r: Run):
     _()
 
 
+def drawer_scenario(r: Run):
+    @r.step("启动默认抽屉")
+    def _():
+        r.wait_log(r"\[xitu\] 界面：drawer", 3)
+        if r.drawer_shown():
+            raise AssertionError("启动后抽屉应收起")
+    _()
+
+    @r.step("右上角悬停展开，离开后收起")
+    def _():
+        r.pointer.move(W - 100, 1)
+        r.wait_until(r.drawer_shown, 3, "抽屉展开")
+        r.pointer.glide(W - 100, 80, steps=4)
+        time.sleep(0.3)
+        r.shot("空抽屉")
+        r.pointer.move(W // 2, H // 2)
+        r.wait_until(lambda: not r.drawer_shown(), 3, "抽屉收起")
+    _()
+
+    @r.step("toggle 展开和收起")
+    def _():
+        r.ipc("toggle")
+        r.wait_until(r.drawer_shown, 3, "toggle 展开抽屉")
+        r.ipc("toggle")
+        r.wait_until(lambda: not r.drawer_shown(), 3, "toggle 收起抽屉")
+    _()
+
+    @r.step("抽屉标题按钮打开图库")
+    def _():
+        r.ipc("toggle")
+        r.wait_until(r.drawer_shown, 3, "抽屉展开")
+        time.sleep(0.3)
+        r.pointer.click(W - 36, 36)
+        r.wait_log(r"\[xitu\] 图库打开于 ", 4)
+        time.sleep(0.4)
+        r.shot("图库")
+        r.ipc("closeGallery")
+    _()
+
+    @r.step("导入后的最新图片出现在抽屉大图位置")
+    def _():
+        color = (200, 90, 70)
+        sample = r.sample("抽屉.png", (800, 450), color, "drawer")
+        r.ipc("hang", str(sample))
+        r.wait_log(r"\[xitu\] 挂上 ", 5)
+        large_tile = (W - 326, 58, W - 34, 214)
+        r.wait_until(lambda: r.find_color(large_tile, color) is not None, 4, "抽屉大图已显示")
+        r.shot("抽屉大图")
+    _()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="ui-shots")
+    ap.add_argument("--drawer", action="store_true", help="冒烟测试默认抽屉")
     args = ap.parse_args()
-    r = Run(args.out)
+    r = Run(args.out, drawer=args.drawer)
     r.qs = None
     fatal = None
     try:
         r.start_sway()
         r.pointer = VirtualPointer(W, H, display=r.env["WAYLAND_DISPLAY"], runtime_dir=r.env["XDG_RUNTIME_DIR"])
         r.start_qs()
-        scenario(r)
+        (drawer_scenario if args.drawer else scenario)(r)
     except Exception as e:  # noqa: BLE001
         fatal = f"{type(e).__name__}: {e}"
         traceback.print_exc()
@@ -727,7 +789,8 @@ def main():
     bad = r.bad_log_lines() if r.qs_log.exists() else []
     ok = fatal is None and bad == [] and all(x[1] for x in r.results)
 
-    md = ["## Linux 界面测试（无头 Sway + Quickshell）", ""]
+    mode = "默认抽屉" if args.drawer else "绳子"
+    md = [f"## Linux 界面测试（无头 Sway + Quickshell，{mode}）", ""]
     if fatal:
         md += [f"**没跑完：** {fatal}", ""]
     md += ["| 步骤 | 结果 | 说明 | 截图 |", "|---|---|---|---|"]

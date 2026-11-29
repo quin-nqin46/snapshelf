@@ -147,9 +147,36 @@ jobs:
           grep -q "bindsym Ctrl+Shift+a exec $HOME/.local/bin/xitu capture" "$HOME/.config/sway/xitu.conf"
           grep -q "include $HOME/.config/sway/xitu.conf" "$HOME/.config/sway/config"
           grep -q "spawn-at-startup" "$HOME/.config/niri/xitu.kdl"
-          # KDE：写 XDG 自启
-          XDG_CURRENT_DESKTOP=KDE sh linux/install.sh --yes
+          # KDE：在隔离的 HOME 用 D-Bus 替身检查登记、冲突和注销。
+          mkdir "$work/stubs"
+          export PATH="$work/stubs:$PATH" XITU_KDE_LOG="$work/kde-shortcuts.log"
+          cat > "$work/stubs/gdbus" <<'EOF'
+          #!/bin/sh
+          set -eu
+          while [ "$1" != --method ]; do shift; done
+          shift
+          printf '%s\n' "$*" >> "$XITU_KDE_LOG"
+          case "$1" in
+              org.kde.KGlobalAccel.action) [ "$2" = 100663361 ]; printf '%s\n' "$XITU_KDE_OWNER" ;;
+              org.kde.KGlobalAccel.doRegister|org.kde.KGlobalAccel.unRegister) printf '()\n' ;;
+              org.kde.KGlobalAccel.setShortcut)
+                  [ "$3" = '[100663361]' ] && [ "$4" = 6 ] || exit 1
+                  printf '([100663361],)\n' ;;
+              *) exit 1 ;;
+          esac
+          EOF
+          chmod +x "$work/stubs/gdbus"
+          XDG_CURRENT_DESKTOP=kDe XITU_KDE_OWNER='(@as [],)' sh linux/install.sh --yes
           grep -q "Exec=$HOME/.local/bin/xitu start" "$HOME/.config/autostart/xitu.desktop"
+          shortcut="$HOME/.local/share/applications/org.xitu.Capture.desktop"
+          grep -q '^X-KDE-GlobalAccel-CommandShortcut=true$' "$shortcut"
+          grep -q '^NoDisplay=true$' "$shortcut"
+          grep -q 'KGlobalAccel.doRegister.*_launch' "$XITU_KDE_LOG"
+          grep -q 'KGlobalAccel.setShortcut.*\[100663361\] 6$' "$XITU_KDE_LOG"
+          XDG_CURRENT_DESKTOP=KDE XITU_KDE_OWNER="(['other.desktop', '_launch', 'other', 'other'],)" \
+              sh linux/install.sh --yes > "$work/occupied.log"
+          grep -q 'Ctrl+Shift+A 已被占用' "$work/occupied.log"
+          test "$(grep -c KGlobalAccel.setShortcut "$XITU_KDE_LOG")" = 1
           python3 "$app/linux/xitu_helper.py" theme-list | grep -q polaroid-blue
           python3 "$app/linux/xitu_helper.py" check-deps || true
           sh linux/install.sh --uninstall
@@ -157,6 +184,8 @@ jobs:
           if grep -q xitu.conf "$HOME/.config/hypr/hyprland.conf"; then echo "卸载没去掉 source 行"; exit 1; fi
           if grep -q xitu.conf "$HOME/.config/sway/config"; then echo "卸载没去掉 include 行"; exit 1; fi
           test ! -e "$HOME/.config/autostart/xitu.desktop"
+          test ! -e "$shortcut"
+          grep -q 'KGlobalAccel.unRegister.*_launch' "$XITU_KDE_LOG"
           test ! -e "$HOME/.config/sway/xitu.conf"
 
       - uses: actions/upload-artifact@v4

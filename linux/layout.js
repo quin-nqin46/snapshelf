@@ -48,6 +48,35 @@ var DrawerRevealMs = 350;
 var DrawerHideMs = 220;
 var DrawerPeekMs = 1500;  // 新图到达自动展开的时长
 var DrawerTileCount = DrawerCols * DrawerRows;
+// 独立运行的浮动卡片。顶边和右边的留白同时容纳这两侧的阴影。
+var CardDrawerW = 340;
+var CardInset = 10;
+var CardPad = 12;
+var CardRadius = 12;
+var CardHeaderH = 28;
+var CardGap = 8;
+var CardBigW = CardDrawerW - 2 * CardPad;
+var CardBigH = 178;
+var CardBigRadius = 8;
+var CardTileW = 100;
+var CardTileH = 64;
+var CardTileRadius = 6;
+var CardCols = 3;
+var CardRows = 2;
+var CardEmptyH = 120;
+var CardContentY = CardPad + CardHeaderH + CardGap;
+var CardShadowPad = 24;
+var CardSlide = 12;
+var CardRevealMs = 200;
+var CardHideMs = 150;
+var CardSensorW = CardDrawerW + CardInset;
+
+function cardDrawerHeight(count) {
+    if (count === 0) return CardEmptyH;
+    var rows = Math.min(CardRows, Math.ceil((count - 1) / CardCols));
+    return CardContentY + CardBigH + rows * (CardGap + CardTileH) + CardPad;
+}
+
 var HoldToEdit = 500;
 var CopiedHint = 1200;
 var NudgeOut = 0.3;   // 秒

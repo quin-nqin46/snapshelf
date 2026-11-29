@@ -15,7 +15,12 @@ Scope {
     readonly property string home: Quickshell.env("HOME")
 
     property bool followCaelestia: true
-    signal popRequested(string path)   // 新图到达：聚焦屏展开并播入场动画
+    property bool standalone: false
+    readonly property string uiOverride: {
+        var mode = Quickshell.env("XITU_UI");
+        return mode === "rope" || mode === "drawer" ? mode : "";
+    }
+    signal popRequested(string path, var screen)   // 新图到达：指定屏或聚焦屏展开
     signal peekRequested()             // 挂回几张：聚焦屏展开一会儿
     signal toggleRequested()           // 快捷键
     signal quitRequested()             // ipc quit：独立运行时退出；并进 Caelestia 时不理，免得把整个外壳关掉
@@ -25,10 +30,11 @@ Scope {
         helper: root.helper
         home: root.home
         followCaelestia: root.followCaelestia
+        followKde: desktop.isKWin
     }
     property alias theme: themeEngine
 
-    // 聚焦屏、全屏判断（Hyprland / Sway / 其他 wlroots 系 / 兜底），见 Desktop.qml
+    // 聚焦屏、全屏判断（Hyprland / Sway / KWin / 其他 wlroots 系 / 兜底），见 Desktop.qml
     Desktop { id: desktop }
     property alias desktop: desktop
     // 测试用：XITU_DEBUG_REVEAL=1 时每次放下 / 因全屏不放下绳子都记一行日志（没法截屏的桌面靠它判断）
@@ -68,7 +74,7 @@ Scope {
     }
 
     // 挂上一张（已经在图库里的）图。quiet：恢复时不弹出绳子
-    function hang(path, quiet) {
+    function hang(path, quiet, screen) {
         path = String(path).trim();
         if (path === "") return;
         if (livePaths().indexOf(path) >= 0) {
@@ -87,7 +93,7 @@ Scope {
         if (restored) save();
         if (!quiet) {
             log("挂上 " + path);
-            popNew(path);
+            popNew(path, screen);
         }
     }
 
@@ -282,13 +288,13 @@ Scope {
         peekRequested();
     }
 
-    function openGallery() { gallery.toggle(); }
+    function openGallery() { desktop.withFocusedScreen(screen => gallery.toggle(screen)); }
     function showGallery(screen) { gallery.showOn(screen); }
     function closeGallery() { gallery.requestClose(); }
     // 设置是普通窗口，图库浮层在它上面一层，先关图库
     function openSettings() { gallery.requestClose("settings"); settingsWin.show(); }
 
-    function popNew(path) { popRequested(path); }
+    function popNew(path, screen) { popRequested(path, screen || null); }
 
     Component {
         id: purgeLater
@@ -329,17 +335,24 @@ Scope {
         }
     }
 
-    // ---- 自带截图：同 Windows Ctrl+Shift+A。快捷键由合成器的绑定调 ipc capture（install.sh 写好 Hyprland / Sway 的） ----
-    // 壳把 flyHandler 设成一个函数(shot) → bool：接手飞行动画就返回 true，落地后自己调 hang
+    // ---- 自带截图：Ctrl+Shift+A 的桌面绑定调用 ipc capture ----
+    // 壳把 flyHandler 设成一个函数(shot, screen) → bool：接手飞行就返回 true，落地后自己调 hang
     property var flyHandler: null
-    function flightHandled(shot) {
+    property bool capturePending: false
+    property string captureScreenName: ""
+    function flightHandled(shot, screen) {
         if (!flyHandler) return false;
-        try { return !!flyHandler(shot); } catch (e) { log("飞行失败：" + e); return false; }
+        try { return !!flyHandler(shot, screen); } catch (e) { log("飞行失败：" + e); return false; }
     }
 
     function capture() {
-        if (captureProc.running) return;
-        captureProc.running = true;
+        if (capturePending || captureProc.running) return;
+        capturePending = true;
+        desktop.withFocusedScreen(screen => {
+            root.captureScreenName = screen ? screen.name : "";
+            captureProc.running = true;
+            root.capturePending = false;
+        });
     }
 
     Process {
@@ -352,9 +365,9 @@ Scope {
                 var shot;
                 try { shot = JSON.parse(t); } catch (e) { root.log("capture 读不懂：" + t); return; }
                 if (!shot.path) return;
-                // 外面的壳接了 flightRequested 就从框选处飞上绳子，落下再挂；没人接就直接挂
-                if (shot.w > 0 && shot.h > 0 && root.flightHandled(shot)) return;
-                root.hang(shot.path, false);
+                var screen = desktop.screenNamed(root.captureScreenName);
+                if (root.flightHandled(shot, screen)) return;
+                root.hang(shot.path, false, screen);
             }
         }
         stderr: StdioCollector {

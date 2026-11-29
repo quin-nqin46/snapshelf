@@ -4,7 +4,7 @@
 #   sh linux/install.sh            检查依赖，装到 ~/.local/share/Xitu/app，装命令 ~/.local/bin/xitu，
 #                                  按桌面写开机自启和 Ctrl+Shift+A 截图：
 #                                    Hyprland ~/.config/hypr/xitu.conf、Sway ~/.config/sway/xitu.conf（问要不要接进主配置），
-#                                    niri 打印要加进 config.kdl 的几行，KDE 写 ~/.config/autostart/xitu.desktop 并说明怎么设快捷键
+#                                    niri 打印要加进 config.kdl 的几行，KDE 写 XDG 自启并登记全局快捷键
 #   sh linux/install.sh --yes      不问，直接接进 hyprland.conf / sway config 并启动
 #   sh linux/install.sh --check    只检查依赖，打印安装命令
 #   sh linux/install.sh --uninstall  删掉程序、命令和上面写的配置（图库、设置、绳上条目都留着）
@@ -25,6 +25,10 @@ SWAY_CONF="$SWAY_DIR/config"
 SWAY_XITU="$SWAY_DIR/xitu.conf"
 NIRI_DIR="$CONFIG/niri"
 AUTOSTART="$CONFIG/autostart/xitu.desktop"
+KDE_SHORTCUT_NAME=org.xitu.Capture.desktop
+KDE_SHORTCUT="$DATA_HOME/applications/$KDE_SHORTCUT_NAME"
+KDE_ACTION="['$KDE_SHORTCUT_NAME', '_launch', '系图截图', '系图截图']"
+KDE_KEY=$((0x04000000 + 0x02000000 + 0x41))
 
 mode=install
 yes=0
@@ -42,8 +46,7 @@ say() { printf '%s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 # ---- 当前桌面 ----
-# 完整支持 Hyprland、Sway、niri（以及别的支持 wlr-foreign-toplevel 的 wlroots 系合成器）；
-# KDE 部分支持（快捷键在鼠标最近停过的屏上放下绳子，不判断全屏）；GNOME 和 X11 不支持。
+# 支持 Hyprland、Sway、niri 和 KDE Plasma 的 Wayland 会话。
 desktop=other
 cur=$(printf '%s' "${XDG_CURRENT_DESKTOP:-}:${XDG_SESSION_DESKTOP:-}" | tr '[:upper:]' '[:lower:]')
 if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then desktop=hyprland
@@ -54,9 +57,12 @@ else
         *hyprland*) desktop=hyprland ;;
         *sway*) desktop=sway ;;
         *niri*) desktop=niri ;;
-        *kde*|*plasma*) desktop=kde ;;
         *gnome*|*ubuntu*|*unity*|*pantheon*|*budgie*|*cinnamon*) desktop=gnome ;;
     esac
+fi
+if [ "$desktop" = other ]; then
+    current=$(printf '%s' "${XDG_CURRENT_DESKTOP:-}" | tr '[:upper:]' '[:lower:]')
+    case ":$current:${KDE_FULL_SESSION:-}:" in *:kde:*|*:true:) desktop=kde ;; esac
 fi
 x11=0
 [ "${XDG_SESSION_TYPE:-}" = x11 ] && [ -z "${WAYLAND_DISPLAY:-}" ] && x11=1
@@ -90,10 +96,10 @@ pkg_of() {
         *:wl-paste) echo wl-clipboard ;;
         *:inotifywait) echo inotify-tools ;;
         *:xdg-open) echo xdg-utils ;;
-        debian:gio|ubuntu:gio) echo libglib2.0-bin ;;
-        suse:gio) echo glib2-tools ;;
-        alpine:gio|void:gio) echo glib ;;
-        *:gio) echo glib2 ;;
+        debian:gio|ubuntu:gio|debian:gdbus|ubuntu:gdbus) echo libglib2.0-bin ;;
+        suse:gio|suse:gdbus) echo glib2-tools ;;
+        alpine:gio|void:gio|alpine:gdbus|void:gdbus) echo glib ;;
+        *:gio|*:gdbus) echo glib2 ;;
         *:xdg-user-dir) echo xdg-user-dirs ;;
         *:grim) echo grim ;;
         *:slurp) echo slurp ;;
@@ -136,8 +142,13 @@ check_deps() {
     check_one inotifywait 1 "截图文件夹自动挂上"
     check_one xdg-open 1 "双击打开图片"
     check_one gio 1 "删除进回收站"
-    check_one grim 0 "自带截图 Ctrl+Shift+A"
-    check_one slurp 0 "自带截图框选"
+    if [ "$desktop" = kde ]; then
+        check_one spectacle 0 "KDE 上的自带截图与编辑"
+        check_one gdbus 0 "KDE 聚焦屏与全局快捷键登记"
+    else
+        check_one grim 0 "自带截图 Ctrl+Shift+A"
+        check_one slurp 0 "自带截图框选"
+    fi
     check_one xdg-user-dir 0 "找「图片」文件夹"
     check_one notify-send 0 "缺东西时弹通知"
     if [ $x11 = 1 ]; then
@@ -147,7 +158,7 @@ check_deps() {
             hyprland) say "  ✓ 桌面：Hyprland" ;;
             sway) say "  ✓ 桌面：Sway" ;;
             niri) say "  ✓ 桌面：niri" ;;
-            kde) say "  ✓ 桌面：KDE Plasma（部分支持：快捷键在鼠标最近停过的屏上放下绳子；全屏时也会放下）" ;;
+            kde) say "  ✓ 桌面：KDE Plasma" ;;
             gnome) say "  ! 桌面：GNOME 系。GNOME 不支持系图要用的 layer-shell 和剪贴板监听，系图在这里跑不起来。" ;;
             *) say "  ? 没认出桌面。支持 layer-shell 的 Wayland 合成器一般能用；多屏和全屏判断要合成器支持 wlr-foreign-toplevel。" ;;
         esac
@@ -194,6 +205,41 @@ print_install() {  # 必需包 可选包
     esac
 }
 
+kde_accel() {
+    method=$1
+    shift
+    gdbus call --session --timeout 2 --dest org.kde.kglobalaccel --object-path /kglobalaccel \
+        --method "org.kde.KGlobalAccel.$method" "$@"
+}
+
+kde_register_shortcut() {
+    mkdir -p "$(dirname "$KDE_SHORTCUT")"
+    cat > "$KDE_SHORTCUT" <<EOF
+[Desktop Entry]
+Type=Application
+Name=系图截图
+Exec="$BIN/xitu" capture
+NoDisplay=true
+X-KDE-GlobalAccel-CommandShortcut=true
+EOF
+    have gdbus || return 1
+    owner=$(kde_accel action "$KDE_KEY" 2>/dev/null) || return 1
+    case "$owner" in
+        "(['$KDE_SHORTCUT_NAME', '_launch',"*)
+            say "KDE 截图快捷键 Ctrl+Shift+A 已登记。"
+            return 0 ;;
+        '(@as [],)'|'([],)') ;;
+        *)
+            say "KDE 快捷键 Ctrl+Shift+A 已被占用。"
+            return 0 ;;
+    esac
+    kde_accel doRegister "$KDE_ACTION" >/dev/null 2>&1 || return 1
+    # SetPresent | NoAutoloading = 6，只有 NoAutoloading 时按键不会生效。
+    keys=$(kde_accel setShortcut "$KDE_ACTION" "[$KDE_KEY]" 6 2>/dev/null) || return 1
+    [ "$keys" = "([$KDE_KEY],)" ] || return 1
+    say "已登记 KDE 截图快捷键 Ctrl+Shift+A。"
+}
+
 # ---- 卸载 ----
 if [ $mode = uninstall ]; then
     if have qs && [ -d "$APP/linux" ]; then
@@ -203,6 +249,12 @@ if [ $mode = uninstall ]; then
     [ -f "$BIN/xitu" ] && grep -q 'Xitu/app' "$BIN/xitu" && rm -f "$BIN/xitu"
     rm -f "$XITU_CONF" "$SWAY_XITU" "$NIRI_DIR/xitu.kdl"
     if [ -f "$AUTOSTART" ] && grep -q 'xitu start' "$AUTOSTART"; then rm -f "$AUTOSTART"; fi
+    if [ -f "$KDE_SHORTCUT" ]; then
+        if ! have gdbus || ! kde_accel unRegister "$KDE_ACTION" >/dev/null 2>&1; then
+            say "当前无法通过 D-Bus 注销 KDE 快捷键；可在 KDE 系统设置中移除「系图截图」。"
+        fi
+        rm -f "$KDE_SHORTCUT"
+    fi
     if [ -f "$HYPR_CONF" ] && grep -q 'xitu.conf' "$HYPR_CONF"; then
         sed -i -e '/xitu\.conf/d' -e '/^# 系图$/d' "$HYPR_CONF"
         say "已从 hyprland.conf 去掉 source xitu.conf 那一行。"
@@ -246,13 +298,13 @@ rm -rf "$APP"
 mv "$tmp" "$APP"
 say "程序装到了 $APP"
 
-# 命令 xitu：不带参数启动（已经在跑就放下绳子），带参数转成 qs ipc call xitu ...
+# 命令 xitu：不带参数启动（已经在跑就切换界面），带参数转成 qs ipc call xitu ...
 mkdir -p "$BIN"
 cat > "$BIN/xitu" <<EOF
 #!/bin/sh
 # 系图启动器（install.sh 生成）。
 #   xitu start   启动（开机自启用这个）
-#   xitu         已经在跑就放下 / 收起绳子，没在跑就启动
+#   xitu         已经在跑就展开 / 收起，没在跑就启动
 #   xitu capture | toggle | gallery | settings | clear | quit ...   发给正在跑的系图（qs ipc call xitu ...）
 APP="$APP/linux"
 if [ "\${1:-}" = start ]; then exec qs -p "\$APP"; fi
@@ -338,20 +390,22 @@ EOF
     fi
 fi
 
-# KDE 和没认出的桌面：XDG 自启文件；快捷键要在桌面自己的设置里加
+# KDE 和没认出的桌面：写 XDG 自启文件。KDE 另用 KGlobalAccel 登记截图键。
 if [ $desktop = kde ] || [ $desktop = other ]; then
     mkdir -p "$(dirname "$AUTOSTART")"
     cat > "$AUTOSTART" <<EOF
 [Desktop Entry]
 Type=Application
 Name=系图
-Comment=截图挂在屏幕顶边的绳子上（install.sh 生成）
+Comment=在屏幕顶边收集截图（install.sh 生成）
 Exec=$BIN/xitu start
 NoDisplay=true
 EOF
     say "开机自启写到了 $AUTOSTART"
     if [ $desktop = kde ]; then
-        say "截图快捷键：系统设置 › 键盘 › 快捷键 › 添加新的 › 命令或脚本，命令填 $BIN/xitu capture，按键设 Ctrl+Shift+A。"
+        if ! kde_register_shortcut; then
+            say "无法自动登记截图快捷键。打开系统设置 › 键盘 › 快捷键，添加命令 $BIN/xitu capture 并绑定 Ctrl+Shift+A。"
+        fi
     else
         say "截图快捷键：在你的桌面设置里把 Ctrl+Shift+A 绑到命令 $BIN/xitu capture。"
     fi
@@ -365,7 +419,7 @@ if [ $deps_ok = 1 ] && [ $can_start = 1 ] && have qs; then
         say "系图已经在运行；要用新装的版本，先 xitu quit 再 xitu。"
     else
         (setsid qs -p "$APP/linux" >/dev/null 2>&1 &) 2>/dev/null || (nohup qs -p "$APP/linux" >/dev/null 2>&1 &)
-        say "系图已启动。指针停在屏幕顶边中间，绳子会放下来。"
+        say "系图已启动。运行 xitu 可展开或收起。"
     fi
 elif [ $deps_ok = 0 ]; then
     say ""
