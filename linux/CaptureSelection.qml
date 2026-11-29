@@ -27,7 +27,9 @@ PanelWindow {
         pointerSeen = false;
     }
     visible: shot !== null && hostScreen !== null && imageReady
-    color: "black"
+    // 底色透明：冻结图第一帧还没画上时露出的是真实桌面（和冻结图一模一样），不会黑一下；
+    // 不透明的整屏图层还可能让 KWin 切到直接扫描输出，显示器跟着闪一下。
+    color: "transparent"
     anchors.top: true
     anchors.left: true
     anchors.right: true
