@@ -230,7 +230,7 @@ def scenario(r: DesktopRun):
             )
             stub.chmod(0o755)
             r.ipc("capture")
-            r.wait_log(r'get_layer_surface\([^\n]+, 3, "xitu-capture"\)', 8, "截图浮层在 Overlay 层")
+            r.wait_log(r'get_layer_surface\([^\n]+, 3, "dock"\)', 8, "截图浮层在 Overlay 层，KWin 下不参与窗口动画")
             runtime = Path(r.env["XDG_RUNTIME_DIR"])
             assert list(runtime.glob("xitu-capture-*/frozen.png")), "选区浮层需要保持冻结图可用"
         _()

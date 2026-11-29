@@ -409,6 +409,7 @@ Scope {
         shot: root.preparedCapture
         hostScreen: desktop.screenNamed(root.captureScreenName)
         accent: themeEngine.galleryAccent
+        kwin: desktop.isKWin
         onHostScreenChanged: if (!hostScreen && root.preparedCapture) root.releaseCapture()
         onCanceled: root.releaseCapture()
         onImageFailed: {

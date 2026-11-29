@@ -81,7 +81,10 @@ PanelWindow {
     focusable: false
     mask: Region {}
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.namespace: "xitu-flight"
+    // KWin 按 layer-shell 命名空间判定窗口类型，不认识的名字一律当普通窗口，
+    // 会被「缩放」特效做打开 / 关闭动画，整屏飞行层会先缩后放、看着像抽了一下。
+    // 「dock」是 KWin 认识的类型，不参与这类动画；其他桌面保留原名，便于写图层规则。
+    WlrLayershell.namespace: shell.desktop.isKWin ? "dock" : "xitu-flight"
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
     NumberAnimation {

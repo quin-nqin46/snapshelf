@@ -10,6 +10,7 @@ PanelWindow {
     property var shot: null
     property var hostScreen: null
     required property color accent
+    property bool kwin: false
     signal selected(rect box)
     signal canceled()
     signal imageFailed()
@@ -30,7 +31,10 @@ PanelWindow {
     // 窗口只在冻结图就绪后才映射，未映射时独占键盘不起作用。
     focusable: true
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.namespace: "xitu-capture"
+    // KWin 按 layer-shell 命名空间判定窗口类型，不认识的名字一律当普通窗口，
+    // 会被「缩放」特效做打开 / 关闭动画，冻结画面因此先缩后放、看着像抽了一下。
+    // 「dock」是 KWin 认识的类型，不参与这类动画；其他桌面保留原名，便于写图层规则。
+    WlrLayershell.namespace: kwin ? "dock" : "xitu-capture"
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
 
     function windowAt(x, y) {
