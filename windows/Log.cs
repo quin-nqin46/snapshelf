@@ -9,17 +9,24 @@ internal static class Log
 
     public static void Info(string message) => Write("INFO", message);
 
-    public static void Error(string message) => Write("ERROR", message);
+    public static bool HadErrors { get; private set; }
 
-    private static void Write(string level, string message)
+    public static void Error(string message, string? root = null)
+    {
+        HadErrors = true;
+        Write("ERROR", message, root);
+    }
+
+    private static void Write(string level, string message, string? root = null)
     {
         try
         {
             var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {level} {message}{Environment.NewLine}";
             lock (Gate)
             {
-                Directory.CreateDirectory(AppPaths.Root);
-                File.AppendAllText(AppPaths.LogFile, line, Encoding.UTF8);
+                root ??= AppPaths.Root;
+                Directory.CreateDirectory(root);
+                File.AppendAllText(Path.Combine(root, "log.txt"), line, Encoding.UTF8);
             }
         }
         catch

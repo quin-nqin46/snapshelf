@@ -196,13 +196,13 @@ def library_root():
 
 
 def owned_files(root):
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         return
     for d in root.iterdir():
-        if not d.is_dir() or not (d.name == FAVORITES or MONTH_FOLDER.match(d.name)):
+        if d.is_symlink() or not d.is_dir() or not (d.name == FAVORITES or MONTH_FOLDER.match(d.name)):
             continue
         for f in d.glob("*.png"):
-            if NAME_PATTERN.match(f.name):
+            if _is_owned(f, root) and f.is_file():
                 yield f
 
 
@@ -330,11 +330,19 @@ def unique_path(root, label, when):
 
 
 def is_owned(path):
-    p = Path(path).resolve()
-    root = library_root().resolve()
-    return (NAME_PATTERN.match(p.name) is not None
-            and (p.parent.name == FAVORITES or MONTH_FOLDER.match(p.parent.name) is not None)
-            and p.parent.parent == root)
+    return _is_owned(Path(path), library_root())
+
+
+def _is_owned(path, root):
+    # 正常化路径之前先检查链接，避免把链接本身误认作图库里的目标。
+    try:
+        if (not NAME_PATTERN.fullmatch(path.name)
+                or not (path.parent.name == FAVORITES or MONTH_FOLDER.fullmatch(path.parent.name))
+                or path.is_symlink() or path.parent.is_symlink() or root.is_symlink()):
+            return False
+        return path.parent.parent.resolve() == root.resolve()
+    except (OSError, RuntimeError):
+        return False
 
 
 def import_bytes(data, label, when=None):
@@ -926,9 +934,10 @@ def cmd_check_deps(notify=False):
 
 def load_settings():
     try:
-        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+        return read_settings_obj()
+    except (OSError, ValueError) as e:
+        log(f"读取 settings.json 失败：{e}")
+        return {"_load_corrupted": True}
 
 
 def retention_days(settings):
@@ -1091,26 +1100,37 @@ def cmd_trash(path):
 
 def cmd_sweep(keep):
     """同 Windows 版 Retention.SweepNow。绳上的路径由调用方传进来。"""
-    days = retention_days(load_settings())
+    settings = load_settings()
+    if settings.get("_load_corrupted"):
+        log("设置损坏，暂停自动清理")
+        print(0)
+        return 0
+    days = retention_days(settings)
     if days <= 0:
         log("保存时间为永久，跳过清理")
         print(0)
         return 0
-    cutoff = datetime.now() - timedelta(days=days)
+    cutoff = time.time() - timedelta(days=days).total_seconds()
     keep_set = set()
     for k in keep:
         try:
             keep_set.add(str(Path(k).resolve()))
-        except OSError:
+        except (OSError, RuntimeError):
             keep_set.add(k)
     n = 0
     for path in owned_files(library_root()):
-        if path.parent.name == FAVORITES:
+        if path.parent.name == FAVORITES or path.is_symlink():
             continue
-        if str(path.resolve()) in keep_set:
+        try:
+            if str(path.resolve()) in keep_set:
+                continue
+            stat = path.stat()
+        except (OSError, RuntimeError):
             continue
-        parsed = _stamp_of(path.name)
-        if not parsed or parsed[0] >= cutoff:
+        # 文件名日期供展示。入库写新文件，mtime 无回填；ctime 可兜底旧文件保留了原 mtime 的情况。
+        if _stamp_of(path.name) is None or max(stat.st_mtime, stat.st_ctime) >= cutoff:
+            continue
+        if not path.is_file() or not is_owned(path):
             continue
         result = subprocess.run(["gio", "trash", str(path)], capture_output=True, text=True)
         if result.returncode != 0:
@@ -1192,10 +1212,12 @@ _COLOR = re.compile(
 
 def read_settings_obj():
     """给会写回的命令用。文件坏了就抛错，免得用空对象把原文件盖掉。"""
-    if not SETTINGS_FILE.exists():
-        return {}
     try:
         data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if SETTINGS_FILE.is_symlink():
+            raise
+        return {}
     except json.JSONDecodeError as e:
         log(f"settings.json 解析失败：{e}")
         raise

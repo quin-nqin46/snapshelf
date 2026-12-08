@@ -60,6 +60,9 @@ internal sealed class Line
     /// 飞行动画结束，卡片可以出现。
     public event Action<Guid>? Landed;
 
+    private bool _restoring;
+    private bool _stateLoadFailed;
+
     public IReadOnlyList<Pegged> Items => _items;
 
     public int MaxItems { get; set; } = 8;
@@ -74,28 +77,43 @@ internal sealed class Line
 
     public void Restore()
     {
-        var paths = StateStore.Load();
-        var kept = 0;
-        foreach (var path in paths)
+        IReadOnlyList<string> paths;
+        try { paths = StateStore.Read(); }
+        catch (Exception ex)
         {
-            if (!File.Exists(path))
-            {
-                Log.Info("恢复时文件已不在，跳过 " + path);
-                continue;
-            }
-            string lib;
-            try { lib = Library.Ensure(path); }
-            catch (Exception ex)
-            {
-                Log.Error("恢复时无法进图库: " + ex.Message);
-                continue;
-            }
-            if (Hang(lib, quiet: true)) kept++;
+            _stateLoadFailed = true;
+            Log.Error("读取 state.json 失败: " + ex.Message);
+            return;
         }
+
+        _restoring = true;
+        var kept = 0;
+        try
+        {
+            foreach (var path in paths)
+            {
+                if (!File.Exists(path))
+                {
+                    Log.Info("恢复时文件已不在，跳过 " + path);
+                    continue;
+                }
+                string lib;
+                try { lib = AppSettings.Current.LoadCorrupted ? path : Library.Ensure(path); }
+                catch (Exception ex)
+                {
+                    Log.Error("恢复时无法进图库: " + ex.Message);
+                    continue;
+                }
+                if (Hang(lib, quiet: true)) kept++;
+            }
+        }
+        finally { _restoring = false; }
+        Save();
         Log.Info($"从 state.json 恢复 {kept} 张");
     }
 
-    public void Save() => StateStore.Save(_items.Select(i => i.Path));
+    public bool Save() => !_restoring && !_stateLoadFailed && !AppSettings.Current.LoadCorrupted
+        && !Library.RecoveryRequired && StateStore.Save(_items.Select(i => i.Path));
 
     public bool Hang(string path, bool quiet = false) => TryHang(path, quiet, flying: false) != null;
 
@@ -199,6 +217,18 @@ internal sealed class Line
         Relocated?.Invoke(item);
         Changed?.Invoke(this, EventArgs.Empty);
         Log.Info("绳上路径改为 " + newPath);
+    }
+
+    /// 迁移已经提交整份状态，这里只更新内存和视图。
+    public void ApplyPathMapping(IReadOnlyDictionary<string, string> paths)
+    {
+        foreach (var item in _items)
+        {
+            if (!paths.TryGetValue(item.Path, out var target)) continue;
+            item.SetPath(target);
+            Relocated?.Invoke(item);
+        }
+        Changed?.Invoke(this, EventArgs.Empty);
     }
 
     /// 文件被删或移走时从绳上拿掉，并播放下落。

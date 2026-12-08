@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Media;
@@ -8,34 +9,34 @@ namespace Clothesline;
 
 /// 诊断：`Xitu.exe --render-themes <目录>` 给每个主题画一张挂着几张示例图的绳子，存成 PNG 后退出。
 /// CI 在 windows-latest 上跑它并上传成产物，没有 Windows 的人也能看到 Windows 版的样子。
-/// 会改写 %LOCALAPPDATA%\Xitu 下的 state.json 和 settings.json 的 Theme，只该在 CI 这类一次性环境里跑。
+/// 状态、设置与示例图位于本次诊断的临时目录。
 internal static class ThemePreview
 {
     private const double Width = 1100;
     private static readonly TimeSpan Settle = TimeSpan.FromSeconds(3);
 
-    public static void Run(string outDir, Application app)
+    public static void Run(string outDir, Application app, bool memory)
     {
         Directory.CreateDirectory(outDir);
-        var samples = MakeSamples(Path.Combine(outDir, "_samples"));
-        var themes = ThemeStore.List().Select(t => t.Id).ToList();
+        var samples = MakeSamples(Path.Combine(AppPaths.Root, "samples"));
+        var themes = memory ? new[] { ThemeSpec.DefaultId } : ThemeStore.List().Select(t => t.Id).ToArray();
+        if (themes.Length == 0) throw new IOException("没有可渲染的主题");
         Log.Info("渲染主题预览 " + string.Join(", ", themes) + " → " + outDir);
-        var queue = new Queue<string>(themes);
-        Next(queue, samples, outDir, app);
+        Next(new Queue<string>(themes), samples, outDir, app, memory);
     }
 
-    private static void Next(Queue<string> queue, IReadOnlyList<string> samples, string outDir, Application app)
+    private static void Next(Queue<string> queue, IReadOnlyList<string> samples, string outDir, Application app, bool memory)
     {
         if (queue.Count == 0)
         {
-            try { Directory.Delete(Path.Combine(outDir, "_samples"), recursive: true); } catch { }
-            app.Shutdown(0);
+            app.Shutdown(Log.HadErrors ? 1 : 0);
             return;
         }
         var id = queue.Dequeue();
-        ThemeStore.Set(id);
+        if (!ThemeStore.Set(id)) throw new IOException("无法切换诊断主题 " + id);
         var line = new Line();
-        foreach (var s in samples) line.Hang(s, quiet: true);
+        foreach (var sample in samples)
+            if (!line.Hang(sample, quiet: true)) throw new IOException("无法打开诊断示例图 " + sample);
         var view = new LineView(line) { Width = Width, Height = Layout.PanelHeight };
         var window = new Window
         {
@@ -53,14 +54,18 @@ internal static class ThemePreview
         window.Show();
 
         // 等入场的下落和摆动停下来再拍
-        var timer = new DispatcherTimer { Interval = Settle };
+        var timer = new DispatcherTimer { Interval = memory ? TimeSpan.FromSeconds(15) : Settle };
         timer.Tick += (_, _) =>
         {
             timer.Stop();
             try
             {
-                Save(view, ThemeStore.Current.GalleryBg, Path.Combine(outDir, id + ".png"));
-                Log.Info("主题预览 " + id);
+                if (memory) WriteMemoryReport(Path.Combine(outDir, "memory.txt"));
+                else
+                {
+                    Save(view, ThemeStore.Current.GalleryBg, Path.Combine(outDir, id + ".png"));
+                    Log.Info("主题预览 " + id);
+                }
             }
             catch (Exception ex)
             {
@@ -68,9 +73,22 @@ internal static class ThemePreview
             }
             view.Detach();
             window.Close();
-            Next(queue, samples, outDir, app);
+            Next(queue, samples, outDir, app, memory);
         };
         timer.Start();
+    }
+
+    private static void WriteMemoryReport(string path)
+    {
+        using var process = Process.GetCurrentProcess();
+        var report = $"回收前：托管堆 {GC.GetTotalMemory(false) / 1048576} MB，私有内存 {process.PrivateMemorySize64 / 1048576} MB";
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        process.Refresh();
+        report += $"{Environment.NewLine}回收后：托管堆 {GC.GetTotalMemory(false) / 1048576} MB，"
+            + $"私有内存 {process.PrivateMemorySize64 / 1048576} MB，工作集 {process.WorkingSet64 / 1048576} MB";
+        AtomicFile.WriteText(AppPaths.ValidateDiagnosticPath(path), report + Environment.NewLine);
     }
 
     /// 垫一层图库底色再拍，透明窗口直接存出来是黑底。
@@ -87,8 +105,7 @@ internal static class ThemePreview
         bmp.Render(view);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(bmp));
-        using var file = File.Create(path);
-        encoder.Save(file);
+        AtomicFile.Write(AppPaths.ValidateDiagnosticPath(path), encoder.Save, overwrite: true);
     }
 
     /// 几张不同比例、不同颜色的示例图：横的、竖的、方的。

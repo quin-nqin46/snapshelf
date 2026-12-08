@@ -176,7 +176,7 @@ internal sealed class ScreenshotWatcher : IDisposable
 
     private void ConsiderFolderFile(string path)
     {
-        if (_disposed || _seen.Contains(path) || _inflight.Contains(path)) return;
+        if (_disposed || Library.RecoveryRequired || _seen.Contains(path) || _inflight.Contains(path)) return;
         if (AppSettings.Current.Collect == CollectMode.Own)
         {
             _seen.Add(path); // 只要系图自己截的：文件夹里的新图不收，以后改回来也不补挂这张
@@ -366,6 +366,7 @@ internal sealed class ScreenshotWatcher : IDisposable
     /// 判断规则在 ClipboardRule（纯逻辑，有单测）；这里只取剪贴板上有哪些格式。
     private static bool ShouldTakeClipboard()
     {
+        if (Library.RecoveryRequired) return false;
         var formats = new ClipboardFormats(
             Bitmap: NativeMethods.IsClipboardFormatAvailable(NativeMethods.CfBitmap)
                 || NativeMethods.IsClipboardFormatAvailable(NativeMethods.CfDib)
@@ -430,7 +431,7 @@ internal sealed class ScreenshotWatcher : IDisposable
     {
         try
         {
-            var lib = Library.IsUnderRoot(path) ? path : Library.ImportFile(path, LibrarySource.File);
+            var lib = Library.ImportFile(path, LibrarySource.File);
             if (_line.Hang(lib)) _peek();
         }
         catch (Exception ex)

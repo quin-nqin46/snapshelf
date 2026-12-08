@@ -2,7 +2,6 @@
 
 using System.IO;
 using System.Security.Cryptography;
-using System.Text.RegularExpressions;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -23,6 +22,7 @@ internal sealed class LibraryItem
     public required string Path { get; init; }
     public required LibrarySource Source { get; init; }
     public required DateTime Taken { get; init; }
+    public required DateTime IngestedUtc { get; init; }
     public required bool Favorite { get; init; }
     public required long Bytes { get; init; }
 }
@@ -30,10 +30,9 @@ internal sealed class LibraryItem
 /// 图库：文件系统是唯一数据源。绳子上挂的都是这里的副本。
 internal static class Library
 {
-    public const string FavoritesName = "收藏";
-    private static readonly Regex NamePattern = new(
-        @"^(截图|剪贴板|拖入|文件|其他)_(\d{8})_(\d{6})(?:_(\d+))?\.png$",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    public const string FavoritesName = LibraryPaths.FavoritesName;
+    private static LibraryMigration Migration => new(Path.Combine(AppPaths.Root, ".migration-journal.json"));
+    public static bool RecoveryRequired { get; private set; }
 
     private static readonly object Gate = new();
     private static readonly Dictionary<string, string> HashToPath = new(StringComparer.OrdinalIgnoreCase);
@@ -63,7 +62,8 @@ internal static class Library
     public static void Start(Dispatcher dispatcher)
     {
         _dispatcher = dispatcher;
-        Directory.CreateDirectory(Root);
+        if (AppSettings.Current.LoadCorrupted) return;
+        LibraryPaths.RequireDirectPath(FavoritesDir);
         Directory.CreateDirectory(FavoritesDir);
         MigrateInbox();
         Task.Run(EnsureScan);
@@ -74,20 +74,33 @@ internal static class Library
 
     public static string ImportBytes(byte[] png, LibrarySource source, DateTime? when = null)
     {
+        if (RecoveryRequired) throw new IOException("请重启系图以恢复图库迁移");
         EnsureScan();
         var hash = Hash(png);
         lock (Gate)
         {
-            if (HashToPath.TryGetValue(hash, out var existing) && File.Exists(existing))
+            if (HashToPath.TryGetValue(hash, out var existing) && IsOwned(existing))
             {
-                Log.Info("图库已有相同内容，复用 " + existing);
-                return existing;
+                try
+                {
+                    var fingerprint = LibraryMigration.Fingerprint.Read(existing);
+                    if (fingerprint.Length == png.LongLength && fingerprint.Sha256 == hash)
+                    {
+                        Log.Info("图库已有相同内容，复用 " + existing);
+                        return existing;
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
         }
         var time = when ?? DateTime.Now;
         var path = UniquePath(MonthDir(time), source, time);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllBytes(path, png);
+        var directory = Path.GetDirectoryName(path)!;
+        LibraryPaths.RequireDirectPath(directory);
+        Directory.CreateDirectory(directory);
+        LibraryPaths.RequireDirectPath(directory);
+        AtomicFile.Write(path, file => file.Write(png), overwrite: false);
         Remember(hash, path);
         Log.Info("写入图库 " + path);
         RaiseChanged();
@@ -96,8 +109,9 @@ internal static class Library
 
     public static string ImportFile(string file, LibrarySource source)
     {
+        if (RecoveryRequired) throw new IOException("请重启系图以恢复图库迁移");
         var full = Path.GetFullPath(file);
-        if (IsUnderRoot(full)) return full;
+        if (IsOwned(full)) return full;
         byte[] bytes;
         try { bytes = File.ReadAllBytes(full); }
         catch (Exception ex)
@@ -136,16 +150,20 @@ internal static class Library
         var info = new FileInfo(full);
         var favorite = IsFavorite(full);
         var name = Path.GetFileName(full);
-        var match = NamePattern.Match(name);
+        var match = LibraryPaths.NamePattern.Match(name);
         LibrarySource source;
         DateTime taken;
+        DateTime? filenameUtc = null;
         if (match.Success)
         {
             source = FromLabel(match.Groups[1].Value);
             var stamp = match.Groups[2].Value + match.Groups[3].Value;
-            taken = DateTime.TryParseExact(stamp, "yyyyMMddHHmmss", null, System.Globalization.DateTimeStyles.None, out var parsed)
-                ? parsed
-                : info.LastWriteTime;
+            if (DateTime.TryParseExact(stamp, "yyyyMMddHHmmss", null, System.Globalization.DateTimeStyles.None, out var parsed))
+            {
+                taken = parsed;
+                filenameUtc = parsed.ToUniversalTime();
+            }
+            else taken = info.LastWriteTime;
         }
         else
         {
@@ -157,6 +175,7 @@ internal static class Library
             Path = full,
             Source = source,
             Taken = taken,
+            IngestedUtc = RetentionRule.IngestedAt(info.CreationTimeUtc, filenameUtc),
             Favorite = favorite,
             Bytes = info.Exists ? info.Length : 0,
         };
@@ -174,21 +193,14 @@ internal static class Library
         catch { return false; }
     }
 
-    public static bool IsUnderRoot(string path)
-    {
-        try
-        {
-            var full = Path.GetFullPath(path);
-            var root = Path.GetFullPath(Root)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            return full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-        }
-        catch { return false; }
-    }
-
     public static string SetFavorite(string path, bool favorite)
     {
         var full = Path.GetFullPath(path);
+        if (!IsOwned(full) || RecoveryRequired)
+        {
+            Log.Error("不是可操作的图库文件，拒绝收藏 " + path);
+            return full;
+        }
         if (favorite == IsFavorite(full)) return full;
         var item = Parse(full);
         string destDir;
@@ -200,9 +212,11 @@ internal static class Library
         {
             destDir = MonthDir(item.Taken);
         }
+        LibraryPaths.RequireDirectPath(destDir);
         Directory.CreateDirectory(destDir);
+        LibraryPaths.RequireDirectPath(destDir);
         var dest = Path.Combine(destDir, Path.GetFileName(full));
-        if (File.Exists(dest))
+        if (LibraryPaths.TryAttributes(dest) != null)
             dest = UniquePath(destDir, item.Source, item.Taken);
         File.Move(full, dest);
         RelocateHash(full, dest);
@@ -211,59 +225,50 @@ internal static class Library
         return dest;
     }
 
-    private static readonly Regex MonthFolder = new(@"^\d{4}-\d{2}$", RegexOptions.CultureInvariant);
-
-    /// 系图自己的文件：在图库根下的 yyyy-MM 或「收藏」文件夹里，且文件名是系图的命名格式。
-    /// 图库位置可能被设成「图片」「桌面」这类大文件夹，列表、统计、搬家、清理都只碰这些，别的文件一概不动。
+    /// 仅处理图库根下 yyyy-MM 或「收藏」中按系图命名的普通文件。
     public static IEnumerable<string> OwnedFiles(string root)
     {
         if (!Directory.Exists(root)) yield break;
         IEnumerable<string> dirs;
-        try { dirs = Directory.EnumerateDirectories(root).ToList(); }
+        try
+        {
+            root = LibraryPaths.Normalize(root);
+            if (LibraryPaths.HasReparsePoint(root)) yield break;
+            dirs = Directory.GetDirectories(root);
+        }
         catch { yield break; }
         foreach (var dir in dirs)
         {
-            var name = Path.GetFileName(dir);
-            if (name != FavoritesName && !MonthFolder.IsMatch(name)) continue;
+            if (!LibraryPaths.IsLibraryFolder(Path.GetFileName(dir))) continue;
             IEnumerable<string> files;
-            try { files = Directory.EnumerateFiles(dir, "*.png", SearchOption.TopDirectoryOnly).ToList(); }
+            try
+            {
+                if (LibraryPaths.HasReparsePoint(dir)) continue;
+                files = Directory.GetFiles(dir, "*.png");
+            }
             catch { continue; }
             foreach (var file in files)
-                if (NamePattern.IsMatch(Path.GetFileName(file))) yield return file;
+                if (LibraryPaths.IsOwned(file, root)) yield return file;
         }
     }
 
-    public static bool IsOwned(string path)
-    {
-        try
-        {
-            var full = Path.GetFullPath(path);
-            var dir = Path.GetDirectoryName(full);
-            if (dir == null || !NamePattern.IsMatch(Path.GetFileName(full))) return false;
-            var folder = Path.GetFileName(dir);
-            if (folder != FavoritesName && !MonthFolder.IsMatch(folder)) return false;
-            var root = Path.GetFullPath(Root).TrimEnd(Path.DirectorySeparatorChar);
-            return string.Equals(Path.GetDirectoryName(dir), root, StringComparison.OrdinalIgnoreCase);
-        }
-        catch { return false; }
-    }
+    public static bool IsOwned(string path) => LibraryPaths.IsOwned(path, Root);
 
     public static bool Recycle(string path)
     {
-        if (!IsOwned(path))
+        if (RecoveryRequired || !IsOwned(path))
         {
             Log.Error("不是图库自己的文件，拒绝删除 " + path);
             return false;
         }
         try
         {
-            Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
-                path,
-                Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
-                Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+            RecycleFile(path);
+            if (LibraryPaths.TryAttributes(path) != null)
+                throw new IOException("回收站操作结束后文件仍在原处");
             Forget(path);
             Log.Info("图库进回收站 " + path);
-            RaiseChanged();
+            _dispatcher?.BeginInvoke(RaiseChanged);
             return true;
         }
         catch (Exception ex)
@@ -301,31 +306,36 @@ internal static class Library
         _ => "其他",
     };
 
+    public static void RecoverMigration()
+    {
+        var migration = Migration;
+        if (migration.Pending) ReplayMigration(migration, migration.Read());
+    }
+
     public static void ChangeRoot(string newRoot, bool move, Line line)
     {
-        var oldRoot = Root;
-        var dest = Path.GetFullPath(newRoot);
-        Directory.CreateDirectory(dest);
-        Directory.CreateDirectory(Path.Combine(dest, FavoritesName));
-        if (move && Directory.Exists(oldRoot) && !string.Equals(oldRoot, dest, StringComparison.OrdinalIgnoreCase))
+        if (AppSettings.Current.LoadCorrupted) throw new IOException("请先修复 settings.json 并重启系图");
+        var migration = Migration;
+        if (migration.Pending) throw new IOException("已有图库迁移等待恢复");
+
+        var oldRoot = LibraryPaths.Normalize(Root);
+        var dest = LibraryMigration.Preflight(oldRoot, newRoot);
+        LibraryPaths.RequireWritableDirectory(Path.Combine(dest, FavoritesName));
+        if (move)
         {
-            foreach (var file in OwnedFiles(oldRoot).ToList())
+            var files = PlanMigration(oldRoot, dest);
+            if (!line.Save()) throw new IOException("无法保存绳上路径");
+            var journal = migration.Begin(oldRoot, dest, files);
+            try { ReplayMigration(migration, journal); }
+            catch
             {
-                var rel = Path.GetRelativePath(oldRoot, file);
-                var target = Path.Combine(dest, rel);
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                // 重名按 _2、_3… 另起，和导入一样；加随机后缀的话名字不再合 NamePattern，搬过去就不算系图的文件了
-                if (File.Exists(target))
-                {
-                    var item = Parse(file);
-                    target = UniquePath(Path.GetDirectoryName(target)!, item.Source, item.Taken);
-                }
-                File.Move(file, target);
-                line.Relocate(file, target);
+                RecoveryRequired = true;
+                throw;
             }
+            line.ApplyPathMapping(PathMapping(journal));
         }
-        AppSettings.Current.LibraryPath = dest;
-        AppSettings.Current.Save();
+        else if (!AppSettings.Current.SetLibraryPath(dest)) throw new IOException("无法保存图库设置");
+
         lock (Gate)
         {
             HashToPath.Clear();
@@ -338,45 +348,127 @@ internal static class Library
         Log.Info("图库位置 " + dest);
     }
 
-    /// 旧 Inbox 里的图按修改时间搬进图库，并改写 state.json。
-    public static void MigrateInbox()
+    private static List<LibraryMigration.Entry> PlanMigration(string source, string destination)
+    {
+        var files = new List<LibraryMigration.Entry>();
+        var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // 迁移不能用会跳过读取错误的图库列表，否则不可读的源目录会被漏搬。
+        if (LibraryPaths.TryAttributes(source) == null) return files;
+        foreach (var folder in Directory.GetDirectories(source))
+        {
+            var name = Path.GetFileName(folder);
+            if (!LibraryPaths.IsLibraryFolder(name) || LibraryPaths.HasReparsePoint(folder)) continue;
+            foreach (var file in Directory.GetFiles(folder, "*.png"))
+            {
+                if (!LibraryPaths.NamePattern.IsMatch(Path.GetFileName(file)) || LibraryPaths.HasReparsePoint(file)) continue;
+                var dir = Path.Combine(destination, name);
+                if (folders.Add(dir)) LibraryPaths.RequireWritableDirectory(dir);
+                var target = Path.Combine(dir, Path.GetFileName(file));
+                if (LibraryPaths.TryAttributes(target) != null || targets.Contains(target))
+                {
+                    var stem = Path.GetFileNameWithoutExtension(file);
+                    var suffix = LibraryPaths.NamePattern.Match(Path.GetFileName(file)).Groups[4];
+                    if (suffix.Success) stem = stem[..^(suffix.Length + 1)];
+                    for (var n = 2; ; n++)
+                    {
+                        target = Path.Combine(dir, $"{stem}_{n}.png");
+                        if (LibraryPaths.TryAttributes(target) == null && !targets.Contains(target)) break;
+                    }
+                }
+                targets.Add(target);
+                files.Add(new LibraryMigration.Entry(file, target, LibraryMigration.Fingerprint.Read(file),
+                    File.GetCreationTimeUtc(file), File.GetLastWriteTimeUtc(file)));
+            }
+        }
+        return files;
+    }
+
+    private static Dictionary<string, string> PathMapping(LibraryMigration.Journal journal) =>
+        journal.Files.ToDictionary(entry => entry.Source, entry => entry.Target, StringComparer.OrdinalIgnoreCase);
+
+    private static void ReplayMigration(LibraryMigration migration, LibraryMigration.Journal journal)
+    {
+        var configured = LibraryPaths.Normalize(Root);
+        if (AppSettings.Current.LoadCorrupted ||
+            (!LibraryPaths.Same(configured, journal.SourceRoot) && !LibraryPaths.Same(configured, journal.TargetRoot)) ||
+            (journal.Stage == LibraryMigration.Phase.Cleanup && !LibraryPaths.Same(configured, journal.TargetRoot)))
+            throw new IOException("图库设置与迁移日志不一致");
+        migration.Replay(journal, pending =>
+        {
+            var paths = PathMapping(pending);
+            if (!StateStore.Save(StateStore.Read().Select(p => paths.GetValueOrDefault(p, p))))
+                throw new IOException("无法提交绳上路径");
+            if (!AppSettings.Current.SetLibraryPath(pending.TargetRoot))
+                throw new IOException("无法提交图库设置");
+        }, source => Log.Error("原图在迁移期间已被修改，保留 " + source));
+    }
+
+    /// 先写入图库并提交绳上路径，原图在状态成功保存后才进回收站。
+    private static void MigrateInbox()
     {
         var inbox = AppPaths.Inbox;
         if (!Directory.Exists(inbox)) return;
         string[] files;
-        try { files = Directory.GetFiles(inbox); }
-        catch { return; }
-        if (files.Length == 0) return;
+        IReadOnlyList<string> state;
+        try
+        {
+            LibraryPaths.RequireDirectPath(inbox);
+            files = Directory.GetFiles(inbox);
+            if (files.Length == 0) return;
+            state = StateStore.Read();
+        }
+        catch (Exception ex)
+        {
+            Log.Error("读取 Inbox 或绳上路径失败: " + ex.Message);
+            return;
+        }
 
-        var state = StateStore.Load().ToList();
-        var moved = 0;
+        var imported = new Dictionary<string, (string Target, LibraryMigration.Fingerprint Source, LibraryMigration.Fingerprint Copy)>(
+            StringComparer.OrdinalIgnoreCase);
         foreach (var file in files)
         {
             try
             {
-                var name = Path.GetFileName(file);
-                var source = InferLegacy(name);
-                var dest = ImportFile(file, source);
-                for (var i = 0; i < state.Count; i++)
-                {
-                    if (string.Equals(state[i], file, StringComparison.OrdinalIgnoreCase))
-                        state[i] = dest;
-                }
-                // 内容已复制进图库；旧文件也进回收站，不直接删。
-                if (!string.Equals(file, dest, StringComparison.OrdinalIgnoreCase) && File.Exists(file))
-                    Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(file,
-                        Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
-                        Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
-                moved++;
+                var fingerprint = LibraryMigration.Fingerprint.Read(file);
+                var dest = ImportFile(file, InferLegacy(Path.GetFileName(file)));
+                if (!LibraryPaths.Same(file, dest))
+                    imported.Add(file, (dest, fingerprint, LibraryMigration.Fingerprint.Read(dest)));
             }
             catch (Exception ex)
             {
                 Log.Error("迁移 Inbox 失败 " + file + ": " + ex.Message);
             }
         }
-        StateStore.Save(state);
-        Log.Info($"已把 Inbox 里 {moved} 张移进图库");
+        if (imported.Count == 0 || !StateStore.Save(state.Select(p => imported.TryGetValue(p, out var item) ? item.Target : p)))
+            return;
+
+        var recycled = 0;
+        foreach (var (file, item) in imported)
+        {
+            try
+            {
+                if (!IsOwned(item.Target) || LibraryMigration.Fingerprint.Read(item.Target) != item.Copy
+                    || LibraryMigration.Fingerprint.Read(file) != item.Source)
+                {
+                    Log.Error("Inbox 原图或图库副本已变更，保留 " + file);
+                    continue;
+                }
+                RecycleFile(file);
+                if (LibraryPaths.TryAttributes(file) == null) recycled++;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("回收 Inbox 原图失败 " + file + ": " + ex.Message);
+            }
+        }
+        Log.Info($"已迁移 Inbox {imported.Count} 张，回收原图 {recycled} 张");
     }
+
+    private static void RecycleFile(string path) => Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
+        path, Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
+        Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin,
+        Microsoft.VisualBasic.FileIO.UICancelOption.ThrowException);
 
     private static LibrarySource InferLegacy(string name)
     {
@@ -401,11 +493,11 @@ internal static class Library
         var stamp = time.ToString("yyyyMMdd_HHmmss");
         var label = Label(source);
         var path = Path.Combine(dir, $"{label}_{stamp}.png");
-        if (!File.Exists(path)) return path;
+        if (LibraryPaths.TryAttributes(path) == null) return path;
         for (var n = 2; n < 1000; n++)
         {
             path = Path.Combine(dir, $"{label}_{stamp}_{n}.png");
-            if (!File.Exists(path)) return path;
+            if (LibraryPaths.TryAttributes(path) == null) return path;
         }
         return Path.Combine(dir, $"{label}_{stamp}_{DateTime.Now.Ticks}.png");
     }

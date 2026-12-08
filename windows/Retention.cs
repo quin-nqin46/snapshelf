@@ -26,20 +26,25 @@ internal static class Retention
 
     public static int SweepNow(Line line)
     {
+        if (AppSettings.Current.LoadCorrupted || Library.RecoveryRequired)
+        {
+            Log.Info("设置异常或图库迁移待恢复，暂停清理");
+            return 0;
+        }
         var days = AppSettings.Current.RetentionDays;
         if (days <= 0)
         {
             Log.Info("保存时间为永久，跳过清理");
             return 0;
         }
-        var cutoff = DateTime.Now.AddDays(-days);
+        var now = DateTime.UtcNow;
         var keep = new HashSet<string>(line.Items.Select(i => i.Path), StringComparer.OrdinalIgnoreCase);
         var n = 0;
         foreach (var item in Library.List())
         {
             if (item.Favorite) continue;
             if (keep.Contains(item.Path)) continue;
-            if (item.Taken >= cutoff) continue;
+            if (!RetentionRule.IsExpired(item.IngestedUtc, now, days)) continue;
             if (Library.Recycle(item.Path)) n++;
         }
         Log.Info("清理过期 " + n + " 张");

@@ -15,8 +15,9 @@ on:
       - "linux/*.qml"
       - "linux/*.js"
       - "linux/xitu_helper.py"
-      - "windows/Clothesline.csproj"
-      - "windows/App.xaml.cs"
+      - ".github/scripts/windows-smoke.ps1"
+      - "windows/**"
+      - "shared/themes/**"
   workflow_dispatch:
     inputs:
       tag:
@@ -75,17 +76,8 @@ jobs:
           dotnet publish windows/Clothesline.csproj -c Release -r win-x64 --self-contained true `
             -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true `
             -p:Version=$env:VERSION -p:AssemblyVersion=$num.0 -p:FileVersion=$num.0 -o publish
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem publish | Format-Table Name, Length
-
-      # 冒烟：发布出来的 exe 真能起来（画主题预览后自己退出），日志里没有 ERROR
-      - name: Smoke test
-        shell: pwsh
-        run: |
-          $p = Start-Process -FilePath publish/Xitu.exe -ArgumentList "--render-themes", "$PWD/smoke" -PassThru
-          if (-not $p.WaitForExit(120000)) { $p.Kill(); Write-Error "启动超时" }
-          Get-Content "$env:LOCALAPPDATA/Xitu/log.txt" -ErrorAction SilentlyContinue
-          if ((Get-ChildItem smoke -Filter *.png -ErrorAction SilentlyContinue).Count -eq 0) { Write-Error "发布版没跑起来" }
-          if (Select-String -Path "$env:LOCALAPPDATA/Xitu/log.txt" -Pattern " ERROR " -Quiet) { Write-Error "运行日志里有 ERROR" }
 
       - name: Zip
         shell: pwsh
@@ -94,8 +86,15 @@ jobs:
           $stage = "stage/Xitu"
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item publish/Xitu.exe, LICENSE, NOTICE $stage
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Xitu-$env:VERSION-win-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Xitu-${env:VERSION}-win-x64.zip"
           Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Smoke test the release ZIP
+        shell: pwsh
+        run: |
+          $unpacked = Join-Path $env:RUNNER_TEMP "Xitu release unpacked"
+          Expand-Archive -LiteralPath "dist/Xitu-${env:VERSION}-win-x64.zip" -DestinationPath $unpacked
+          ./.github/scripts/windows-smoke.ps1 -Executable (Join-Path $unpacked "Xitu.exe") -OutputDirectory smoke
 
       - uses: actions/upload-artifact@v4
         with:

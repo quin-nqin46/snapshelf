@@ -1,6 +1,7 @@
 """图库管理：scan、收藏、删除、状态文件、剪贴板判断和一些小工具。"""
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -166,6 +167,10 @@ def test_sweep_trashes_only_expired_unkept(helper, library, monkeypatch, capsys)
     new = _old(helper, library, datetime.now().strftime("截图_%Y%m%d_%H%M%S.png"),
                folder=datetime.now().strftime("%Y-%m"))
     foreign = _old(helper, library, "notmine.png")
+    # 模拟 31 天前入库，文件名仍可使用任何展示日期。
+    now = time.time()
+    monkeypatch.setattr(helper, "time", SimpleNamespace(time=lambda: now + 31 * 86400))
+    os.utime(new, (now + 86400, now + 86400))
     seen = _fake_gio(monkeypatch)
     assert helper.cmd_sweep([str(kept)]) == 0
     assert capsys.readouterr().out.strip() == "1"

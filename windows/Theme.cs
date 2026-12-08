@@ -79,8 +79,14 @@ internal static class ThemeStore
             Log.Error("没有主题 " + id);
             return false;
         }
-        AppSettings.Current.Theme = id;
-        AppSettings.Current.Save();
+        var settings = AppSettings.Current;
+        var previous = settings.Theme;
+        settings.Theme = id;
+        if (!settings.Save())
+        {
+            settings.Theme = previous;
+            return false;
+        }
         _current = look;
         Log.Info($"切换主题 {id}");
         Changed?.Invoke();

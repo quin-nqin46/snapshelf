@@ -180,9 +180,15 @@ internal sealed class SettingsWindow : Window
         Grid.SetRow(toggleError, 3); Grid.SetColumn(toggleError, 1); grid.Children.Add(toggleError);
         AddRow(grid, 4, "打开图库", galleryBox, DefaultButton(() =>
         {
-            _hotkey.Clear(HotKey.GalleryId);
+            var previous = AppSettings.Current.Gallery;
             AppSettings.Current.Gallery = default;
-            AppSettings.Current.Save();
+            if (!AppSettings.Current.Save())
+            {
+                AppSettings.Current.Gallery = previous;
+                ShowSettingsSaveError();
+                return;
+            }
+            _hotkey.Clear(HotKey.GalleryId);
             galleryBox.Text = "未设置";
             galleryError.Visibility = Visibility.Collapsed;
         }));
@@ -232,8 +238,18 @@ internal sealed class SettingsWindow : Window
         combo.SelectionChanged += (_, _) =>
         {
             if (!_ready || combo.SelectedItem is not ComboBoxItem item) return;
-            AppSettings.Current.RetentionDays = (int)item.Tag;
-            AppSettings.Current.Save();
+            var previous = AppSettings.Current.RetentionDays;
+            var selected = (int)item.Tag;
+            if (selected == previous) return;
+            AppSettings.Current.RetentionDays = selected;
+            if (!AppSettings.Current.Save())
+            {
+                AppSettings.Current.RetentionDays = previous;
+                _ready = false;
+                combo.SelectedItem = combo.Items.OfType<ComboBoxItem>().FirstOrDefault(option => (int)option.Tag == previous);
+                _ready = true;
+                ShowSettingsSaveError();
+            }
             RefreshSpace();
         };
 
@@ -256,7 +272,9 @@ internal sealed class SettingsWindow : Window
                 var n = Retention.SweepNow(_line);
                 clean.Content = "立即清理过期";
                 clean.IsEnabled = true;
-                _cleanResult.Text = n == 0 ? "没有过期的图" : "已清理 " + n + " 张（进回收站）";
+                _cleanResult.Text = AppSettings.Current.LoadCorrupted
+                    ? "设置文件损坏，清理已暂停"
+                    : n == 0 ? "没有过期的图" : "已清理 " + n + " 张（进回收站）";
                 _cleanResult.Opacity = 0;
                 Motion.Fade(_cleanResult, 1, 160);
                 RefreshSpace();
@@ -310,8 +328,20 @@ internal sealed class SettingsWindow : Window
             IsChecked = AppSettings.Current.CopyToClipboard,
             Margin = new Thickness(0, 8, 0, 8),
         };
-        copy.Checked += (_, _) => { if (_ready) { AppSettings.Current.CopyToClipboard = true; AppSettings.Current.Save(); } };
-        copy.Unchecked += (_, _) => { if (_ready) { AppSettings.Current.CopyToClipboard = false; AppSettings.Current.Save(); } };
+        void ChangeCopy(bool enabled)
+        {
+            if (!_ready) return;
+            var previous = AppSettings.Current.CopyToClipboard;
+            AppSettings.Current.CopyToClipboard = enabled;
+            if (AppSettings.Current.Save()) return;
+            AppSettings.Current.CopyToClipboard = previous;
+            _ready = false;
+            copy.IsChecked = previous;
+            _ready = true;
+            ShowSettingsSaveError();
+        }
+        copy.Checked += (_, _) => ChangeCopy(true);
+        copy.Unchecked += (_, _) => ChangeCopy(false);
         var collect = new ComboBox { Margin = new Thickness(0, 4, 0, 8), MinWidth = 200, HorizontalAlignment = HorizontalAlignment.Left };
         foreach (var (value, label) in CollectMode.Options)
             collect.Items.Add(new ComboBoxItem { Content = label, Tag = value });
@@ -319,9 +349,18 @@ internal sealed class SettingsWindow : Window
         collect.SelectionChanged += (_, _) =>
         {
             if (!_ready || collect.SelectedItem is not ComboBoxItem { Tag: string value }) return;
+            var previous = AppSettings.Current.Collect;
+            if (value == previous) return;
             AppSettings.Current.Collect = value;
-            AppSettings.Current.Save();
-            Log.Info("收集来源改为 " + value);
+            if (AppSettings.Current.Save()) Log.Info("收集来源改为 " + value);
+            else
+            {
+                AppSettings.Current.Collect = previous;
+                _ready = false;
+                collect.SelectedIndex = Array.FindIndex(CollectMode.Options, option => option.Value == previous);
+                _ready = true;
+                ShowSettingsSaveError();
+            }
         };
         var stack = new StackPanel { Margin = new Thickness(18) };
         stack.Children.Add(start);
@@ -346,7 +385,19 @@ internal sealed class SettingsWindow : Window
             if (ask == MessageBoxResult.Cancel) return;
             move = ask == MessageBoxResult.Yes;
         }
-        Library.ChangeRoot(dest, move, _line);
+        try { Library.ChangeRoot(dest, move, _line); }
+        catch (Exception ex)
+        {
+            Log.Error("更改图库位置失败: " + ex);
+            if (Library.RecoveryRequired)
+            {
+                MessageBox.Show(this, "迁移已暂停，系图将退出。请保留新旧图库并检查磁盘权限，再启动系图继续恢复。\n\n" + ex.Message,
+                    "图库位置", MessageBoxButton.OK, MessageBoxImage.Error);
+                Application.Current.Shutdown(1);
+            }
+            else MessageBox.Show(this, ex.Message, "图库位置", MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
         _pathBox.Text = Library.Root;
         RefreshSpace();
     }
@@ -399,12 +450,32 @@ internal sealed class SettingsWindow : Window
             if (box.RenderTransform is TranslateTransform shake) Motion.ShakeX(shake);
             return;
         }
-        if (id == HotKey.CaptureId) AppSettings.Current.Capture = chord;
-        else if (id == HotKey.ToggleId) AppSettings.Current.ToggleLine = chord;
-        else AppSettings.Current.Gallery = chord;
-        AppSettings.Current.Save();
+        void SetChord(HotkeyChord value)
+        {
+            if (id == HotKey.CaptureId) AppSettings.Current.Capture = value;
+            else if (id == HotKey.ToggleId) AppSettings.Current.ToggleLine = value;
+            else AppSettings.Current.Gallery = value;
+        }
+        SetChord(chord);
+        if (!AppSettings.Current.Save())
+        {
+            SetChord(previous);
+            if (previous.IsBindable) _hotkey.TryReplace(id, previous, action, name);
+            else _hotkey.Clear(id);
+            box.Text = previous.IsBindable ? previous.Format() : "未设置";
+            ShowSettingsSaveError();
+            return;
+        }
         box.Text = chord.Format();
         error.Visibility = Visibility.Collapsed;
+    }
+
+    private void ShowSettingsSaveError()
+    {
+        var message = AppSettings.Current.LoadCorrupted
+            ? "设置文件损坏。请修复 settings.json 后重新启动系图。"
+            : "无法保存设置。请检查用户数据目录的写入权限。";
+        MessageBox.Show(this, message, "系图设置", MessageBoxButton.OK, MessageBoxImage.Error);
     }
 
     private static void AddRow(Grid grid, int row, string label, TextBox box, Button reset)

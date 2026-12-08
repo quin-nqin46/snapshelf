@@ -94,7 +94,10 @@ internal sealed class TrayController : IDisposable
         foreach (var (id, name) in ThemeStore.List())
         {
             var themeId = id;
-            var item = new WinForms.ToolStripMenuItem(name, null, (_, _) => ThemeStore.Set(themeId))
+            var item = new WinForms.ToolStripMenuItem(name, null, (_, _) =>
+            {
+                if (!ThemeStore.Set(themeId)) Balloon("无法切换系图主题", "请检查主题文件和设置目录的写入权限。");
+            })
             {
                 Checked = id == current,
             };
