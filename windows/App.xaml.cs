@@ -3,6 +3,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.MemoryMappedFiles;
+using System.Linq;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
@@ -196,9 +197,9 @@ public partial class App : Application
         }
 
         var where = existingPath == null ? "路径暂时无法读取。" : "运行路径：\n" + existingPath;
-        MessageBox.Show("已有系图仍在运行。\n" + where +
-            "\n\n请在任务栏右下角右键单击旧版系图图标，选择「退出」，然后重新打开新版 Xitu.exe。",
-            "系图升级", MessageBoxButton.OK, MessageBoxImage.Information);
+        MessageBox.Show("已有 SnapShelf（系图）仍在运行。\n" + where +
+            "\n\n请在任务栏右下角右键单击旧版图标，选择「退出」，然后重新打开新版 SnapShelf.exe。",
+            "SnapShelf 升级", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     private static string? ExistingInstancePath()
@@ -213,9 +214,11 @@ public partial class App : Application
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
             or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
-            // v0.4 及更早的实例没有发布 PID。旧版 ZIP 的可执行文件名为 Xitu.exe。
+            // v0.4 及更早的实例没有发布 PID。兼容旧版 Xitu.exe 与新版 SnapShelf.exe。
             using var current = Process.GetCurrentProcess();
-            var candidates = Process.GetProcessesByName("Xitu");
+            var candidates = Process.GetProcessesByName("SnapShelf")
+                .Concat(Process.GetProcessesByName("Xitu"))
+                .ToArray();
             try
             {
                 foreach (var process in candidates)

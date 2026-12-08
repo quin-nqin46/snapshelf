@@ -387,7 +387,8 @@ if [ "$mode" = uninstall ]; then
         wait_stopped "$QS_BIN" "$APP/linux" || true
     fi
     rm -rf "$APP"
-    [ -f "$BIN/xitu" ] && grep -q 'Xitu/app' "$BIN/xitu" && rm -f "$BIN/xitu"
+    [ -f "$BIN/snapshelf" ] && grep -q 'Xitu/app' "$BIN/snapshelf" && rm -f "$BIN/snapshelf"
+    if [ -L "$BIN/xitu" ]; then rm -f "$BIN/xitu"; elif [ -f "$BIN/xitu" ] && grep -q 'Xitu/app' "$BIN/xitu"; then rm -f "$BIN/xitu"; fi
     rm -f "$XITU_CONF" "$SWAY_XITU" "$NIRI_DIR/xitu.kdl"
     if [ -f "$AUTOSTART" ] && grep -q 'xitu start' "$AUTOSTART"; then rm -f "$AUTOSTART"; fi
     if [ -f "$KDE_SHORTCUT" ]; then
@@ -459,15 +460,15 @@ fi
 STAGE_DIR=""
 say "程序装到了 $APP"
 
-# 生成启动器 $BIN/xitu（绑定实际解析出的 qs 与 python3，原子替换）
+# 生成主启动器 $BIN/snapshelf（绑定实际解析出的 qs 与 python3，原子替换），并建 $BIN/xitu 兼容软链
 mkdir -p "$BIN"
-launcher_tmp=$(mktemp "$BIN/.xitu.XXXXXX")
+launcher_tmp=$(mktemp "$BIN/.snapshelf.XXXXXX")
 cat > "$launcher_tmp" <<EOF
 #!/bin/sh
-# 系图启动器（install.sh 生成）。
-#   xitu start   启动（开机自启用这个）
-#   xitu         已经在跑就展开 / 收起，没在跑就启动
-#   xitu capture | toggle | gallery | settings | clear | quit ...   发给正在跑的系图（qs ipc call xitu ...）
+# SnapShelf（系图）启动器（install.sh 生成）。
+#   snapshelf start   启动（开机自启用这个）
+#   snapshelf         已经在跑就展开 / 收起，没在跑就启动
+#   snapshelf capture | toggle | gallery | settings | clear | quit ...   发给正在跑的实例
 APP="$APP/linux"
 QS_BIN="\${XITU_QS:-$QS_BIN}"
 if [ -z "\$QS_BIN" ] || [ ! -x "\$QS_BIN" ]; then
@@ -478,7 +479,7 @@ if [ -z "\$PY_BIN" ] || [ ! -x "\$PY_BIN" ]; then
     PY_BIN=\$(command -v python3 2>/dev/null || echo python3)
 fi
 export XITU_PYTHON="\$PY_BIN"
-export QS_APP_ID=io.github.quin_nqin46.Xitu
+export QS_APP_ID=io.github.quin_nqin46.SnapShelf
 if [ "\${1:-}" = start ]; then exec "\$QS_BIN" -p "\$APP"; fi
 if [ \$# -eq 0 ]; then
     if "\$QS_BIN" ipc -p "\$APP" call xitu toggle >/dev/null 2>&1; then exit 0; fi
@@ -487,8 +488,9 @@ fi
 exec "\$QS_BIN" ipc -p "\$APP" call xitu "\$@"
 EOF
 chmod +x "$launcher_tmp"
-mv "$launcher_tmp" "$BIN/xitu"
-say "命令装到了 $BIN/xitu"
+mv "$launcher_tmp" "$BIN/snapshelf"
+ln -sf "$BIN/snapshelf" "$BIN/xitu"
+say "命令装到了 $BIN/snapshelf（已创建兼容软链 $BIN/xitu）"
 case ":$PATH:" in *":$BIN:"*) ;; *) say "（$BIN 不在 PATH 里；桌面配置里用的是完整路径，不受影响）" ;; esac
 
 ask() {  # 提示 → 0 = 同意。--yes 时直接同意，不在终端里时不同意

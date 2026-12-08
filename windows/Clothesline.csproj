@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
-    <AssemblyName>Xitu</AssemblyName>
+    <AssemblyName>SnapShelf</AssemblyName>
     <RootNamespace>Clothesline</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\xitu.ico</ApplicationIcon>

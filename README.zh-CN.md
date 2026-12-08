@@ -2,16 +2,16 @@
   <img src="windows/Assets/xitu-256.png" width="92" alt="系图图标">
 </p>
 
-<h1 align="center">系图 Xitu</h1>
+<h1 align="center">SnapShelf（系图）</h1>
 
 <p align="center">
   <b>把新截的图留在屏幕顶边，随手复制、打开，或直接拖进聊天框。</b><br>
-  一款轻量、跨平台的桌面截图「晾衣绳」与临时图库，支持 Windows 与 Linux (Wayland)。
+  一款轻量、跨平台的桌面截图架与 Material Design 3 临时图库，支持 Windows 与 Linux (Wayland)。
 </p>
 
 <p align="center">
-  <a href="https://github.com/quin-nqin46/xitu/releases/latest"><img src="https://img.shields.io/github/v/release/quin-nqin46/xitu?style=flat-square&color=3D6FE0&label=release" alt="最新版本"></a>
-  <a href="https://github.com/quin-nqin46/xitu/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/quin-nqin46/xitu/build.yml?branch=main&style=flat-square&label=CI" alt="CI 状态"></a>
+  <a href="https://github.com/quin-nqin46/snapshelf/releases/latest"><img src="https://img.shields.io/github/v/release/quin-nqin46/snapshelf?style=flat-square&color=3D6FE0&label=release" alt="最新版本"></a>
+  <a href="https://github.com/quin-nqin46/snapshelf/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/quin-nqin46/snapshelf/build.yml?branch=main&style=flat-square&label=CI" alt="CI 状态"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b5302a?style=flat-square" alt="MIT 许可"></a>
   <img src="https://img.shields.io/badge/Windows-.NET%208%20%2F%20WPF-2e3440?style=flat-square" alt="Windows">
   <img src="https://img.shields.io/badge/Linux-Wayland%20%2B%20Quickshell-c8a57a?style=flat-square" alt="Linux">
@@ -70,14 +70,14 @@
 
 ### Windows（10 / 11 x64）
 
-1. 前往 [Releases](https://github.com/quin-nqin46/xitu/releases/latest) 下载 `Xitu-<版本>-win-x64.zip`，解压到固定目录（如 `D:\Apps\Xitu\`）。
-2. 双击 `Xitu.exe` 运行（自包含 .NET 8 运行时，无需额外安装依赖）。
+1. 前往 [Releases](https://github.com/quin-nqin46/snapshelf/releases/latest) 下载 `SnapShelf-<版本>-win-x64.zip`，解压到固定目录（如 `D:\Apps\SnapShelf\`）。
+2. 双击 `SnapShelf.exe` 运行（自包含 .NET 8 运行时，无需额外安装依赖）。
    > 首次运行若触发 SmartScreen 提示（无代码签名证书），点「更多信息」→「仍要运行」。
 3. 右键右下角托盘图标可开启**开机自启**、切换主题或打开设置；默认截图热键 `Ctrl+Shift+A`（与微信/QQ 冲突时可在 设置 › 快捷键 中更换）。
 
 ### Linux（Wayland + Quickshell）
 
-1. 前往 [Releases](https://github.com/quin-nqin46/xitu/releases/latest) 下载 `xitu-<版本>-linux.tar.gz` 解压，或 `git clone` 本仓库。
+1. 前往 [Releases](https://github.com/quin-nqin46/snapshelf/releases/latest) 下载 `snapshelf-<版本>-linux.tar.gz` 解压，或 `git clone` 本仓库。
 2. 在解压目录或仓库根目录执行：
 
 ```sh
@@ -88,10 +88,10 @@ sh linux/install.sh
 
 | 常用命令 | 作用 |
 |---|---|
-| `xitu` | 展开 / 收起（未运行时自动启动） |
-| `xitu capture` | 触发自带截图（默认 `Ctrl+Shift+A`） |
-| `xitu gallery` / `xitu settings` | 打开图库 / 设置窗口 |
-| `xitu quit` | 退出当前实例 |
+| `snapshelf` | 展开 / 收起（未运行时自动启动；保留 `xitu` 兼容命令） |
+| `snapshelf capture` | 触发自带截图（默认 `Ctrl+Shift+A`） |
+| `snapshelf gallery` / `snapshelf settings` | 打开图库 / 设置窗口 |
+| `snapshelf quit` | 退出当前实例 |
 | `sh linux/install.sh --reconfigure` | 强制重写桌面快捷键与自启片段 |
 | `sh linux/install.sh --uninstall` | 卸载程序与安装器配置（保留图库与设置） |
 
@@ -171,7 +171,7 @@ python3 -m pytest linux/tests/
 sh linux/dev.sh
 ```
 
-IPC 接口（`xitu <命令>` 或 `qs ipc -p linux call xitu <命令>`）：
+IPC 接口（`snapshelf <命令>` 或 `qs ipc -p linux call xitu <命令>`）：
 `toggle` · `peek` · `clear` · `hang <路径>` · `openLibrary` · `gallery` · `closeGallery` · `settings` · `capture` · `quit` · `setTheme <id>` · `themes` · `nextTheme` · `appInfo`
 
 </details>
