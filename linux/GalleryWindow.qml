@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Effects
@@ -5,6 +6,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import "fonts.js" as F
+import "ui-format.js" as Format
 
 // 图库内容照 GalleryWindow.cs。承载是聚焦屏上的 layer-shell 浮层：
 // 同一个窗口铺满整屏，面板以外的透明区域接收点击就关。namespace xitu-gallery。
@@ -67,13 +69,12 @@ PanelWindow {
     property int selectionRev: 0
     property string anchor: ""
     property string filterKey: "all"
-    property int colCount: 1
     property int scanRev: 0
     property bool loaded: false
     property bool scanAgain: false
     property real savedY: 0
     property string retention: "30 天"
-    property int occupied: 0
+    property real occupied: 0
     property string capture: "Ctrl+Shift+A"
     property string favLabel: "收藏"
     property int menuCount: 0
@@ -87,7 +88,14 @@ PanelWindow {
         { "key": "file", "label": "文件" },
         { "key": "fav", "label": "收藏" },
     ]
-    readonly property int filterRowH: 36
+    readonly property int gridInset: 14
+    readonly property int gap: 10
+    readonly property int usableW: Math.max(1, Math.floor(listView.width - 2 * gridInset))
+    readonly property int colCount: Math.max(1, Math.floor((usableW + gap) / (148 + gap)))
+    readonly property int cardW: Math.floor((usableW - gap * (colCount - 1)) / colCount)
+    readonly property int cardH: Math.round(cardW * 0.68) + 34
+    readonly property int gridLeft: Math.floor((listView.width - colCount * cardW - (colCount - 1) * gap) / 2)
+    readonly property int selectedCount: selectedInOrder().length
 
     function focusedScreen() {
         return shell.desktop.focusedScreen();
@@ -204,12 +212,6 @@ PanelWindow {
         return "file://" + encodeURIComponent(path).replace(/%2F/g, "/");
     }
 
-    function formatSize(bytes) {
-        if (bytes < 1024) return bytes + " B";
-        if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + " KB";
-        return Math.round(bytes / (1024 * 1024)) + " MB";
-    }
-
     function sourceOf(key) {
         if (key === "capture") return "截图";
         if (key === "clip") return "剪贴板";
@@ -265,12 +267,6 @@ PanelWindow {
         return out;
     }
 
-    function refreshCols() {
-        var inner = Math.max(1, listView.width - 24);
-        var n = Math.max(1, Math.floor(inner / 184));
-        if (n !== colCount) colCount = n;
-    }
-
     // 一天一组，组里再按列切成行，ListView 只建看得见的行。payload 用字符串，避免嵌套数组过 QML 模型时丢字段。
     function rebuildRows(y) {
         var list = currentItems();
@@ -313,7 +309,7 @@ PanelWindow {
         }
         items = doc.items || [];
         retention = doc.retention || retention;
-        occupied = doc.occupied || 0;
+        occupied = Math.max(0, Number(doc.occupied) || 0);
         capture = doc.capture || capture;
         loaded = true;
         scanRev++;
@@ -428,8 +424,8 @@ PanelWindow {
         favLabel = (paths.length === 1 && isFav(paths[0])) ? "取消收藏" : "收藏";
         confirmOpen = false;
         var pt = fromItem.mapToItem(face, mx, my);
-        var mw = 196;
-        var mh = 32 * 6 + 12;
+        var mw = cardMenu.width;
+        var mh = cardMenu.height;
         menuX = Math.max(8, Math.min(pt.x, Math.max(8, face.width - mw - 8)));
         menuY = Math.max(8, Math.min(pt.y, Math.max(8, face.height - mh - 8)));
         menuOpen = true;
@@ -476,23 +472,25 @@ PanelWindow {
             && !(mods & Qt.MetaModifier);
     }
 
-    onWidthChanged: refreshCols()
-    onColCountChanged: rebuildRows(listView.contentY)
-    onVisibleChanged: if (visible) Qt.callLater(refreshCols)
+    onColCountChanged: Qt.callLater(reflowRows)
+
+    function reflowRows() {
+        if (loaded) rebuildRows(listView.contentY);
+    }
 
     Connections {
-        target: shell
+        target: win.shell
         function onLibraryTickChanged() { if (win.visible) win.reload(); }
     }
 
     Process {
         id: scanProc
-        command: [shell.pythonBin, shell.helper, "scan"]
+        command: [win.shell.pythonBin, win.shell.helper, "scan"]
         stdout: StdioCollector {
             onStreamFinished: win.applyScan(text)
         }
         stderr: StdioCollector {
-            onStreamFinished: if (text.trim() !== "") shell.log(text.trim())
+            onStreamFinished: if (text.trim() !== "") win.shell.log(text.trim())
         }
         onExited: {
             if (win.scanAgain) {
@@ -601,7 +599,7 @@ PanelWindow {
             offset.y: 10
             blur: 32
             radius: 18
-            color: Qt.rgba(0, 0, 0, 0.18)
+            color: win.galleryTheme.galleryShadow
         }
 
         Rectangle {
@@ -610,8 +608,6 @@ PanelWindow {
             radius: 18
             clip: true
             color: win.galleryTheme.gallerySurface
-            border.width: 1
-            border.color: win.galleryTheme.galleryOutline
 
             // 点在面板上不关。铺在内容下面，空处的点击落在这里。
             MouseArea {
@@ -620,231 +616,336 @@ PanelWindow {
                 onPressed: mouse => mouse.accepted = true
             }
 
-    Item {
-        id: page
-        anchors.fill: parent
-        focus: true
-
-        Keys.onEscapePressed: event => {
-            win.handleEsc();
-            event.accepted = true;
-        }
-        Keys.onPressed: event => {
-            if (event.key === Qt.Key_Delete) {
-                win.askDelete();
-                event.accepted = true;
-            } else if (event.key === Qt.Key_C && win.onlyCtrl(event.modifiers)) {
-                win.copyFirst();
-                event.accepted = true;
-            } else if (event.key === Qt.Key_A && win.onlyCtrl(event.modifiers)) {
-                win.selectAll();
-                event.accepted = true;
-            }
-        }
-
-        Item {
-            id: side
-            width: 180
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            anchors.left: parent.left
-
-            Text {
-                id: title
-                text: "图库"
-                color: win.galleryTheme.galleryFg
-                font.pixelSize: 20
-                font.weight: Font.DemiBold
-                font.family: F.ui
-                anchors.left: parent.left
-                anchors.top: parent.top
-                anchors.leftMargin: 16
-                anchors.topMargin: 16
-            }
-
-            Text {
-                id: settingsLink
-                text: "设置…"
-                color: win.galleryTheme.galleryAccent
-                font.pixelSize: 12
-                font.family: F.ui
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                anchors.leftMargin: 16
-                anchors.rightMargin: 16
-                anchors.bottomMargin: 16
-
-                MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: win.shell.openSettings()
-                }
-            }
-
-            Text {
-                id: foot
-                text: "保存 " + win.retention + " · 占用 " + win.formatSize(win.occupied)
-                color: win.galleryTheme.galleryFgDim
-                font.pixelSize: 11
-                font.family: F.ui
-                wrapMode: Text.Wrap
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: settingsLink.top
-                anchors.leftMargin: 16
-                anchors.rightMargin: 16
-                anchors.bottomMargin: 4
-            }
-
             Item {
-                id: filterHost
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: title.bottom
-                anchors.bottom: foot.top
-                anchors.topMargin: 8
+                id: page
+                anchors.fill: parent
+                focus: true
+
+                Keys.onEscapePressed: event => {
+                    win.handleEsc();
+                    event.accepted = true;
+                }
+                Keys.onPressed: event => {
+                    if (event.key === Qt.Key_Delete) {
+                        win.askDelete();
+                        event.accepted = true;
+                    } else if (event.key === Qt.Key_C && win.onlyCtrl(event.modifiers)) {
+                        win.copyFirst();
+                        event.accepted = true;
+                    } else if (event.key === Qt.Key_A && win.onlyCtrl(event.modifiers)) {
+                        win.selectAll();
+                        event.accepted = true;
+                    }
+                }
 
                 Rectangle {
-                    y: filterCol.y + win.filterIndex() * win.filterRowH
-                    height: win.filterRowH
+                    id: side
+                    width: 200
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
                     anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.leftMargin: 8
-                    anchors.rightMargin: 8
-                    radius: 8
-                    color: win.galleryTheme.gallerySelected
-                    Behavior on y { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
-                }
-
-                Column {
-                    id: filterCol
-                    y: 8
-                    width: parent.width
-
-                    Repeater {
-                        model: win.filterList
-                        delegate: Item {
-                            required property var modelData
-                            width: filterCol.width
-                            height: win.filterRowH
-
-                            Rectangle {
-                                anchors.fill: parent
-                                anchors.leftMargin: 8
-                                anchors.rightMargin: 8
-                                anchors.topMargin: 1
-                                anchors.bottomMargin: 1
-                                radius: 8
-                                color: win.galleryTheme.galleryCountBg
-                                opacity: rowMouse.containsMouse ? 1 : 0
-                                Behavior on opacity { NumberAnimation { duration: 120 } }
-                            }
-
-                            Text {
-                                x: 20
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: modelData.label
-                                color: win.galleryTheme.galleryFg
-                                font.pixelSize: 13
-                                font.family: F.ui
-                            }
-
-                            Text {
-                                anchors.right: parent.right
-                                anchors.rightMargin: 20
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: win.countOf(modelData.key)
-                                color: win.galleryTheme.galleryFgDim
-                                font.pixelSize: 12
-                                font.family: F.ui
-                            }
-
-                            MouseArea {
-                                id: rowMouse
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: win.switchFilter(modelData.key)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Rectangle {
-            anchors.left: side.right
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            width: 1
-            color: win.galleryTheme.galleryDivider
-        }
-
-        Item {
-            id: right
-            anchors.left: side.right
-            anchors.leftMargin: 1
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            clip: true
-
-            ListView {
-                id: listView
-                anchors.fill: parent
-                visible: win.order.length > 0
-                onWidthChanged: win.refreshCols()
-                model: win.rows
-                reuseItems: true
-                cacheBuffer: 900
-                boundsBehavior: Flickable.StopAtBounds
-                header: Item { height: 12; width: 1 }
-                footer: Item { height: 24; width: 1 }
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-
-                delegate: Item {
-                    required property var modelData
-                    required property int index
-                    width: ListView.view.width
-                    height: modelData.kind === "header" ? 38 : 170
+                    radius: face.radius
+                    topRightRadius: 0
+                    bottomRightRadius: 0
+                    color: win.galleryTheme.galleryContainer
 
                     Text {
-                        visible: modelData.kind === "header"
-                        x: 16
-                        y: 10
-                        text: modelData.kind === "header" ? modelData.text : ""
+                        id: title
+                        x: 20
+                        y: 16
+                        text: "图库"
                         color: win.galleryTheme.galleryFg
-                        font.pixelSize: 14
-                        font.weight: Font.DemiBold
                         font.family: F.ui
+                        font.pixelSize: 22
+                        font.weight: Font.DemiBold
                     }
 
-                    Row {
-                        visible: modelData.kind === "cards"
-                        x: 8
-                        height: 170
-                        Repeater {
-                            model: modelData.kind === "cards" ? JSON.parse(modelData.payload) : []
-                            delegate: Thumb {}
+                    Flickable {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: title.bottom
+                        anchors.topMargin: 14
+                        anchors.bottom: sidebarFooter.top
+                        anchors.bottomMargin: 10
+                        contentHeight: filterCol.implicitHeight
+                        boundsBehavior: Flickable.StopAtBounds
+                        clip: true
+
+                        Column {
+                            id: filterCol
+                            x: 10
+                            width: side.width - 20
+                            spacing: 4
+
+                            Repeater {
+                                model: win.filterList
+                                delegate: Rectangle {
+                                    id: filterPill
+                                    required property var modelData
+                                    readonly property bool current: win.filterKey === modelData.key
+                                    width: filterCol.width
+                                    height: 40
+                                    radius: 20
+                                    color: current ? win.galleryTheme.gallerySelected
+                                        : navMouse.containsMouse ? win.galleryTheme.galleryHover : "transparent"
+                                    Behavior on color { ColorAnimation { duration: win.galleryTheme.galleryMotion } }
+
+                                    Text {
+                                        x: 14
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: filterPill.modelData.label
+                                        color: win.galleryTheme.galleryFg
+                                        font.family: F.ui
+                                        font.pixelSize: 14
+                                        font.weight: filterPill.current ? Font.DemiBold : Font.Normal
+                                    }
+
+                                    Rectangle {
+                                        anchors.right: parent.right
+                                        anchors.rightMargin: 10
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: Math.max(24, countText.implicitWidth + 14)
+                                        height: 22
+                                        radius: 11
+                                        color: win.galleryTheme.galleryCountBg
+                                        Text {
+                                            id: countText
+                                            anchors.centerIn: parent
+                                            text: win.countOf(filterPill.modelData.key)
+                                            color: win.galleryTheme.galleryFg
+                                            font.family: F.ui
+                                            font.pixelSize: 11
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: navMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: win.switchFilter(filterPill.modelData.key)
+                                    }
+                                }
+                            }
                         }
+                    }
+
+                    Column {
+                        id: sidebarFooter
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.margins: 12
+                        spacing: 8
+
+                        Rectangle {
+                            width: parent.width
+                            height: storageCol.implicitHeight + 20
+                            radius: 12
+                            color: win.galleryTheme.galleryCountBg
+                            Column {
+                                id: storageCol
+                                x: 12
+                                y: 10
+                                width: parent.width - 24
+                                spacing: 3
+                                Text {
+                                    text: "保存策略 · 总占用"
+                                    color: win.galleryTheme.galleryFgDim
+                                    font.family: F.ui
+                                    font.pixelSize: 11
+                                }
+                                Text {
+                                    width: parent.width
+                                    text: win.retention + " · " + Format.formatSize(win.occupied)
+                                    elide: Text.ElideRight
+                                    color: win.galleryTheme.galleryFg
+                                    font.family: F.ui
+                                    font.pixelSize: 13
+                                    font.weight: Font.DemiBold
+                                }
+                            }
+                        }
+
+                        M3Button {
+                            theme: win.galleryTheme
+                            width: parent.width
+                            text: "设置"
+                            onClicked: win.shell.openSettings()
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        width: 1
+                        color: win.galleryTheme.galleryOutline
+                    }
+                }
+
+                Item {
+                    id: right
+                    anchors.left: side.right
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+
+                    Item {
+                        id: topBar
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        height: 56
+
+                        Column {
+                            anchors.left: parent.left
+                            anchors.leftMargin: win.gridInset
+                            anchors.right: topActions.left
+                            anchors.rightMargin: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 2
+                            Text {
+                                width: parent.width
+                                text: win.filterList[win.filterIndex()].label
+                                elide: Text.ElideRight
+                                color: win.galleryTheme.galleryFg
+                                font.family: F.ui
+                                font.pixelSize: 17
+                                font.weight: Font.DemiBold
+                            }
+                            Text {
+                                width: parent.width
+                                text: win.selectedCount > 0 ? "已选 " + win.selectedCount + " 张"
+                                    : win.order.length + " 张图片"
+                                elide: Text.ElideRight
+                                color: win.galleryTheme.galleryFgDim
+                                font.family: F.ui
+                                font.pixelSize: 12
+                            }
+                        }
+
+                        Row {
+                            id: topActions
+                            anchors.right: parent.right
+                            anchors.rightMargin: win.gridInset
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 6
+                            M3Button {
+                                theme: win.galleryTheme
+                                visible: win.selectedCount === 0 && win.order.length > 0
+                                text: "全选"
+                                onClicked: win.selectAll()
+                            }
+                            M3Button {
+                                theme: win.galleryTheme
+                                visible: win.selectedCount > 0
+                                text: "复制"
+                                onClicked: win.copyFirst()
+                            }
+                            M3Button {
+                                theme: win.galleryTheme
+                                visible: win.selectedCount > 0
+                                text: win.selectedCount === 1 && win.isFav(win.selectedInOrder()[0]) ? "取消收藏" : "收藏"
+                                onClicked: win.toggleSelected()
+                            }
+                            M3Button {
+                                theme: win.galleryTheme
+                                variant: "dangerOutline"
+                                visible: win.selectedCount > 0
+                                text: "删除"
+                                onClicked: win.askDelete()
+                            }
+                            M3Button {
+                                theme: win.galleryTheme
+                                variant: "text"
+                                visible: win.selectedCount > 0
+                                text: "取消选择"
+                                onClicked: win.clearSelection()
+                            }
+                            M3Button {
+                                theme: win.galleryTheme
+                                width: 38
+                                padding: 0
+                                leftPadding: 0
+                                rightPadding: 0
+                                font.pixelSize: 22
+                                text: "×"
+                                Accessible.name: "关闭图库"
+                                onClicked: win.requestClose("button")
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            height: 1
+                            color: win.galleryTheme.galleryOutline
+                        }
+                    }
+
+                    ListView {
+                        id: listView
+                        anchors.top: topBar.bottom
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.bottomMargin: 8
+                        clip: true
+                        visible: win.order.length > 0
+                        model: win.rows
+                        reuseItems: true
+                        cacheBuffer: 900
+                        boundsBehavior: Flickable.StopAtBounds
+                        footer: Item { height: 4; width: 1 }
+                        ScrollBar.vertical: ScrollBar {
+                            policy: ScrollBar.AsNeeded
+                            palette.mid: win.galleryTheme.galleryControlOutline
+                            palette.dark: win.galleryTheme.galleryFgDim
+                        }
+
+                        delegate: Item {
+                            id: galleryRow
+                            required property var modelData
+                            width: listView.width
+                            height: modelData.kind === "header" ? 38 : win.cardH + win.gap
+
+                            Text {
+                                visible: galleryRow.modelData.kind === "header"
+                                x: win.gridLeft
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: visible ? galleryRow.modelData.text : ""
+                                color: win.galleryTheme.galleryFgDim
+                                font.family: F.ui
+                                font.pixelSize: 13
+                                font.weight: Font.Medium
+                            }
+
+                            Row {
+                                visible: galleryRow.modelData.kind === "cards"
+                                x: win.gridLeft
+                                spacing: win.gap
+                                Repeater {
+                                    model: galleryRow.modelData.kind === "cards" ? JSON.parse(galleryRow.modelData.payload) : []
+                                    delegate: Thumb {}
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        anchors.centerIn: listView
+                        width: Math.max(0, listView.width - 48)
+                        visible: win.loaded && win.order.length === 0
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        color: win.galleryTheme.galleryFgDim
+                        font.family: F.ui
+                        font.pixelSize: 14
+                        text: win.filterKey === "all" ? "还没有图。截一张试试：" + win.capture : "这个分类还没有图片"
                     }
                 }
             }
-
-            Text {
-                anchors.centerIn: parent
-                width: parent.width - 48
-                visible: win.loaded && win.order.length === 0
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.Wrap
-                color: win.galleryTheme.galleryFgDim
-                font.pixelSize: 14
-                font.family: F.ui
-                text: "还没有图。截一张试试：" + win.capture
-            }
-        }
-    }
 
             Item {
                 id: menuLayer
@@ -862,20 +963,35 @@ PanelWindow {
                 }
 
                 Rectangle {
+                    id: cardMenu
                     x: win.menuX
                     y: win.menuY
                     width: 196
-                    height: menuCol.implicitHeight + 8
-                    radius: 10
-                    color: win.galleryTheme.gallerySurface
+                    height: menuCol.implicitHeight + 12
+                    radius: 12
+                    color: win.galleryTheme.galleryContainer
                     border.width: 1
                     border.color: win.galleryTheme.galleryOutline
-                    clip: true
+
+                    RectangularShadow {
+                        anchors.fill: parent
+                        z: -1
+                        radius: cardMenu.radius
+                        blur: 16
+                        offset.y: 4
+                        color: win.galleryTheme.galleryShadow
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        acceptedButtons: Qt.AllButtons
+                    }
 
                     Column {
                         id: menuCol
-                        y: 4
-                        width: parent.width
+                        x: 6
+                        y: 6
+                        width: parent.width - 12
 
                         MenuRow {
                             label: "重新挂上"
@@ -919,7 +1035,7 @@ PanelWindow {
                             width: parent.width - 16
                             x: 8
                             height: 1
-                            color: win.galleryTheme.galleryDivider
+                            color: win.galleryTheme.galleryOutline
                         }
                         MenuRow {
                             label: "删除"
@@ -936,6 +1052,12 @@ PanelWindow {
                 anchors.fill: parent
                 z: 3
 
+                Rectangle {
+                    anchors.fill: parent
+                    radius: face.radius
+                    color: win.galleryTheme.galleryScrim
+                }
+
                 MouseArea {
                     anchors.fill: parent
                     acceptedButtons: Qt.AllButtons
@@ -943,92 +1065,71 @@ PanelWindow {
                 }
 
                 Rectangle {
-                    width: 420
-                    height: confirmCol.implicitHeight + 28
+                    width: Math.min(420, parent.width - 32)
+                    height: confirmCol.implicitHeight + 40
                     anchors.centerIn: parent
-                    radius: 12
-                    color: win.galleryTheme.gallerySurface
+                    radius: 20
+                    color: win.galleryTheme.galleryContainer
                     border.width: 1
                     border.color: win.galleryTheme.galleryOutline
 
                     MouseArea {
                         anchors.fill: parent
                         acceptedButtons: Qt.AllButtons
-                        onPressed: mouse => mouse.accepted = true
                     }
 
                     Column {
                         id: confirmCol
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.margins: 16
+                        x: 20
+                        y: 20
+                        width: parent.width - 40
                         spacing: 14
+
+                        Text {
+                            text: "删除图片"
+                            color: win.galleryTheme.galleryFg
+                            font.family: F.ui
+                            font.pixelSize: 20
+                            font.weight: Font.DemiBold
+                        }
 
                         Text {
                             width: parent.width
                             text: win.confirmText
                             wrapMode: Text.Wrap
-                            color: win.galleryTheme.galleryFg
-                            font.pixelSize: 13
+                            color: win.galleryTheme.galleryFgDim
                             font.family: F.ui
+                            font.pixelSize: 14
                         }
 
                         Row {
                             anchors.right: parent.right
                             spacing: 8
-
-                            Rectangle {
-                                width: cancelText.implicitWidth + 28
-                                height: 32
-                                radius: 8
-                                color: cancelHit.containsMouse ? win.galleryTheme.galleryHover : "transparent"
-                                border.width: 1
-                                border.color: win.galleryTheme.galleryOutline
-                                Text {
-                                    id: cancelText
-                                    anchors.centerIn: parent
-                                    text: "取消"
-                                    color: win.galleryTheme.galleryFg
-                                    font.pixelSize: 13
-                                    font.family: F.ui
-                                }
-                                MouseArea {
-                                    id: cancelHit
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: win.confirmOpen = false
-                                }
+                            M3Button {
+                                theme: win.galleryTheme
+                                variant: "outlined"
+                                text: "取消"
+                                onClicked: win.confirmOpen = false
                             }
-
-                            Rectangle {
-                                width: okText.implicitWidth + 28
-                                height: 32
-                                radius: 8
-                                color: okHit.containsMouse ? win.galleryTheme.galleryHover : "transparent"
-                                border.width: 1
-                                border.color: win.galleryTheme.galleryAccent
-                                Text {
-                                    id: okText
-                                    anchors.centerIn: parent
-                                    text: "确定"
-                                    color: win.galleryTheme.galleryAccent
-                                    font.pixelSize: 13
-                                    font.family: F.ui
-                                }
-                                MouseArea {
-                                    id: okHit
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: win.confirmDelete()
-                                }
+                            M3Button {
+                                theme: win.galleryTheme
+                                variant: "danger"
+                                text: "确定删除"
+                                onClicked: win.confirmDelete()
                             }
                         }
                     }
                 }
             }
+        }
+
+        Rectangle {
+            anchors.fill: face
+            z: 10
+            radius: face.radius
+            color: "transparent"
+            border.width: 1
+            border.color: win.galleryTheme.galleryOutline
         }
     }
 
@@ -1038,9 +1139,11 @@ PanelWindow {
         property color fg: win.galleryTheme.galleryFg
         property bool enabledRow: true
         signal triggered()
-        width: parent ? parent.width : 196
-        height: 32
+        width: parent ? parent.width : 184
+        height: 34
+        radius: 8
         color: rowHit.containsMouse && enabledRow ? win.galleryTheme.galleryHover : "transparent"
+        Behavior on color { ColorAnimation { duration: win.galleryTheme.galleryMotion } }
         Text {
             x: 12
             anchors.verticalCenter: parent.verticalCenter
@@ -1065,50 +1168,38 @@ PanelWindow {
         readonly property var item: modelData
         readonly property bool on: win.isSelected(item.path)
 
-        width: 184
-        height: 170
+        width: win.cardW
+        height: win.cardH
 
-        property bool hover: cardMouse.containsMouse || starMouse.containsMouse
-        property bool favNow: item.favorite
-        onFavNowChanged: starCanvas.requestPaint()
+        readonly property bool hover: cardMouse.containsMouse || starMouse.containsMouse
         property bool dragArmed: false
         property point dragStart
         property real lastClick: 0
+        onItemChanged: lastClick = 0
 
-        Item {
-            id: visual
-            x: 8
-            y: thumb.hover ? 5 : 8
-            width: 168
-            height: 154
-            scale: thumb.hover ? 1.02 : 1
-            transformOrigin: Item.Center
-            Behavior on y { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
-            Behavior on scale { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
-
-            RectangularShadow {
-                anchors.fill: plate
-                offset.y: thumb.hover ? 8 : 6
-                blur: 14
-                radius: 10
-                color: Qt.rgba(0, 0, 0, thumb.hover ? 0.32 : 0.18)
-                Behavior on offset.y { NumberAnimation { duration: 150 } }
-            }
+        Rectangle {
+            anchors.fill: parent
+            radius: 12
+            color: thumb.on ? win.galleryTheme.gallerySelected
+                : thumb.hover ? Qt.tint(win.galleryTheme.galleryFrame, win.galleryTheme.galleryHover)
+                : win.galleryTheme.galleryFrame
+            border.width: thumb.on ? 2 : 1
+            border.color: thumb.on ? win.galleryTheme.galleryPrimary : win.galleryTheme.galleryOutline
+            Behavior on color { ColorAnimation { duration: win.galleryTheme.galleryMotion } }
+            Behavior on border.color { ColorAnimation { duration: win.galleryTheme.galleryMotion } }
 
             Rectangle {
-                id: plate
-                anchors.fill: parent
-                radius: 10
-                color: win.galleryTheme.galleryFrame
-            }
-
-            Rectangle {
-                x: 8
-                y: 8
-                width: 152
-                height: 120
-                radius: 6
-                color: photo.status === Image.Ready ? "transparent" : win.galleryTheme.galleryPlaceholder
+                id: photoFrame
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.bottom: caption.top
+                anchors.leftMargin: 8
+                anchors.rightMargin: 8
+                anchors.topMargin: 8
+                anchors.bottomMargin: 5
+                radius: 8
+                color: win.galleryTheme.galleryPlaceholder
 
                 Image {
                     id: photo
@@ -1117,7 +1208,7 @@ PanelWindow {
                     asynchronous: true
                     cache: true
                     smooth: true
-                    sourceSize.width: 336
+                    sourceSize.width: 384
                     source: win.fileUrl(thumb.item.path)
                     opacity: status === Image.Ready ? 1 : 0
                     onStatusChanged: {
@@ -1126,90 +1217,91 @@ PanelWindow {
                                 + " status=" + status
                                 + " sourceSize=" + sourceSize.width + "x" + sourceSize.height);
                     }
-                    Behavior on opacity { NumberAnimation { duration: 180 } }
+                    Behavior on opacity { NumberAnimation { duration: win.galleryTheme.galleryMotion } }
                 }
-            }
-
-            Text {
-                x: 8
-                y: 134
-                text: String(thumb.item.time).slice(11, 16)
-                color: win.galleryTheme.galleryFgDim
-                font.pixelSize: 11
-                font.family: F.ui
-            }
-
-            Rectangle {
-                anchors.fill: plate
-                radius: 10
-                color: "transparent"
-                border.width: 2
-                border.color: win.galleryTheme.galleryAccent
-                opacity: thumb.on ? 1 : 0
-                Behavior on opacity { NumberAnimation { duration: 120 } }
             }
 
             Item {
-                id: starHost
-                x: 168 - 4 - 26
-                y: 4
-                width: 26
-                height: 26
-                visible: thumb.item.favorite || thumb.hover
+                id: caption
+                anchors.left: photoFrame.left
+                anchors.right: photoFrame.right
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 7
+                height: 20
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: String(thumb.item.time).slice(11, 16)
+                    color: win.galleryTheme.galleryFgDim
+                    font.family: F.ui
+                    font.pixelSize: 12
+                }
 
                 Rectangle {
-                    anchors.fill: parent
+                    anchors.right: parent.right
+                    width: sourceText.implicitWidth + 12
+                    height: parent.height
+                    radius: 10
+                    color: win.galleryTheme.galleryCountBg
+                    visible: sourceText.text !== ""
+                    Text {
+                        id: sourceText
+                        anchors.centerIn: parent
+                        text: thumb.item.source || ""
+                        color: win.galleryTheme.galleryFg
+                        font.family: F.ui
+                        font.pixelSize: 11
+                    }
+                }
+            }
+
+            Row {
+                anchors.top: photoFrame.top
+                anchors.right: photoFrame.right
+                anchors.margins: 4
+                spacing: 4
+                z: 1
+
+                Rectangle {
+                    width: 26
+                    height: 26
                     radius: 13
-                    color: win.galleryTheme.galleryBadge
-                    opacity: thumb.item.favorite ? 0 : 1
-                }
-
-                Canvas {
-                    id: starCanvas
-                    anchors.centerIn: parent
-                    width: 18
-                    height: 18
-                    scale: thumb.item.favorite && starMouse.containsMouse ? 1.15 : 1
-                    Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
-                    onPaint: {
-                        var ctx = getContext("2d");
-                        ctx.reset();
-                        var pts = [[12, 1], [14.586, 8.44], [22.462, 8.601], [16.185, 13.36], [18.466, 20.899],
-                                   [12, 16.4], [5.534, 20.899], [7.815, 13.36], [1.538, 8.601], [9.414, 8.44]];
-                        var s = width / 24;
-                        ctx.scale(s, s);
-                        ctx.beginPath();
-                        ctx.moveTo(pts[0][0], pts[0][1]);
-                        for (var i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-                        ctx.closePath();
-                        if (thumb.item.favorite) {
-                            ctx.fillStyle = win.shell.theme.clipCss;
-                            ctx.fill();
-                        } else {
-                            ctx.strokeStyle = win.galleryTheme.galleryFgDim;
-                            ctx.lineWidth = 1.4 / s;
-                            ctx.lineJoin = "round";
-                            ctx.stroke();
-                        }
-                    }
-                    onWidthChanged: requestPaint()
-                    Component.onCompleted: requestPaint()
-                    Connections {
-                        target: win.shell.theme
-                        function onClipCssChanged() { starCanvas.requestPaint(); }
+                    visible: opacity > 0
+                    opacity: thumb.on ? 1 : 0
+                    color: win.galleryTheme.galleryPrimary
+                    Behavior on opacity { NumberAnimation { duration: win.galleryTheme.galleryMotion } }
+                    Text {
+                        anchors.centerIn: parent
+                        text: "✓"
+                        color: win.galleryTheme.galleryOnPrimary
+                        font.family: F.ui
+                        font.pixelSize: 15
                     }
                 }
 
-                MouseArea {
-                    id: starMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onPressed: mouse => {
-                        mouse.accepted = true;
-                        win.toggleOne(thumb.item.path);
+                Rectangle {
+                    width: 26
+                    height: 26
+                    radius: 13
+                    visible: thumb.item.favorite || thumb.hover
+                    color: thumb.item.favorite ? win.galleryTheme.galleryPrimary
+                        : starMouse.containsMouse ? win.galleryTheme.gallerySelected : win.galleryTheme.galleryFrame
+                    Behavior on color { ColorAnimation { duration: win.galleryTheme.galleryMotion } }
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: thumb.item.favorite ? "★" : "☆"
+                        color: thumb.item.favorite ? win.galleryTheme.galleryOnPrimary : win.galleryTheme.galleryFg
+                        font.family: F.ui
+                        font.pixelSize: 16
                     }
-                    onContainsMouseChanged: starCanvas.requestPaint()
+                    MouseArea {
+                        id: starMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onPressed: win.toggleOne(thumb.item.path)
+                    }
                 }
             }
 

@@ -28,7 +28,7 @@
   theme-current          输出当前主题（缺字段已补上）的一行 JSON
   omarchy-palette        输出当前 Omarchy 色板 JSON
   watch-omarchy          监听 Omarchy 配色变化，每行输出一份色板 JSON
-  theme-list [--json]    每行「id 显示名」，或输出主题选项数组
+  theme-list [--json [--previews]]  每行「id 显示名」，或输出主题选项数组（可附预览色）
   theme-set <id>         把 settings.json 的 Theme 写成这个 id（保留其他字段），并输出主题 JSON
   theme-next             切到列表里的下一个主题，并输出主题 JSON
   save-as <路径> [目标]   另存一份（同 Windows 右键「另存为…」）：没给目标就用 zenity / kdialog 问，
@@ -1206,7 +1206,7 @@ def current_theme_id():
     return tid
 
 
-def list_themes():
+def theme_options(*, previews=False):
     ids = []
     seen = set()
     for tid in ("polaroid-blue", "red-rope", "graphite", "linen"):
@@ -1229,8 +1229,19 @@ def list_themes():
     out = []
     for tid in ids:
         spec = load_theme(tid)
-        out.append((tid, spec["name"] if spec else tid))
+        option = {"id": tid, "name": spec["name"] if spec else tid}
+        if previews and spec and tid not in ("omarchy", "caelestia"):
+            color = spec["rope"]["color"]
+            if color in ("accent", "accent-strong"):
+                color = spec["accent"]
+            if color not in ("accent", "accent-strong"):
+                option["preview"] = color
+        out.append(option)
     return out
+
+
+def list_themes():
+    return [(option["id"], option["name"]) for option in theme_options()]
 
 
 def emit_theme(spec):
@@ -1249,9 +1260,9 @@ def cmd_theme_current():
     return 0
 
 
-def cmd_theme_list(*, as_json=False):
+def cmd_theme_list(*, as_json=False, previews=False):
     if as_json:
-        emit_theme([{"id": tid, "name": name} for tid, name in list_themes()])
+        emit_theme(theme_options(previews=previews))
     else:
         for tid, name in list_themes():
             print(f"{tid} {name}")
@@ -1303,7 +1314,7 @@ def cmd_settings_get():
         "collectOptions": [{"value": v, "label": label} for v, label in COLLECT_OPTIONS],
         "ui": "rope" if settings.get("ui") == "rope" else "drawer",
         "theme": current_theme_id(),
-        "themes": [{"id": tid, "name": name} for tid, name in list_themes()],
+        "themes": theme_options(),
         "count": count,
         "occupied": total,
     }, sys.stdout, ensure_ascii=False)
@@ -1942,7 +1953,7 @@ def main(argv):
         if cmd == "theme-current":
             return cmd_theme_current()
         if cmd == "theme-list":
-            return cmd_theme_list(as_json="--json" in args)
+            return cmd_theme_list(as_json="--json" in args, previews="--previews" in args)
         if cmd == "theme-set":
             return cmd_theme_set(args[0] if args else "")
         if cmd == "theme-next":

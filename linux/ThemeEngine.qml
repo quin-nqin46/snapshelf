@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -110,41 +111,80 @@ Item {
     readonly property color drawerPrimary: drawerUsesPalette ? schemeColor("primary") : ropeColor
     readonly property color drawerOutline: drawerUsesPalette ? schemeColor("outlineVariant") : (hintBorderOn ? hintBorder : hintFg)
 
-    readonly property bool galleryFollowsSystem: !!systemPalette
-    readonly property color gallerySurface: galleryFollowsSystem ? schemeColor("surface") : galleryBg
-    readonly property color galleryFrame: galleryFollowsSystem ? schemeColor("viewSurface") : "white"
-    readonly property color galleryBadge: galleryFollowsSystem
-        ? schemeColor("surfaceContainer")
-        : Qt.rgba(1, 1, 1, 200 / 255)
-    readonly property color galleryFg: galleryFollowsSystem ? schemeColor("onSurface") : "#2E3440"
-    readonly property color galleryFgDim: galleryFollowsSystem ? schemeColor("onSurfaceVariant") : "#8A8478"
-    readonly property color galleryFgDisabled: galleryFollowsSystem
-        ? Qt.rgba(galleryFg.r, galleryFg.g, galleryFg.b, 0.38) : "#B0AAA0"
-    readonly property color galleryHoverSource: systemPalette && systemPalette.hover ? systemPalette.hover : galleryAccent
-    readonly property color galleryHover: galleryFollowsSystem
-        ? Qt.rgba(galleryHoverSource.r, galleryHoverSource.g, galleryHoverSource.b, 0.12) : "#EFDCD6"
-    readonly property color gallerySelected: galleryFollowsSystem
-        ? Qt.rgba(galleryAccent.r, galleryAccent.g, galleryAccent.b, 0.24) : "#EFDCD6"
-    readonly property color galleryOutline: galleryFollowsSystem ? schemeColor("outlineVariant")
-        : Qt.rgba(30 / 255, 40 / 255, 70 / 255, 0.12)
-    readonly property color galleryDivider: galleryFollowsSystem ? galleryOutline : "#E3DAC8"
-    readonly property color galleryCountBg: galleryFollowsSystem ? schemeColor("surfaceContainerHigh") : "#F0E9DC"
-    readonly property color galleryPlaceholder: galleryFollowsSystem ? schemeColor("viewAlternate") : "#E8E0D4"
-    readonly property color galleryAccent: galleryFollowsSystem ? schemeColor("primary") : clipColor
-    readonly property color galleryDanger: galleryFollowsSystem ? schemeColor("error") : clipColor
-    // 设置的纸面底色固定，控件的备用颜色保留原来的各个状态。
-    readonly property color gallerySettingsSurface: galleryFollowsSystem ? gallerySurface : "#F6F1E7"
-    readonly property color galleryControlOutline: galleryFollowsSystem ? schemeColor("outline") : "#D9D0C1"
+    readonly property color gallerySurface: systemPalette ? schemeColor("surface") : galleryBg
+    readonly property bool galleryDark: relativeLuminance(gallerySurface) < 0.179
+    readonly property color galleryPaper: "#fffcf7"
+    readonly property color galleryLightInk: "#fcfaff"
+    readonly property color galleryDarkInk: "#171922"
+    readonly property color galleryFg: systemPalette ? schemeColor("onSurface")
+        : galleryDark ? galleryLightInk : galleryDarkInk
+    readonly property color galleryFgDim: Qt.tint(gallerySurface, stateLayer(galleryFg, 0.78))
+    readonly property color galleryFgDisabled: stateLayer(galleryFg, 0.45)
+    readonly property color galleryContainer: systemPalette ? schemeColor("surfaceContainer")
+        : Qt.tint(gallerySurface, stateLayer(galleryFg, 0.05))
+    readonly property color galleryFrame: systemPalette ? schemeColor("viewSurface")
+        : Qt.tint(gallerySurface, stateLayer(galleryDark ? galleryLightInk : galleryPaper, galleryDark ? 0.09 : 0.75))
+    readonly property color galleryCountBg: Qt.tint(galleryContainer, stateLayer(galleryFg, 0.08))
+    readonly property color galleryPlaceholder: Qt.tint(galleryFrame, stateLayer(galleryFg, 0.06))
+    readonly property color galleryOutline: systemPalette ? schemeColor("outlineVariant")
+        : stateLayer(galleryFg, 0.18)
+    readonly property color galleryControlOutline: stateLayer(galleryFg, 0.48)
+    readonly property color galleryAccent: systemPalette ? schemeColor("primary") : clipColor
+    readonly property color galleryPrimary: withContrast(
+        systemPalette ? galleryAccent : ropeColor, galleryContainer, 3.8)
+    readonly property color gallerySelected: Qt.tint(galleryContainer, stateLayer(galleryPrimary, 0.16))
+    readonly property color galleryHover: stateLayer(galleryFg, 0.08)
+    readonly property color galleryDangerFill: systemPalette ? schemeColor("error")
+        : galleryDark ? "#ffb4ab" : "#a52620"
+    readonly property color galleryOnPrimary: contrastingInk(galleryPrimary)
+    readonly property color galleryOnDanger: contrastingInk(galleryDangerFill)
+    readonly property color galleryDanger: withContrast(galleryDangerFill, galleryContainer, 4.5)
     readonly property color galleryInputBg: galleryFrame
-    readonly property color galleryInputFg: galleryFollowsSystem ? schemeColor("onView") : galleryFg
-    readonly property color galleryButtonBg: galleryFollowsSystem ? schemeColor("surfaceContainer") : "white"
-    readonly property color galleryButtonFg: galleryFollowsSystem ? schemeColor("onButton") : galleryFg
-    readonly property color galleryButtonHover: galleryFollowsSystem ? Qt.tint(galleryButtonBg, galleryHover) : "#F1EADF"
-    readonly property color galleryButtonPressed: galleryFollowsSystem ? Qt.tint(galleryButtonBg, gallerySelected) : "#E4DACA"
-    readonly property color galleryButtonDisabled: galleryFollowsSystem ? galleryButtonBg : "#EEE8DC"
-    readonly property color galleryButtonFgDisabled: galleryFollowsSystem ? galleryFgDisabled : galleryFgDim
-    readonly property color gallerySelectionBg: galleryFollowsSystem ? schemeColor("selection") : galleryAccent
-    readonly property color gallerySelectionFg: galleryFollowsSystem ? schemeColor("onSelection") : galleryFg
+    readonly property color galleryInputFg: systemPalette ? schemeColor("onView") : galleryFg
+    readonly property color gallerySelectionBg: systemPalette ? schemeColor("selection") : galleryPrimary
+    readonly property color gallerySelectionFg: systemPalette ? schemeColor("onSelection") : galleryOnPrimary
+    readonly property color galleryShadow: Qt.rgba(0, 0, 0, galleryDark ? 0.42 : 0.20)
+    readonly property color galleryScrim: Qt.rgba(0, 0, 0, 0.32)
+    readonly property int galleryMotion: 150
+
+    function stateLayer(color, opacity) {
+        return Qt.rgba(color.r, color.g, color.b, opacity);
+    }
+
+    function relativeLuminance(color) {
+        function linear(channel) {
+            return channel <= 0.04045 ? channel / 12.92 : Math.pow((channel + 0.055) / 1.055, 2.4);
+        }
+        return 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
+    }
+
+    function contrastingInk(background) {
+        var luminance = relativeLuminance(background);
+        var lightRatio = (relativeLuminance(galleryLightInk) + 0.05) / (luminance + 0.05);
+        var darkRatio = (luminance + 0.05) / (relativeLuminance(galleryDarkInk) + 0.05);
+        return lightRatio >= darkRatio ? galleryLightInk : galleryDarkInk;
+    }
+
+    function withContrast(foreground, background, minimum) {
+        var base = relativeLuminance(background) + 0.05;
+        var ink = contrastingInk(background);
+        var opaque = Qt.tint(background, foreground);
+        for (var mix = 0; mix < 1; mix += 0.1) {
+            var candidate = Qt.tint(opaque, stateLayer(ink, mix));
+            var level = relativeLuminance(candidate) + 0.05;
+            if (Math.max(base / level, level / base) >= minimum)
+                return candidate;
+        }
+        return ink;
+    }
+
+    function themePreview(option) {
+        if (option.id === "omarchy")
+            return omarchyPalette ? omarchyPalette.primary : schemeDefaults.primary;
+        if (option.id === "caelestia")
+            return caelestiaPalette ? caelestiaPalette.primary || schemeDefaults.primary : schemeDefaults.primary;
+        return option.id === themeId ? ropeColor : option.preview ? paint(option.preview) : galleryPrimary;
+    }
 
     property var themeOptions: [
         { id: "polaroid-blue", name: "主题蓝绳 + 拍立得" },
@@ -430,12 +470,12 @@ Item {
 
     function setTheme(id) {
         enqueue(["theme-set", id]);
-        enqueue(["theme-list", "--json"]);
+        enqueue(["theme-list", "--json", "--previews"]);
     }
 
     function nextTheme() {
         enqueue(["theme-next"]);
-        enqueue(["theme-list", "--json"]);
+        enqueue(["theme-list", "--json", "--previews"]);
     }
 
     function themes() { return themeLines; }
@@ -486,7 +526,7 @@ Item {
     Component.onCompleted: {
         updateAccent();
         enqueue(["theme-current"]);
-        enqueue(["theme-list", "--json"]);
+        enqueue(["theme-list", "--json", "--previews"]);
     }
 
     Process {
