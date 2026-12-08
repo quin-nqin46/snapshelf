@@ -464,12 +464,12 @@ FloatingWindow {
             Item { width: 1; height: 12 }
             Heading { text: "主题" }
             Repeater {
-                model: win.info.themes || []
+                model: win.paletteTheme.themeOptions
                 Choice {
                     required property var modelData
                     text: modelData.name
-                    checked: win.shell.theme.themeId === modelData.id
-                    onPicked: win.shell.theme.setTheme(modelData.id)
+                    checked: win.paletteTheme.themeId === modelData.id
+                    onPicked: win.paletteTheme.setTheme(modelData.id)
                 }
             }
         }

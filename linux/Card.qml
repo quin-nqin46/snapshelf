@@ -273,6 +273,8 @@ Item {
             anchors.fill: parent
             radius: card.theme.frameRadius
             color: card.theme.framePaper
+            border.width: card.theme.frameBorderWidth
+            border.color: card.theme.frameBorder
         }
 
         ClippingRectangle {

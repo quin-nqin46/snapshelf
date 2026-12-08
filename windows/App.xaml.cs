@@ -85,12 +85,12 @@ public partial class App : Application
             return;
         }
         _line = new Line();
+        _screens = new ScreenHost(_line);
+        _screens.Start();
         _line.Restore();
         _line.StartPruneTimer(Dispatcher);
         Retention.Start(_line, Dispatcher);
 
-        _screens = new ScreenHost(_line);
-        _screens.Start();
         _hotkey = new HotKey();
         Action capture = () =>
         {
@@ -262,6 +262,7 @@ public partial class App : Application
             Log.Error(ex.ToString());
         }
         _shots?.Dispose();
+        GrabSession.ClearWatches();
         _hotkey?.Dispose();
         _tray?.Dispose();
         _screens?.Dispose();

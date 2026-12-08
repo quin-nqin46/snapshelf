@@ -19,7 +19,9 @@ Item {
     readonly property bool isKWin: !isHyprland && !isSway &&
         ((Quickshell.env("XDG_CURRENT_DESKTOP") || "").toLowerCase().split(":").indexOf("kde") >= 0 ||
          Quickshell.env("KDE_FULL_SESSION") === "true")
-    readonly property int edgeLayer: isKWin ? WlrLayer.Top : WlrLayer.Overlay
+    // Unknown compositors can place fullscreen surfaces above the trigger strip even
+    // when they do not expose foreign-toplevel metadata.
+    readonly property int edgeLayer: isKWin || kind === "other" ? WlrLayer.Top : WlrLayer.Overlay
 
     // 启动日志里记一笔用的是哪个后端；other 是 toplevel 协议，合成器不支持时退到鼠标最近碰过的屏
     readonly property string kind: isHyprland ? "hyprland" : isSway ? "sway" : isKWin ? "kwin" : "other"

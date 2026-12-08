@@ -50,7 +50,7 @@ internal sealed class GrabSession
     private static readonly TimeSpan DoubleClickWindow = TimeSpan.FromMilliseconds(
         Math.Min(300, System.Windows.Forms.SystemInformation.DoubleClickTime));
     private readonly DispatcherTimer _clickTimer = new() { Interval = DoubleClickWindow };
-    private static readonly Dictionary<string, FileSystemWatcher> Watches = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, EditDirectoryWatch> Watches = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, DispatcherTimer> WatchDebounce = new(StringComparer.OrdinalIgnoreCase);
 
     public GrabSession(PeggedView view, Line line)
@@ -441,44 +441,85 @@ internal sealed class GrabSession
 
     private static void Watch(string path, Line line)
     {
-        string full;
-        try { full = Path.GetFullPath(path); }
-        catch { return; }
-        if (Watches.ContainsKey(full)) return;
+        var full = Path.GetFullPath(path);
         var dir = Path.GetDirectoryName(full);
-        var name = Path.GetFileName(full);
-        if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(name)) return;
-        var watcher = new FileSystemWatcher(dir, name)
+        if (string.IsNullOrEmpty(dir)) return;
+        if (Watches.TryGetValue(dir, out var existing))
+        {
+            existing.Paths.Add(full);
+            return;
+        }
+
+        var watcher = new FileSystemWatcher(dir)
         {
             NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
         };
-        FileSystemEventHandler changed = (_, _) => Debounce(full, line);
-        watcher.Changed += changed;
-        watcher.Renamed += (_, e) =>
+        var entry = new EditDirectoryWatch(watcher);
+        entry.Paths.Add(full);
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        void Queue(string changedPath) => dispatcher.BeginInvoke(() =>
         {
-            if (string.Equals(e.FullPath, full, StringComparison.OrdinalIgnoreCase))
-                Debounce(full, line);
-        };
-        watcher.EnableRaisingEvents = true;
-        Watches[full] = watcher;
+            if (Watches.GetValueOrDefault(dir) == entry && entry.Paths.Contains(changedPath))
+                Debounce(changedPath, line);
+        });
+
+        watcher.Changed += (_, e) => Queue(e.FullPath);
+        watcher.Created += (_, e) => Queue(e.FullPath);
+        watcher.Renamed += (_, e) => Queue(e.FullPath);
+        watcher.Error += (_, _) => dispatcher.BeginInvoke(() =>
+        {
+            if (Watches.GetValueOrDefault(dir) != entry) return;
+            foreach (var watched in entry.Paths.ToArray()) StopWatching(watched);
+        });
+
+        try
+        {
+            watcher.EnableRaisingEvents = true;
+            Watches.Add(dir, entry);
+        }
+        catch
+        {
+            watcher.Dispose();
+            throw;
+        }
+    }
+
+    internal static void StopWatching(string path)
+    {
+        if (WatchDebounce.Remove(path, out var timer)) timer.Stop();
+        var dir = Path.GetDirectoryName(path);
+        if (dir == null || !Watches.TryGetValue(dir, out var entry)) return;
+        entry.Paths.Remove(path);
+        if (entry.Paths.Count != 0) return;
+        Watches.Remove(dir);
+        entry.Watcher.Dispose();
+    }
+
+    internal static void ClearWatches()
+    {
+        foreach (var timer in WatchDebounce.Values) timer.Stop();
+        WatchDebounce.Clear();
+        foreach (var entry in Watches.Values) entry.Watcher.Dispose();
+        Watches.Clear();
     }
 
     private static void Debounce(string path, Line line)
     {
-        var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher == null) return;
-        dispatcher.BeginInvoke(() =>
+        if (WatchDebounce.TryGetValue(path, out var existing)) existing.Stop();
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+        timer.Tick += (_, _) =>
         {
-            if (WatchDebounce.TryGetValue(path, out var existing)) existing.Stop();
-            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
-            timer.Tick += (_, _) =>
-            {
-                timer.Stop();
-                WatchDebounce.Remove(path);
-                line.ReloadThumbnail(path);
-            };
-            WatchDebounce[path] = timer;
-            timer.Start();
-        });
+            timer.Stop();
+            WatchDebounce.Remove(path);
+            line.ReloadThumbnail(path);
+        };
+        WatchDebounce[path] = timer;
+        timer.Start();
+    }
+
+    private sealed class EditDirectoryWatch(FileSystemWatcher watcher)
+    {
+        public FileSystemWatcher Watcher { get; } = watcher;
+        public HashSet<string> Paths { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 }

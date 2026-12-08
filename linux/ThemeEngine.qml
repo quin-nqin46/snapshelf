@@ -83,23 +83,34 @@ Item {
         outline: "#71767e",
         outlineVariant: "#434850"
     })
-    property var scheme: ({})
-    property var kdeScheme: ({})
+    property var caelestiaPalette: null
+    property var kdePalette: null
+    property var omarchyPalette: null
     property bool followKde: false
-    readonly property bool hasKdePalette: followKde && !!kdeScheme.surface && !!kdeScheme.onSurface
-    // 独立抽屉和 Caelestia 嵌入的抽屉共用系统配色。
     property bool followCaelestia: false
-    onFollowCaelestiaChanged: if (specReady) applyDrawer()
-    property bool schemeReady: false
 
-    property color drawerSurface: "#FFFFFF"
-    property color drawerSurfaceHigh: "#FFFFFF"
-    property color drawerFg: "#2E3440"
-    property color drawerFgDim: "#2E3440"
-    property color drawerPrimary: "#3D6FE0"
-    property color drawerOutline: Qt.rgba(30 / 255, 40 / 255, 70 / 255, 0.20)
+    readonly property var systemPalette: {
+        if (themeId === "omarchy") return omarchyPalette;
+        if (themeId === "caelestia" || followCaelestia) {
+            if (caelestiaPalette) return caelestiaPalette;
+            if (themeId === "caelestia") return schemeDefaults;
+        }
+        return followKde && kdePalette && kdePalette.surface && kdePalette.onSurface ? kdePalette : null;
+    }
 
-    readonly property bool galleryFollowsSystem: schemeReady || hasKdePalette
+    readonly property bool liveOmarchyPalette: themeId === "omarchy" && !!omarchyPalette
+    readonly property int frameBorderWidth: liveOmarchyPalette ? 1 : 0
+    readonly property color frameBorder: liveOmarchyPalette ? schemeColor("outlineVariant") : "transparent"
+
+    readonly property bool drawerUsesPalette: !!systemPalette || (followCaelestia && themeId !== "omarchy")
+    readonly property color drawerSurface: drawerUsesPalette ? schemeColor("surface") : framePaper
+    readonly property color drawerSurfaceHigh: drawerUsesPalette ? schemeColor("surfaceContainer") : hintBg
+    readonly property color drawerFg: drawerUsesPalette ? schemeColor("onSurface") : hintFg
+    readonly property color drawerFgDim: drawerUsesPalette ? schemeColor("onSurfaceVariant") : (hintBorderOn ? hintBorder : hintFg)
+    readonly property color drawerPrimary: drawerUsesPalette ? schemeColor("primary") : ropeColor
+    readonly property color drawerOutline: drawerUsesPalette ? schemeColor("outlineVariant") : (hintBorderOn ? hintBorder : hintFg)
+
+    readonly property bool galleryFollowsSystem: !!systemPalette
     readonly property color gallerySurface: galleryFollowsSystem ? schemeColor("surface") : galleryBg
     readonly property color galleryFrame: galleryFollowsSystem ? schemeColor("viewSurface") : "white"
     readonly property color galleryBadge: galleryFollowsSystem
@@ -109,7 +120,7 @@ Item {
     readonly property color galleryFgDim: galleryFollowsSystem ? schemeColor("onSurfaceVariant") : "#8A8478"
     readonly property color galleryFgDisabled: galleryFollowsSystem
         ? Qt.rgba(galleryFg.r, galleryFg.g, galleryFg.b, 0.38) : "#B0AAA0"
-    readonly property color galleryHoverSource: !schemeReady && hasKdePalette && kdeScheme.hover ? kdeScheme.hover : galleryAccent
+    readonly property color galleryHoverSource: systemPalette && systemPalette.hover ? systemPalette.hover : galleryAccent
     readonly property color galleryHover: galleryFollowsSystem
         ? Qt.rgba(galleryHoverSource.r, galleryHoverSource.g, galleryHoverSource.b, 0.12) : "#EFDCD6"
     readonly property color gallerySelected: galleryFollowsSystem
@@ -135,7 +146,14 @@ Item {
     readonly property color gallerySelectionBg: galleryFollowsSystem ? schemeColor("selection") : galleryAccent
     readonly property color gallerySelectionFg: galleryFollowsSystem ? schemeColor("onSelection") : galleryFg
 
-    property string themeLines: "polaroid-blue 主题蓝绳 + 拍立得\nred-rope 红绳\ngraphite 石墨细线\nlinen 柔和麻绳"
+    property var themeOptions: [
+        { id: "polaroid-blue", name: "主题蓝绳 + 拍立得" },
+        { id: "red-rope", name: "红绳" },
+        { id: "graphite", name: "石墨细线" },
+        { id: "linen", name: "柔和麻绳" },
+        { id: "omarchy", name: "跟随 Omarchy" }
+    ]
+    readonly property string themeLines: themeOptions.map(option => option.id + " " + option.name).join("\n")
     property var queue: []
     property bool busy: false
 
@@ -166,7 +184,10 @@ Item {
     }
 
     function sourceAccent() {
-        return accentReady ? accent : fallbackAccent();
+        if (liveOmarchyPalette) return schemeColor("primary");
+        if (accentReady) return accent;
+        return themeId !== "omarchy" && systemPalette && systemPalette.primary
+            ? systemPalette.primary : fallbackAccent();
     }
 
     // 色相不动。饱和度低于 0.65 就提到 0.65；亮度高于 0.52 就压到 0.52，更暗则保持。
@@ -209,7 +230,7 @@ Item {
         var s = spec;
         if (!s || !s.rope)
             return;
-        accentStrong = strengthen(sourceAccent());
+        accentStrong = liveOmarchyPalette ? sourceAccent() : strengthen(sourceAccent());
         ropeColor = paint(s.rope.color);
         ropeWidth = s.rope.width;
         ropeShadow = paint(s.rope.shadowColor);
@@ -219,8 +240,8 @@ Item {
 
         endStyle = s.ends.style;
         endInset = s.ends.inset;
-        pinColor = paint(s.ends.pinColor);
-        pinRing = paint(s.ends.pinRing);
+        pinColor = liveOmarchyPalette ? schemeColor("viewSurface") : paint(s.ends.pinColor);
+        pinRing = liveOmarchyPalette ? schemeColor("outlineVariant") : paint(s.ends.pinRing);
         dotColor = paint(s.ends.dotColor);
         endRadius = s.ends.radius;
         dotRadius = s.ends.dotRadius;
@@ -242,7 +263,7 @@ Item {
         clipBelow = s.clip.below;
         clipShadow = !!s.clip.shadow;
 
-        framePaper = paint(s.frame.paper);
+        framePaper = liveOmarchyPalette ? schemeColor("viewSurface") : paint(s.frame.paper);
         padLeft = s.frame.padLeft;
         padTop = s.frame.padTop;
         padRight = s.frame.padRight;
@@ -250,34 +271,16 @@ Item {
         frameRadius = s.frame.radius;
         photoRadius = s.frame.photoRadius;
 
-        hintBg = paint(s.hint.bg);
-        hintFg = paint(s.hint.fg);
-        hintBorderOn = String(s.hint.border || "") !== "";
-        hintBorder = hintBorderOn ? paint(s.hint.border) : "transparent";
+        hintBg = liveOmarchyPalette ? schemeColor("surface") : paint(s.hint.bg);
+        hintFg = liveOmarchyPalette ? schemeColor("onSurface") : paint(s.hint.fg);
+        hintBorderOn = liveOmarchyPalette || String(s.hint.border || "") !== "";
+        hintBorder = liveOmarchyPalette ? schemeColor("outlineVariant") : hintBorderOn ? paint(s.hint.border) : "transparent";
         var gbg = (s.gallery && s.gallery.bg) ? s.gallery.bg : "#F6F1E7";
         galleryBg = paint(gbg);
-        applyDrawer();
         rev++;
     }
 
-    // 非 caelestia 主题的抽屉沿用纸面/墨色，保证任何主题下抽屉都协调。
-    function applyDrawer() {
-        if (themeId === "caelestia" || followCaelestia) {
-            drawerSurface = schemeColor("surface");
-            drawerSurfaceHigh = schemeColor("surfaceContainer");
-            drawerFg = schemeColor("onSurface");
-            drawerFgDim = schemeColor("onSurfaceVariant");
-            drawerPrimary = schemeColor("primary");
-            drawerOutline = schemeColor("outlineVariant");
-        } else {
-            drawerSurface = framePaper;
-            drawerSurfaceHigh = hintBg;
-            drawerFg = hintFg;
-            drawerFgDim = hintBorderOn ? hintBorder : hintFg;
-            drawerPrimary = ropeColor;
-            drawerOutline = hintBorderOn ? hintBorder : hintFg;
-        }
-    }
+    onSystemPaletteChanged: if (specReady) applySpec()
 
     function schemeColor(key) {
         var fallback = key === "viewSurface" || key === "viewAlternate" || key === "surfaceContainerHigh"
@@ -285,16 +288,9 @@ Item {
         if (key === "onView" || key === "onButton") fallback = "onSurface";
         if (key === "selection") fallback = "primary";
         if (key === "onSelection") fallback = "surface";
-        if (schemeReady) {
-            var m3Key = key === "viewSurface" ? "surfaceContainer"
-                : key === "viewAlternate" ? "surfaceContainerHigh"
-                : key === "onSelection" ? "onPrimary"
-                : key === "onView" || key === "onButton" || key === "selection" ? fallback : key;
-            if (scheme[m3Key]) return paint("#" + scheme[m3Key]);
-            if (key === "onSelection" && scheme.surface) return paint("#" + scheme.surface);
-        } else if (followKde && (hasKdePalette || key === "primary") && kdeScheme[key]) {
-            return kdeScheme[key];
-        }
+        var palette = systemPalette;
+        if (palette && (palette[key] || palette[fallback]))
+            return palette[key] || palette[fallback];
         if (fallback === "error") return paint("#D47676");
         return paint(schemeDefaults[fallback] || "transparent");
     }
@@ -332,7 +328,7 @@ Item {
         var button = kdeColor(values["[Colors:Button]BackgroundNormal"]);
         var view = kdeColor(values["[Colors:View]BackgroundNormal"]);
         var alternate = kdeColor(values["[Colors:View]BackgroundAlternate"]);
-        kdeScheme = ({
+        kdePalette = ({
             surface: surface,
             surfaceContainer: button || surface,
             surfaceContainerHigh: alternate || button || surface,
@@ -353,8 +349,6 @@ Item {
             outlineVariant: surface && outline
                 ? Qt.tint(surface, Qt.rgba(outline.r, outline.g, outline.b, 0.4)) : undefined
         });
-        updateAccent();
-        if (specReady) applyDrawer();
     }
 
     function applyScheme(text) {
@@ -364,16 +358,18 @@ Item {
                 var data = JSON.parse(text);
                 for (var key in data.colours) {
                     if (typeof data.colours[key] === "string" && /^[0-9a-f]{6}$/i.test(data.colours[key]))
-                        c[key] = data.colours[key];
+                        c[key] = "#" + data.colours[key];
                 }
             } catch (e) {
                 log("scheme.json 解析失败");
             }
         }
-        scheme = c;
-        schemeReady = !!(c.surface && c.onSurface);
-        updateAccent();
-        if (specReady) applyDrawer();
+        c.viewSurface = c.surfaceContainer;
+        c.viewAlternate = c.surfaceContainerHigh;
+        c.onSelection = c.onPrimary || c.surface;
+        var next = c.surface && c.onSurface ? c : null;
+        if (JSON.stringify(next) !== JSON.stringify(caelestiaPalette))
+            caelestiaPalette = next;
     }
 
     function applyJson(text) {
@@ -398,8 +394,13 @@ Item {
     function take(kind, text) {
         var body = String(text || "").trim();
         if (kind === "theme-list") {
-            if (body !== "")
-                themeLines = body;
+            if (body === "") return;
+            try {
+                var options = JSON.parse(body);
+                if (Array.isArray(options)) themeOptions = options;
+            } catch (error) {
+                log("主题列表解析失败，保留当前列表");
+            }
             return;
         }
         if (body !== "")
@@ -429,12 +430,12 @@ Item {
 
     function setTheme(id) {
         enqueue(["theme-set", id]);
-        enqueue(["theme-list"]);
+        enqueue(["theme-list", "--json"]);
     }
 
     function nextTheme() {
         enqueue(["theme-next"]);
-        enqueue(["theme-list"]);
+        enqueue(["theme-list", "--json"]);
     }
 
     function themes() { return themeLines; }
@@ -448,14 +449,7 @@ Item {
         var m = /activeWorkspaceBackground\s*:\s*darkMode\s*\?\s*Qt\.darker\(\s*"([^"]+)"\s*,\s*([0-9.]+)\s*\)\s*:\s*"([^"]+)"/.exec(qml);
         var themeLine = /(?:^|\n)\s*theme=(light|dark)\s*(?:\n|$)/.exec(state);
         if (!m || !themeLine) {
-            var systemAccent = followKde && (schemeReady && scheme.primary ? paint("#" + scheme.primary) : kdeScheme.primary);
-            if (systemAccent) {
-                next = systemAccent;
-                ready = true;
-                note = String(next) + "，来自系统配色";
-            } else {
-                note = "读不到工作区高亮色，用主题强调色";
-            }
+            note = "读不到工作区高亮色，用主题强调色";
         } else {
             var dark = themeLine[1] === "dark";
             if (dark)
@@ -492,7 +486,24 @@ Item {
     Component.onCompleted: {
         updateAccent();
         enqueue(["theme-current"]);
-        enqueue(["theme-list"]);
+        enqueue(["theme-list", "--json"]);
+    }
+
+    Process {
+        running: engine.themeId === "omarchy"
+        command: [engine.pythonBin, engine.helper, "run",
+                  engine.pythonBin, engine.helper, "watch-omarchy"]
+        stdout: SplitParser {
+            onRead: line => {
+                try {
+                    var next = JSON.parse(line);
+                    if (next.name && next.surface && next.onSurface)
+                        engine.omarchyPalette = next;
+                } catch (error) {
+                    engine.log("Omarchy 色板解析失败，保留当前配色");
+                }
+            }
+        }
     }
 
     FileView {
@@ -523,7 +534,7 @@ Item {
         printErrors: false
         onFileChanged: reload()
         onLoaded: engine.applyScheme(text())
-        onLoadFailed: if (engine.schemeReady) engine.applyScheme("")
+        onLoadFailed: if (engine.caelestiaPalette) engine.applyScheme("")
     }
 
     FileView {

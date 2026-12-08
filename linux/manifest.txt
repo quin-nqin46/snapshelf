@@ -20,3 +20,8 @@ linux/fonts.js
 linux/layout.js
 linux/xitu_helper.py
 shared/themes
+linux/xitu_lib/__init__.py
+linux/xitu_lib/gallery.py
+linux/xitu_lib/omarchy_palette.py
+linux/xitu_lib/settings.py
+linux/xitu_lib/themes.py

@@ -17,9 +17,11 @@
     <Compile Include="..\..\Log.cs" Link="Linked\Log.cs" />
     <Compile Include="..\..\NativeMethods.cs" Link="Linked\NativeMethods.cs" />
     <Compile Include="..\..\Settings.cs" Link="Linked\Settings.cs" />
+    <Compile Include="..\..\HotkeyRegistration.cs" Link="Linked\HotkeyRegistration.cs" />
     <Compile Include="..\..\FullScreenRule.cs" Link="Linked\FullScreenRule.cs" />
     <Compile Include="..\..\ClipboardRule.cs" Link="Linked\ClipboardRule.cs" />
     <Compile Include="..\..\LineCapacity.cs" Link="Linked\LineCapacity.cs" />
+    <Compile Include="..\..\RecentShotImports.cs" Link="Linked\RecentShotImports.cs" />
     <Compile Include="..\..\TriggerZone.cs" Link="Linked\TriggerZone.cs" />
     <Compile Include="..\..\RetentionRule.cs" Link="Linked\RetentionRule.cs" />
     <Compile Include="..\..\ThemeSpec.cs" Link="Linked\ThemeSpec.cs" />

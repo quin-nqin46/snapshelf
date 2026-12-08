@@ -11,7 +11,11 @@ namespace Clothesline;
 /// 绳子一滑、照片一摆就很费；这里只在第一次用到某个尺寸时模糊一次，之后挪动、淡入淡出都只是贴图。
 internal sealed class SoftShadow : Image
 {
+    private const int MaxEntries = 32;
+    private const long MaxBytes = 16L * 1024 * 1024;
     private static readonly Dictionary<(int W, int H, int R, int B), BitmapSource> Cache = new();
+    private static readonly Queue<(int W, int H, int R, int B)> Order = new();
+    private static long _cachedBytes;
     private readonly TranslateTransform _offset = new();
 
     /// 放进与卡片同大小的格子（Grid 第一个子元素）即可；投影向四周外扩 blur，向下偏 depth。
@@ -80,7 +84,21 @@ internal sealed class SoftShadow : Image
             96 * density, 96 * density, PixelFormats.Pbgra32);
         bmp.Render(host);
         bmp.Freeze();
-        Cache[key] = bmp;
+        var bytes = Bytes(bmp);
+        if (bytes <= MaxBytes)
+        {
+            while (Cache.Count >= MaxEntries || _cachedBytes + bytes > MaxBytes)
+            {
+                var oldest = Order.Dequeue();
+                _cachedBytes -= Bytes(Cache[oldest]);
+                Cache.Remove(oldest);
+            }
+            Cache.Add(key, bmp);
+            Order.Enqueue(key);
+            _cachedBytes += bytes;
+        }
         return bmp;
     }
+
+    private static long Bytes(BitmapSource image) => (long)image.PixelWidth * image.PixelHeight * 4;
 }

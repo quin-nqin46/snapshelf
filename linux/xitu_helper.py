@@ -26,7 +26,9 @@
   watch-shots            盯上面这些文件夹（含首次创建目录自动挂载与补扫），每行输出 JSON 事件 {"event","path"}
   check-deps [--notify]  列出缺的依赖；--notify 时缺必需的就弹一次通知
   theme-current          输出当前主题（缺字段已补上）的一行 JSON
-  theme-list             每行「id 显示名」
+  omarchy-palette        输出当前 Omarchy 色板 JSON
+  watch-omarchy          监听 Omarchy 配色变化，每行输出一份色板 JSON
+  theme-list [--json]    每行「id 显示名」，或输出主题选项数组
   theme-set <id>         把 settings.json 的 Theme 写成这个 id（保留其他字段），并输出主题 JSON
   theme-next             切到列表里的下一个主题，并输出主题 JSON
   save-as <路径> [目标]   另存一份（同 Windows 右键「另存为…」）：没给目标就用 zenity / kdialog 问，
@@ -64,6 +66,19 @@ import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
+_HERE = Path(__file__).resolve().parent
+# Also support loading this entry point directly by file path.
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+from xitu_lib import omarchy_palette, settings as _settings
+from xitu_lib.gallery import (FAVORITES, LABELS, MONTH_FOLDER, NAME_PATTERN,
+                              _is_owned, _stamp_of, unique_named, unique_path)
+from xitu_lib.settings import (COLLECT_OPTIONS, DEFAULT_CAPTURE_LABEL, RETENTION_OPTIONS,
+                               _key_name, capture_label, retention_days, retention_label)
+from xitu_lib.themes import (_COLOR, _COLOR_TOKEN, THEME_FALLBACK, THEME_ID, _color, _num,
+                             normalize_theme as _normalize_theme)
+
 HOME = Path.home()
 _DATA_ENV = os.environ.get("XITU_DATA_DIR", "").strip()
 DATA = Path(_DATA_ENV).expanduser() if _DATA_ENV else Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "Xitu"
@@ -74,10 +89,6 @@ RECENT_IMPORTS = DATA / "recent-imports.json"
 OWN_CLIP = DATA / "own-clipboard.json"
 LOG_FILE = DATA / "log.txt"
 
-LABELS = ("截图", "剪贴板", "拖入", "文件", "其他")
-NAME_PATTERN = re.compile(r"^(截图|剪贴板|拖入|文件|其他)_(\d{8})_(\d{6})(?:_(\d+))?\.png$", re.I)
-MONTH_FOLDER = re.compile(r"^\d{4}-\d{2}$")
-FAVORITES = "收藏"
 # 剪贴板里同时有这些文字格式时不当截图（WPS 复制单元格也会带位图）
 RICH_TYPES = ("text/rtf", "application/rtf", "text/richtext")
 # X11 风格的纯文本类型名，经 XWayland 复制时会出现
@@ -226,8 +237,13 @@ def pixel_hash(data):
 def recent_imports(now):
     try:
         saved = json.loads(RECENT_IMPORTS.read_text(encoding="utf-8"))
-        return {key: t for key, t in saved.items()
-                if isinstance(t, (int, float)) and 0 <= now - t < CLIP_MATCH_SECONDS}
+        recent = {}
+        for key, entry in saved.items():
+            # Earlier releases stored just the timestamp.
+            timestamp, source = (entry.get("time"), entry.get("source")) if isinstance(entry, dict) else (entry, None)
+            if isinstance(timestamp, (int, float)) and 0 <= now - timestamp < CLIP_MATCH_SECONDS:
+                recent[key] = {"time": timestamp, "source": source}
+        return recent
     except (OSError, ValueError, AttributeError):
         return {}
 
@@ -310,39 +326,8 @@ def to_png(data):
         raise ImageDecodeError(str(e)) from e
 
 
-def unique_named(directory, label, when):
-    """目录里按「来源_时间戳」找一个空文件名。重名从 _2 起，和 Library.UniquePath 一样。"""
-    directory.mkdir(parents=True, exist_ok=True)
-    stamp = when.strftime("%Y%m%d_%H%M%S")
-    p = directory / f"{label}_{stamp}.png"
-    n = 2
-    while p.exists():
-        p = directory / f"{label}_{stamp}_{n}.png"
-        n += 1
-        if n >= 1000:
-            p = directory / f"{label}_{stamp}_{time.time_ns()}.png"
-            break
-    return p
-
-
-def unique_path(root, label, when):
-    return unique_named(root / when.strftime("%Y-%m"), label, when)
-
-
 def is_owned(path):
     return _is_owned(Path(path), library_root())
-
-
-def _is_owned(path, root):
-    # 正常化路径之前先检查链接，避免把链接本身误认作图库里的目标。
-    try:
-        if (not NAME_PATTERN.fullmatch(path.name)
-                or not (path.parent.name == FAVORITES or MONTH_FOLDER.fullmatch(path.parent.name))
-                or path.is_symlink() or path.parent.is_symlink() or root.is_symlink()):
-            return False
-        return path.parent.parent.resolve() == root.resolve()
-    except (OSError, RuntimeError):
-        return False
 
 
 def import_bytes(data, label, when=None):
@@ -380,23 +365,34 @@ def _import_locked(data, label, when, from_clipboard):
     root = library_root()
     recent = recent_imports(time.time())
     if from_clipboard:
-        hit = find_recent_pixels(root, png, recent)
-        if hit:
-            return hit, True
+        candidates = recent
+    elif label == "截图":
+        candidates = {key: entry for key, entry in recent.items() if entry["source"] == "clipboard"}
+    else:
+        candidates = {}
+    hit = find_recent_pixels(root, png, candidates)
+    if hit:
+        return hit, True
+    source = "clipboard" if from_clipboard else label
     hit = find_by_hash(root, sha256_bytes(png))
     if hit:
+        _remember_recent_import(hit, recent, source)
         return hit, False
     p = unique_path(root, label, when or datetime.now())
     tmp = p.with_suffix(".tmp")
     tmp.write_bytes(png)
     tmp.replace(p)
+    _remember_recent_import(p, recent, source)
+    log(f"进图库 {p}")
+    return p, False
+
+
+def _remember_recent_import(path, recent, source):
     # 用入库时间而非原图时间。按文件身份记，移到收藏目录后仍能匹配。
-    recent[file_identity(p)] = time.time()
+    recent[file_identity(path)] = {"time": time.time(), "source": source}
     tmp = RECENT_IMPORTS.with_suffix(".tmp")
     tmp.write_text(json.dumps(recent), encoding="utf-8")
     tmp.replace(RECENT_IMPORTS)
-    log(f"进图库 {p}")
-    return p, False
 
 
 def wait_stable(path, deadline=3.0):
@@ -517,7 +513,7 @@ def cmd_auto_import(path, created=False):
     if collect_mode(load_settings()) == "own" or not is_screenshot_file(path):
         return 0
     if not created:
-        return cmd_import(path, "截图")
+        return cmd_import(path, "截图", auto=True)
 
     # Omasnap 已经写完匿名临时文件，发布文件名时只有 CREATE。
     # 普通文件也会先触发 CREATE。此时只接收已经写到 IEND 的 PNG，其余等 CLOSE_WRITE。
@@ -531,10 +527,15 @@ def cmd_auto_import(path, created=False):
         return 0
     if not _is_complete_png_bytes(data):
         return 0
-    return _emit_imported(import_bytes(data, "截图", when))
+    return _emit_auto_import(data, when)
 
 
-def cmd_import(path, label):
+def _emit_auto_import(data, when):
+    path, recent_match = _import_bytes(data, "截图", when)
+    return 0 if recent_match else _emit_imported(path)
+
+
+def cmd_import(path, label, *, auto=False):
     path = Path(path)
     if is_owned(path):
         print(path.resolve())
@@ -543,7 +544,8 @@ def cmd_import(path, label):
         log(f"读不到稳定的文件 {path}")
         return 1
     when = datetime.fromtimestamp(path.stat().st_mtime)
-    return _emit_imported(import_bytes(path.read_bytes(), label, when))
+    data = path.read_bytes()
+    return _emit_auto_import(data, when) if auto else _emit_imported(import_bytes(data, label, when))
 
 
 def clip_types():
@@ -940,68 +942,6 @@ def load_settings():
         return {"_load_corrupted": True}
 
 
-def retention_days(settings):
-    days = settings.get("RetentionDays")
-    if days is None:
-        return 30
-    try:
-        return int(days)
-    except (TypeError, ValueError):
-        return 30
-
-
-def retention_label(settings):
-    days = retention_days(settings)
-    return {7: "7 天", 30: "30 天", 90: "90 天", 365: "1 年", 0: "永久"}.get(days, f"{days} 天")
-
-
-def _key_name(vk):
-    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
-        return chr(vk)
-    if 0x70 <= vk <= 0x87:
-        return "F" + str(vk - 0x6F)
-    return {
-        0x2C: "PrtSc", 0x0D: "Enter", 0x20: "Space", 0x09: "Tab", 0x1B: "Esc",
-        0x2E: "Delete", 0x08: "Backspace", 0x25: "Left", 0x26: "Up", 0x27: "Right", 0x28: "Down",
-    }.get(vk, "VK" + format(vk, "X"))
-
-
-DEFAULT_CAPTURE_LABEL = "Ctrl+Shift+A"
-
-
-def capture_label(settings):
-    """空状态那行字。没设过或设了不能注册的键时显示 Ctrl+Shift+A：同 Windows 默认，也是 install.sh 写进 Hyprland 的绑定。"""
-    try:
-        mods = int(settings.get("CaptureModifiers") or 0)
-        key = int(settings.get("CaptureKey") or 0)
-    except (TypeError, ValueError):
-        mods, key = 0, 0
-    modifiers = (0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5)
-    if key == 0 or key in modifiers or (key != 0x2C and mods == 0):
-        return DEFAULT_CAPTURE_LABEL
-    parts = []
-    if mods & 0x0002:
-        parts.append("Ctrl")
-    if mods & 0x0001:
-        parts.append("Alt")
-    if mods & 0x0004:
-        parts.append("Shift")
-    if mods & 0x0008:
-        parts.append("Win")
-    parts.append(_key_name(key))
-    return "+".join(parts)
-
-
-def _stamp_of(name):
-    match = NAME_PATTERN.match(name)
-    if not match:
-        return None
-    try:
-        return datetime.strptime(match.group(2) + match.group(3), "%Y%m%d%H%M%S"), match.group(1)
-    except ValueError:
-        return None
-
-
 def cmd_scan():
     root = library_root()
     settings = load_settings()
@@ -1174,64 +1114,15 @@ def cmd_reveal(path):
 
 
 # 内置主题和 Windows 版共用一份：仓库根目录 shared/themes。只拷了 linux/ 目录的安装退回 linux/themes。
-_HERE = Path(__file__).resolve().parent
 BUILTIN_THEMES = next((d for d in (_HERE.parent / "shared" / "themes", _HERE / "themes") if d.is_dir()),
                       _HERE.parent / "shared" / "themes")
-THEME_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-# 缺字段时补这套。和 shared/themes/polaroid-blue.json 一致；那个文件读不了才用到这里。
-THEME_FALLBACK = {
-    "name": "主题蓝绳 + 拍立得",
-    "accent": "#3D6FE0",
-    "rope": {
-        "color": "accent-strong", "width": 3, "shadowColor": "rgba(20,30,60,0.20)",
-        "shadowWidth": 4, "shadowOffset": 2, "texture": "none",
-    },
-    "ends": {
-        "style": "pin", "inset": 40, "pinColor": "#FFFFFF",
-        "pinRing": "rgba(30,40,70,0.20)", "dotColor": "accent-strong",
-        "radius": 8, "dotRadius": 3.5,
-    },
-    "clip": {
-        "color": "accent-strong", "width": 12, "height": 22, "radius": 3,
-        "highlight": "rgba(255,255,255,0.55)", "highlightWidth": 2, "highlightHeight": 16,
-        "highlightRadius": 1, "highlightShift": -2.5, "above": 10, "below": 12,
-        "border": "", "shadow": True,
-    },
-    "frame": {
-        "paper": "#FFFFFF", "padLeft": 7, "padTop": 7, "padRight": 7, "padBottom": 22,
-        "radius": 4, "photoRadius": 2,
-    },
-    "hint": {"bg": "#FFFFFF", "fg": "#2E3440", "border": "rgba(30,40,70,0.20)"},
-    "gallery": {"bg": "#F6F1E7"},
-}
-_COLOR_TOKEN = ("accent", "accent-strong")
-_COLOR = re.compile(
-    r"^(#[0-9A-Fa-f]{6}|#[0-9A-Fa-f]{8}|rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*(?:,\s*[0-9.]+\s*)?\))$"
-)
-
-
 def read_settings_obj():
-    """给会写回的命令用。文件坏了就抛错，免得用空对象把原文件盖掉。"""
-    try:
-        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        if SETTINGS_FILE.is_symlink():
-            raise
-        return {}
-    except json.JSONDecodeError as e:
-        log(f"settings.json 解析失败：{e}")
-        raise
-    if not isinstance(data, dict):
-        log("settings.json 不是对象，拒绝写入")
-        raise ValueError("settings.json 不是对象")
-    return data
+    return _settings.read_settings_obj(SETTINGS_FILE, log)
 
 
 def save_settings(data):
     DATA.mkdir(parents=True, exist_ok=True)
-    tmp = SETTINGS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(SETTINGS_FILE)
+    _settings.save_settings(SETTINGS_FILE, data)
 
 
 def set_setting(key, value):
@@ -1256,97 +1147,8 @@ def _theme_template():
     return THEME_FALLBACK
 
 
-def _color(value, default, allow_empty=False):
-    if isinstance(value, str) and value.strip() in _COLOR_TOKEN:
-        return value.strip()
-    if isinstance(value, str) and value.strip() == "" and allow_empty:
-        return ""
-    if isinstance(value, str) and _COLOR.match(value.strip()):
-        return value.strip()
-    return default
-
-
-def _num(value, default):
-    try:
-        n = float(value)
-    except (TypeError, ValueError):
-        return float(default)
-    if n != n:
-        return float(default)
-    return n
-
-
 def normalize_theme(data, template=None):
-    base = template if template is not None else _theme_template()
-    src = data if isinstance(data, dict) else {}
-    rope = src.get("rope") if isinstance(src.get("rope"), dict) else {}
-    ends = src.get("ends") if isinstance(src.get("ends"), dict) else {}
-    clip = src.get("clip") if isinstance(src.get("clip"), dict) else {}
-    frame = src.get("frame") if isinstance(src.get("frame"), dict) else {}
-    hint = src.get("hint") if isinstance(src.get("hint"), dict) else {}
-    gallery = src.get("gallery") if isinstance(src.get("gallery"), dict) else {}
-    br, be, bc, bf, bh = (base[k] for k in ("rope", "ends", "clip", "frame", "hint"))
-    bg = base.get("gallery") if isinstance(base.get("gallery"), dict) else {}
-    name = src.get("name")
-    if not isinstance(name, str) or not name.strip():
-        name = base.get("name") or "主题蓝绳 + 拍立得"
-    accent = _color(src.get("accent"), base.get("accent") or "#3D6FE0")
-    style = ends.get("style") if ends.get("style") in ("pin", "knot", "none") else be["style"]
-    texture = rope.get("texture") if rope.get("texture") in ("none", "twist") else br["texture"]
-    shadow = clip.get("shadow") if isinstance(clip.get("shadow"), bool) else bool(bc["shadow"])
-    return {
-        "name": name.strip(),
-        "accent": accent,
-        "rope": {
-            "color": _color(rope.get("color"), br["color"]),
-            "width": _num(rope.get("width"), br["width"]),
-            "shadowColor": _color(rope.get("shadowColor"), br["shadowColor"]),
-            "shadowWidth": _num(rope.get("shadowWidth"), br["shadowWidth"]),
-            "shadowOffset": _num(rope.get("shadowOffset"), br["shadowOffset"]),
-            "texture": texture,
-        },
-        "ends": {
-            "style": style,
-            "inset": _num(ends.get("inset"), be["inset"]),
-            "pinColor": _color(ends.get("pinColor"), be["pinColor"]),
-            "pinRing": _color(ends.get("pinRing"), be["pinRing"]),
-            "dotColor": _color(ends.get("dotColor"), be["dotColor"]),
-            "radius": _num(ends.get("radius"), be["radius"]),
-            "dotRadius": _num(ends.get("dotRadius"), be["dotRadius"]),
-        },
-        "clip": {
-            "color": _color(clip.get("color"), bc["color"]),
-            "width": _num(clip.get("width"), bc["width"]),
-            "height": _num(clip.get("height"), bc["height"]),
-            "radius": _num(clip.get("radius"), bc["radius"]),
-            "highlight": _color(clip.get("highlight"), bc["highlight"], allow_empty=True),
-            "highlightWidth": _num(clip.get("highlightWidth"), bc["highlightWidth"]),
-            "highlightHeight": _num(clip.get("highlightHeight"), bc["highlightHeight"]),
-            "highlightRadius": _num(clip.get("highlightRadius"), bc["highlightRadius"]),
-            "highlightShift": _num(clip.get("highlightShift"), bc["highlightShift"]),
-            "above": _num(clip.get("above"), bc["above"]),
-            "below": _num(clip.get("below"), bc["below"]),
-            "border": _color(clip.get("border"), bc["border"], allow_empty=True),
-            "shadow": shadow,
-        },
-        "frame": {
-            "paper": _color(frame.get("paper"), bf["paper"]),
-            "padLeft": _num(frame.get("padLeft"), bf["padLeft"]),
-            "padTop": _num(frame.get("padTop"), bf["padTop"]),
-            "padRight": _num(frame.get("padRight"), bf["padRight"]),
-            "padBottom": _num(frame.get("padBottom"), bf["padBottom"]),
-            "radius": _num(frame.get("radius"), bf["radius"]),
-            "photoRadius": _num(frame.get("photoRadius"), bf["photoRadius"]),
-        },
-        "hint": {
-            "bg": _color(hint.get("bg"), bh["bg"]),
-            "fg": _color(hint.get("fg"), bh["fg"]),
-            "border": _color(hint.get("border"), bh["border"], allow_empty=True),
-        },
-        "gallery": {
-            "bg": _color(gallery.get("bg"), bg.get("bg") or "#F6F1E7"),
-        },
-    }
+    return _normalize_theme(data, _theme_template() if template is None else template)
 
 
 def theme_file(tid):
@@ -1362,6 +1164,10 @@ def theme_file(tid):
 
 
 def load_theme(tid):
+    if tid == "omarchy":
+        spec = normalize_theme({"name": "跟随 Omarchy"})
+        spec["id"] = tid
+        return spec
     path = theme_file(tid)
     if path is None:
         return None
@@ -1392,6 +1198,8 @@ def current_theme_id():
         data = read_settings_obj()
     except Exception:
         return "polaroid-blue"
+    if "Theme" not in data and os.environ.get("OMARCHY_PATH", "").strip():
+        return "omarchy"
     tid = data.get("Theme") or "polaroid-blue"
     if not isinstance(tid, str) or not THEME_ID.match(tid):
         return "polaroid-blue"
@@ -1405,6 +1213,8 @@ def list_themes():
         if theme_file(tid):
             ids.append(tid)
             seen.add(tid)
+    ids.append("omarchy")
+    seen.add("omarchy")
     if BUILTIN_THEMES.is_dir():
         for path in sorted(BUILTIN_THEMES.glob("*.json")):
             if path.stem not in seen and THEME_ID.match(path.stem):
@@ -1426,6 +1236,7 @@ def list_themes():
 def emit_theme(spec):
     json.dump(spec, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
+    sys.stdout.flush()
 
 
 def cmd_theme_current():
@@ -1438,9 +1249,12 @@ def cmd_theme_current():
     return 0
 
 
-def cmd_theme_list():
-    for tid, name in list_themes():
-        print(f"{tid} {name}")
+def cmd_theme_list(*, as_json=False):
+    if as_json:
+        emit_theme([{"id": tid, "name": name} for tid, name in list_themes()])
+    else:
+        for tid, name in list_themes():
+            print(f"{tid} {name}")
     return 0
 
 
@@ -1467,14 +1281,6 @@ def cmd_theme_next():
 
 
 # ---- 设置窗口（同 Windows SettingsWindow.cs）----
-
-RETENTION_OPTIONS = ((7, "7 天"), (30, "30 天"), (90, "90 天"), (365, "1 年"), (0, "永久"))
-COLLECT_OPTIONS = (
-    ("all", "截图和复制的图片"),
-    ("screenshots", "只要截图"),
-    ("own", "只要系图自己截的图"),
-)
-
 
 def cmd_settings_get():
     """设置窗口打开时读一次：当前值、可选项、图库占用和张数。"""
@@ -1996,7 +1802,7 @@ def cmd_capture():
     try:
         data, geom = (capture_spectacle(), "") if use_spectacle else capture_grim()
     except OSError as e:
-        print(str(e), file=sys.stderr)
+        print(str(e) + "。可用系统截图键继续收图", file=sys.stderr)
         return 1
     if not data:
         return 0
@@ -2125,10 +1931,18 @@ def main(argv):
             return cmd_sweep(args)
         if cmd == "reveal":
             return cmd_reveal(args[0])
+        if cmd == "omarchy-palette":
+            palette = omarchy_palette.read_palette(HOME)
+            if palette is None:
+                return 1
+            emit_theme(palette)
+            return 0
+        if cmd == "watch-omarchy":
+            return omarchy_palette.watch(HOME, emit_theme)
         if cmd == "theme-current":
             return cmd_theme_current()
         if cmd == "theme-list":
-            return cmd_theme_list()
+            return cmd_theme_list(as_json="--json" in args)
         if cmd == "theme-set":
             return cmd_theme_set(args[0] if args else "")
         if cmd == "theme-next":
