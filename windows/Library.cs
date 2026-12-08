@@ -11,6 +11,7 @@ namespace Clothesline;
 internal enum LibrarySource
 {
     Capture,
+    Screenshot,
     Clipboard,
     Drop,
     File,
@@ -37,6 +38,7 @@ internal static class Library
     private static readonly object Gate = new();
     private static readonly Dictionary<string, string> HashToPath = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, string> PathToHash = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly RecentShotImports RecentShots = new();
     private static bool _scanned;
     private static FileSystemWatcher? _watch;
     private static DispatcherTimer? _debounce;
@@ -74,38 +76,60 @@ internal static class Library
 
     public static string ImportBytes(byte[] png, LibrarySource source, DateTime? when = null)
     {
+        var digest = source is LibrarySource.Screenshot or LibrarySource.Clipboard
+            ? PixelDigest(Decode(png))
+            : null;
+        return ImportPng(png, source, when, digest);
+    }
+
+    private static string ImportPng(byte[] png, LibrarySource source, DateTime? when, string? digest)
+    {
         if (RecoveryRequired) throw new IOException("请重启系图以恢复图库迁移");
         EnsureScan();
         var hash = Hash(png);
+        var clipboard = source == LibrarySource.Clipboard;
+        string path;
         lock (Gate)
         {
-            if (HashToPath.TryGetValue(hash, out var existing) && IsOwned(existing))
+            var now = Environment.TickCount64;
+            if (digest != null && RecentShots.Find(digest, clipboard, now) is { } recent
+                && MatchesBytes(recent.Path, recent.ByteHash))
             {
-                try
-                {
-                    var fingerprint = LibraryMigration.Fingerprint.Read(existing);
-                    if (fingerprint.Length == png.LongLength && fingerprint.Sha256 == hash)
-                    {
-                        Log.Info("图库已有相同内容，复用 " + existing);
-                        return existing;
-                    }
-                }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
+                Log.Info("复用另一收集来源的同像素截图 " + recent.Path);
+                return recent.Path;
             }
+            if (HashToPath.TryGetValue(hash, out var existing) && MatchesBytes(existing, hash))
+            {
+                if (digest != null) RecentShots.Remember(digest, clipboard, existing, hash, now);
+                Log.Info("图库已有相同内容，复用 " + existing);
+                return existing;
+            }
+
+            var time = when ?? DateTime.Now;
+            path = UniquePath(MonthDir(time), source, time);
+            var directory = Path.GetDirectoryName(path)!;
+            LibraryPaths.RequireDirectPath(directory);
+            Directory.CreateDirectory(directory);
+            LibraryPaths.RequireDirectPath(directory);
+            AtomicFile.Write(path, file => file.Write(png), overwrite: false);
+            Remember(hash, path);
+            if (digest != null) RecentShots.Remember(digest, clipboard, path, hash, now);
         }
-        var time = when ?? DateTime.Now;
-        var path = UniquePath(MonthDir(time), source, time);
-        var directory = Path.GetDirectoryName(path)!;
-        LibraryPaths.RequireDirectPath(directory);
-        Directory.CreateDirectory(directory);
-        LibraryPaths.RequireDirectPath(directory);
-        AtomicFile.Write(path, file => file.Write(png), overwrite: false);
-        Remember(hash, path);
         Log.Info("写入图库 " + path);
         RaiseChanged();
         return path;
     }
+
+    private static bool MatchesBytes(string path, string hash)
+    {
+        if (!IsOwned(path)) return false;
+        try { return LibraryMigration.Fingerprint.Read(path).Sha256 == hash; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    internal static string ImportShot(byte[] bytes, LibrarySource source, DateTime when, string digest) =>
+        ImportPng(LooksPng(bytes) ? bytes : EncodePng(Decode(bytes)), source, when, digest);
 
     public static string ImportFile(string file, LibrarySource source)
     {
@@ -299,7 +323,7 @@ internal static class Library
 
     public static string Label(LibrarySource source) => source switch
     {
-        LibrarySource.Capture => "截图",
+        LibrarySource.Capture or LibrarySource.Screenshot => "截图",
         LibrarySource.Clipboard => "剪贴板",
         LibrarySource.Drop => "拖入",
         LibrarySource.File => "文件",
@@ -563,23 +587,42 @@ internal static class Library
     private static bool LooksPng(byte[] bytes) =>
         bytes.Length > 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47;
 
+    internal static BitmapSource Decode(byte[] bytes)
+    {
+        using var stream = new MemoryStream(bytes, writable: false);
+        var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad);
+        if (decoder.Frames.Count == 0) throw new InvalidDataException("不是图片");
+        return decoder.Frames[0];
+    }
+
+    private static BitmapSource Normalize(BitmapSource source) => source.Format == PixelFormats.Bgra32
+        ? source
+        : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+
+    internal static string PixelDigest(BitmapSource source)
+    {
+        var normalized = Normalize(source);
+        var stride = checked(normalized.PixelWidth * 4);
+        var pixels = new byte[checked(stride * normalized.PixelHeight)];
+        normalized.CopyPixels(pixels, stride, 0);
+        // Standardize invisible color channels across PNG and clipboard encoders.
+        for (var i = 0; i < pixels.Length; i += 4)
+            if (pixels[i + 3] == 0) pixels.AsSpan(i, 3).Clear();
+        return RecentShotImports.PixelDigest(normalized.PixelWidth, normalized.PixelHeight, pixels);
+    }
+
+    internal static byte[] EncodePng(BitmapSource source)
+    {
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(Normalize(source)));
+        using var output = new MemoryStream();
+        encoder.Save(output);
+        return output.ToArray();
+    }
+
     private static byte[]? ToPng(byte[] bytes)
     {
-        try
-        {
-            using var stream = new MemoryStream(bytes);
-            var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad);
-            if (decoder.Frames.Count == 0) return null;
-            var frame = decoder.Frames[0];
-            BitmapSource source = frame;
-            if (source.Format != PixelFormats.Bgra32 && source.Format != PixelFormats.Pbgra32 && source.Format != PixelFormats.Bgr32)
-                source = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(source));
-            using var output = new MemoryStream();
-            encoder.Save(output);
-            return output.ToArray();
-        }
+        try { return EncodePng(Decode(bytes)); }
         catch { return null; }
     }
 

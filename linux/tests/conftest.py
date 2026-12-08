@@ -41,6 +41,7 @@ def helper(tmp_path, monkeypatch):
     monkeypatch.setattr(h, "pictures_dir", lambda: pictures)
     monkeypatch.setattr(h, "_xdg_screenshots_dir", lambda: None)
     monkeypatch.delenv("XITU_SCREENSHOT_DIR", raising=False)
+    monkeypatch.delenv("OMARCHY_PATH", raising=False)
     monkeypatch.delenv("OMASNAP_SCREENSHOT_DIR", raising=False)
     monkeypatch.delenv("OMARCHY_SCREENSHOT_DIR", raising=False)
     monkeypatch.delenv("XITU_DATA_DIR", raising=False)

@@ -434,12 +434,6 @@ internal sealed class SettingsWindow : Window
             HotKey.ToggleId => AppSettings.Current.ToggleLine,
             _ => AppSettings.Current.Gallery,
         };
-        if (chord.Equals(previous) && chord.IsBindable)
-        {
-            box.Text = previous.Format();
-            error.Visibility = Visibility.Collapsed;
-            return;
-        }
         if (!_hotkey.TryReplace(id, chord, action, name))
         {
             box.Text = previous.IsBindable ? previous.Format() : "未设置";
@@ -448,6 +442,12 @@ internal sealed class SettingsWindow : Window
             error.Opacity = 0;
             Motion.Fade(error, 1, 120);
             if (box.RenderTransform is TranslateTransform shake) Motion.ShakeX(shake);
+            return;
+        }
+        if (chord.Equals(previous))
+        {
+            box.Text = chord.Format();
+            error.Visibility = Visibility.Collapsed;
             return;
         }
         void SetChord(HotkeyChord value)

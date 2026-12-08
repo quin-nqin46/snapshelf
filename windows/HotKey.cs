@@ -45,19 +45,21 @@ internal sealed class HotKey : IDisposable
         }
 
         _slots.TryGetValue(id, out var previous);
-        if (previous != null) NativeMethods.UnregisterHotKey(_source.Handle, id);
-
-        if (!Register(id, chord))
+        var result = HotkeyRegistration.Replace(chord, previous?.Chord, candidate =>
         {
+            if (Register(id, candidate)) return true;
             var error = Marshal.GetLastWin32Error();
-            if (previous != null && !Register(id, previous.Chord))
-                Log.Error("原热键也登记不回去 " + name);
-            Log.Error($"RegisterHotKey 失败 {name} {chord.Format()}，错误码 {error}");
+            Log.Error($"RegisterHotKey 失败 {name} {candidate.Format()}，错误码 {error}");
+            return false;
+        }, () => NativeMethods.UnregisterHotKey(_source.Handle, id));
+        if (!result.Applied)
+        {
+            if (!result.Registered.HasValue) _slots.Remove(id);
             return false;
         }
 
-        _slots[id] = new Slot(chord, action, name);
-        Log.Info($"已注册热键 {name} {chord.Format()}");
+        _slots[id] = new Slot(chord, action);
+        if (previous?.Chord != chord) Log.Info($"已注册热键 {name} {chord.Format()}");
         return true;
     }
 
@@ -86,5 +88,5 @@ internal sealed class HotKey : IDisposable
         return IntPtr.Zero;
     }
 
-    private sealed record Slot(HotkeyChord Chord, Action Action, string Name);
+    private sealed record Slot(HotkeyChord Chord, Action Action);
 }

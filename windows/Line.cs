@@ -60,12 +60,13 @@ internal sealed class Line
     /// 飞行动画结束，卡片可以出现。
     public event Action<Guid>? Landed;
 
-    private bool _restoring;
+    private readonly List<(string Path, int Index)> _unavailable = new();
+    private bool _stateDirty;
     private bool _stateLoadFailed;
 
     public IReadOnlyList<Pegged> Items => _items;
 
-    public int MaxItems { get; set; } = 8;
+    public int MaxItems { get; set; } = LineCapacity.MaxItemsCap;
 
     public int Count => _items.Count;
 
@@ -86,34 +87,50 @@ internal sealed class Line
             return;
         }
 
-        _restoring = true;
-        var kept = 0;
-        try
+        var restored = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        _items.AddRange(LineCapacity.Restore<Pegged>(paths, MaxItems, (path, index) =>
         {
-            foreach (var path in paths)
+            try
             {
-                if (!File.Exists(path))
+                var full = Path.GetFullPath(path);
+                var lib = AppSettings.Current.LoadCorrupted ? full : Library.Ensure(full);
+                if (restored.Contains(lib)) return null;
+                if (TryLoadThumb(lib, out var thumb, out var w, out var h) && thumb != null)
                 {
-                    Log.Info("恢复时文件已不在，跳过 " + path);
-                    continue;
+                    restored.Add(lib);
+                    return new Pegged(lib, thumb, w, h);
                 }
-                string lib;
-                try { lib = AppSettings.Current.LoadCorrupted ? path : Library.Ensure(path); }
-                catch (Exception ex)
-                {
-                    Log.Error("恢复时无法进图库: " + ex.Message);
-                    continue;
-                }
-                if (Hang(lib, quiet: true)) kept++;
             }
-        }
-        finally { _restoring = false; }
-        Save();
-        Log.Info($"从 state.json 恢复 {kept} 张");
+            catch (Exception ex)
+            {
+                Log.Info("恢复时无法读取 " + path + ": " + ex.Message);
+            }
+            _unavailable.Add((path, index));
+            return null;
+        }));
+        _unavailable.Reverse();
+        Changed?.Invoke(this, EventArgs.Empty);
+        Log.Info($"从 state.json 恢复 {_items.Count} 张");
     }
 
-    public bool Save() => !_restoring && !_stateLoadFailed && !AppSettings.Current.LoadCorrupted
-        && !Library.RecoveryRequired && StateStore.Save(_items.Select(i => i.Path));
+    public bool Save()
+    {
+        if (!_stateDirty) return true;
+        if (_stateLoadFailed || AppSettings.Current.LoadCorrupted || Library.RecoveryRequired)
+            return false;
+        var paths = _items.Select(i => i.Path).ToList();
+        foreach (var (path, index) in _unavailable)
+            paths.Insert(Math.Min(index, paths.Count), path);
+        if (!StateStore.Save(paths.Distinct(StringComparer.OrdinalIgnoreCase))) return false;
+        _stateDirty = false;
+        return true;
+    }
+
+    private void SaveChange()
+    {
+        _stateDirty = true;
+        Save();
+    }
 
     public bool Hang(string path, bool quiet = false) => TryHang(path, quiet, flying: false) != null;
 
@@ -138,6 +155,7 @@ internal sealed class Line
             return null;
 
         var item = new Pegged(full, thumb, w, h, flying);
+        _unavailable.RemoveAll(p => string.Equals(p.Path, full, StringComparison.OrdinalIgnoreCase));
         _items.Add(item);
         while (_items.Count > MaxItems)
         {
@@ -146,7 +164,7 @@ internal sealed class Line
             Log.Info("超出容量，取下最老的 " + oldest.Path);
         }
 
-        Save();
+        SaveChange();
         Changed?.Invoke(this, EventArgs.Empty);
         if (!quiet) Log.Info("挂上 " + full);
         return _items.Contains(item) ? item.Id : null;
@@ -162,9 +180,10 @@ internal sealed class Line
 
     public void Clear()
     {
-        if (_items.Count == 0) return;
+        if (_items.Count == 0 && _unavailable.Count == 0) return;
+        _unavailable.Clear();
         foreach (var item in _items.ToList()) TakeOff(item);
-        Save();
+        SaveChange();
         Changed?.Invoke(this, EventArgs.Empty);
         Log.Info("清空绳子");
     }
@@ -175,7 +194,7 @@ internal sealed class Line
         var item = _items.FirstOrDefault(i => i.Id == id);
         if (item == null) return;
         TakeOff(item);
-        Save();
+        SaveChange();
         Changed?.Invoke(this, EventArgs.Empty);
         Log.Info("取下 " + item.Path);
     }
@@ -187,6 +206,8 @@ internal sealed class Line
     {
         var item = _items.FirstOrDefault(i => string.Equals(i.Path, path, StringComparison.OrdinalIgnoreCase));
         if (item != null) Remove(item.Id);
+        else if (_unavailable.RemoveAll(p => string.Equals(p.Path, path, StringComparison.OrdinalIgnoreCase)) > 0)
+            SaveChange();
     }
 
     public void NotifyCopied(Guid id) => Copied?.Invoke(id);
@@ -201,7 +222,7 @@ internal sealed class Line
         if (from == index) return;
         _items.RemoveAt(from);
         _items.Insert(index, item);
-        Save();
+        SaveChange();
         Changed?.Invoke(this, EventArgs.Empty);
         Log.Info($"换位置 {from} → {index} {item.Path}");
     }
@@ -211,9 +232,22 @@ internal sealed class Line
     {
         if (string.Equals(oldPath, newPath, StringComparison.OrdinalIgnoreCase)) return;
         var item = _items.FirstOrDefault(i => string.Equals(i.Path, oldPath, StringComparison.OrdinalIgnoreCase));
-        if (item == null) return;
+        var changes = false;
+        for (var i = 0; i < _unavailable.Count; i++)
+        {
+            var (path, index) = _unavailable[i];
+            if (!string.Equals(path, oldPath, StringComparison.OrdinalIgnoreCase)) continue;
+            _unavailable[i] = (newPath, index);
+            changes = true;
+        }
+        if (item == null)
+        {
+            if (changes) SaveChange();
+            return;
+        }
+        GrabSession.StopWatching(oldPath);
         item.SetPath(newPath);
-        Save();
+        SaveChange();
         Relocated?.Invoke(item);
         Changed?.Invoke(this, EventArgs.Empty);
         Log.Info("绳上路径改为 " + newPath);
@@ -222,9 +256,15 @@ internal sealed class Line
     /// 迁移已经提交整份状态，这里只更新内存和视图。
     public void ApplyPathMapping(IReadOnlyDictionary<string, string> paths)
     {
+        for (var i = 0; i < _unavailable.Count; i++)
+        {
+            var (path, index) = _unavailable[i];
+            if (paths.TryGetValue(path, out var moved)) _unavailable[i] = (moved, index);
+        }
         foreach (var item in _items)
         {
             if (!paths.TryGetValue(item.Path, out var target)) continue;
+            GrabSession.StopWatching(item.Path);
             item.SetPath(target);
             Relocated?.Invoke(item);
         }
@@ -234,19 +274,28 @@ internal sealed class Line
     /// 文件被删或移走时从绳上拿掉，并播放下落。
     public void Prune()
     {
-        var gone = _items.Where(i => !File.Exists(i.Path)).ToList();
+        var gone = _items.Where(i => ConfirmedMissing(i.Path)).ToList();
         if (gone.Count == 0) return;
         foreach (var item in gone)
         {
             TakeOff(item);
             Log.Info("文件不见了，取下 " + item.Path);
         }
-        Save();
+        SaveChange();
         Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    private static bool ConfirmedMissing(string path)
+    {
+        try { return File.GetAttributes(path).HasFlag(FileAttributes.Directory); }
+        catch (FileNotFoundException) { return Directory.Exists(Path.GetDirectoryName(path)); }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
     }
 
     private void TakeOff(Pegged item)
     {
+        GrabSession.StopWatching(item.Path);
         _items.Remove(item);
         Removing?.Invoke(item);
     }

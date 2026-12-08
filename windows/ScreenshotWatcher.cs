@@ -1,7 +1,6 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Interop;
-using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -16,7 +15,7 @@ internal sealed class ScreenshotWatcher : IDisposable
 
     private static readonly TimeSpan ReadInterval = TimeSpan.FromMilliseconds(150);
     private static readonly TimeSpan ReadDeadline = TimeSpan.FromSeconds(3);
-    private static readonly TimeSpan DedupWindow = TimeSpan.FromMilliseconds(1500);
+    private static readonly TimeSpan ClipboardGrace = TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan FolderPoll = TimeSpan.FromSeconds(2);
     private static readonly uint HtmlFormat = NativeMethods.RegisterClipboardFormat("HTML Format");
     private static readonly uint RtfFormat = NativeMethods.RegisterClipboardFormat("Rich Text Format");
@@ -24,9 +23,10 @@ internal sealed class ScreenshotWatcher : IDisposable
     private readonly Line _line;
     private readonly Action _peek;
     private readonly Dispatcher _dispatcher;
-    private readonly HashSet<string> _seen = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FileStamp> _seen = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _inflight = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, int> _lastLength = new(StringComparer.OrdinalIgnoreCase);
+    private DateTime _startedUtc;
+    private bool _hasFolderBaseline;
 
     private DispatcherTimer? _poll;
     private FileSystemWatcher? _watcher;
@@ -35,8 +35,7 @@ internal sealed class ScreenshotWatcher : IDisposable
     private bool _listeningClipboard;
     private bool _disposed;
 
-    private PendingClip? _pendingClip;
-    private RecentFolderShot? _recentFolder;
+    private readonly Dictionary<string, DispatcherTimer> _pendingClips = new(StringComparer.Ordinal);
 
     public ScreenshotWatcher(Line line, Action peek, Dispatcher dispatcher)
     {
@@ -47,6 +46,7 @@ internal sealed class ScreenshotWatcher : IDisposable
 
     public void Start()
     {
+        _startedUtc = DateTime.UtcNow;
         _folder = ResolveScreenshotFolder();
         var exists = Directory.Exists(_folder);
         Log.Info("截图文件夹 " + _folder + (exists ? "" : "（尚未创建，等待出现）"));
@@ -63,7 +63,8 @@ internal sealed class ScreenshotWatcher : IDisposable
         _disposed = true;
         _poll?.Stop();
         DetachFolderWatcher();
-        CancelPendingClip();
+        foreach (var pending in _pendingClips.Values) pending.Stop();
+        _pendingClips.Clear();
         if (_listeningClipboard && _clipboardWindow != null)
         {
             NativeMethods.RemoveClipboardFormatListener(_clipboardWindow.Handle);
@@ -115,11 +116,6 @@ internal sealed class ScreenshotWatcher : IDisposable
         if (_watcher != null || string.IsNullOrEmpty(_folder) || !Directory.Exists(_folder)) return;
         try
         {
-            foreach (var path in Directory.EnumerateFiles(_folder))
-            {
-                if (IsImageName(path)) _seen.Add(path);
-            }
-
             var watcher = new FileSystemWatcher(_folder)
             {
                 IncludeSubdirectories = false,
@@ -128,15 +124,33 @@ internal sealed class ScreenshotWatcher : IDisposable
             };
             watcher.Created += OnFolderEvent;
             watcher.Changed += OnFolderEvent;
+            watcher.Deleted += OnDeleted;
             watcher.Renamed += OnRenamed;
             watcher.Error += (_, e) =>
             {
                 Log.Error("截图文件夹监听中断: " + e.GetException().Message);
-                _dispatcher.BeginInvoke(DetachFolderWatcher);
+                _dispatcher.BeginInvoke(() =>
+                {
+                    if (ReferenceEquals(_watcher, watcher)) DetachFolderWatcher();
+                });
             };
-            watcher.EnableRaisingEvents = true;
             _watcher = watcher;
-            Log.Info("开始监听截图文件夹，已有 " + _seen.Count + " 张不重复挂");
+            if (!_hasFolderBaseline)
+            {
+                // Skip history on the first attach. Later attaches compare actual file versions.
+                foreach (var path in Directory.EnumerateFiles(_folder))
+                {
+                    if (IsImageName(path) && ReadStamp(path) is { } stamp
+                        && stamp.CreatedUtc < _startedUtc && stamp.ModifiedUtc < _startedUtc)
+                        _seen[path] = stamp;
+                }
+                _hasFolderBaseline = true;
+            }
+            watcher.EnableRaisingEvents = true;
+            var present = Directory.EnumerateFiles(_folder).Where(IsImageName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var path in _seen.Keys.Where(path => !present.Contains(path)).ToArray()) _seen.Remove(path);
+            foreach (var path in present) ConsiderFolderFile(path);
+            Log.Info("开始监听截图文件夹并补扫中断期间的新图");
         }
         catch (Exception ex)
         {
@@ -151,6 +165,7 @@ internal sealed class ScreenshotWatcher : IDisposable
         _watcher.EnableRaisingEvents = false;
         _watcher.Created -= OnFolderEvent;
         _watcher.Changed -= OnFolderEvent;
+        _watcher.Deleted -= OnDeleted;
         _watcher.Renamed -= OnRenamed;
         _watcher.Dispose();
         _watcher = null;
@@ -158,7 +173,14 @@ internal sealed class ScreenshotWatcher : IDisposable
 
     private void OnFolderEvent(object sender, FileSystemEventArgs e) => QueueFolderPath(e.FullPath);
 
-    private void OnRenamed(object sender, RenamedEventArgs e) => QueueFolderPath(e.FullPath);
+    private void OnDeleted(object sender, FileSystemEventArgs e) =>
+        _dispatcher.BeginInvoke(() => { _seen.Remove(e.FullPath); });
+
+    private void OnRenamed(object sender, RenamedEventArgs e)
+    {
+        _dispatcher.BeginInvoke(() => { _seen.Remove(e.OldFullPath); });
+        QueueFolderPath(e.FullPath);
+    }
 
     private void QueueFolderPath(string? path)
     {
@@ -176,113 +198,87 @@ internal sealed class ScreenshotWatcher : IDisposable
 
     private void ConsiderFolderFile(string path)
     {
-        if (_disposed || Library.RecoveryRequired || _seen.Contains(path) || _inflight.Contains(path)) return;
+        if (_disposed || Library.RecoveryRequired || _inflight.Contains(path)) return;
+        var stamp = ReadStamp(path);
+        if (stamp != null && _seen.GetValueOrDefault(path) == stamp) return;
         if (AppSettings.Current.Collect == CollectMode.Own)
         {
-            _seen.Add(path); // 只要系图自己截的：文件夹里的新图不收，以后改回来也不补挂这张
+            if (stamp != null) _seen[path] = stamp;
             return;
         }
         _inflight.Add(path);
-        _lastLength.Remove(path);
-        ScheduleRead(path, DateTime.UtcNow);
+        ScheduleRead(path, Environment.TickCount64, stamp);
     }
 
-    private void ScheduleRead(string path, DateTime startedUtc)
+    private void ScheduleRead(string path, long started, FileStamp? previous)
     {
-        var timer = new DispatcherTimer(ReadInterval, DispatcherPriority.Background, (_, _) => { }, _dispatcher);
-        EventHandler? tick = null;
-        tick = (_, _) =>
+        var timer = new DispatcherTimer { Interval = ReadInterval };
+        timer.Tick += (_, _) =>
         {
             timer.Stop();
-            timer.Tick -= tick;
-            TryReadFolderFile(path, startedUtc);
+            TryReadFolderFile(path, started, previous);
         };
-        timer.Tick += tick;
         timer.Start();
     }
 
-    private void TryReadFolderFile(string path, DateTime startedUtc)
+    private void TryReadFolderFile(string path, long started, FileStamp? previous)
     {
-        if (_disposed)
+        if (_disposed || Library.RecoveryRequired)
         {
             _inflight.Remove(path);
             return;
         }
 
-        if (!TryDecodeFile(path, out var width, out var height, out var length))
+        var stamp = ReadStamp(path);
+        if (stamp != null && stamp == previous)
         {
-            if (DateTime.UtcNow - startedUtc >= ReadDeadline)
+            try
             {
-                _inflight.Remove(path);
-                _lastLength.Remove(path);
-                Log.Error("3 秒内没有读完 " + path);
-                return;
+                if (_seen.GetValueOrDefault(path) == stamp)
+                {
+                    _inflight.Remove(path);
+                    return;
+                }
+                var bytes = File.ReadAllBytes(path);
+                if (bytes.LongLength == stamp.Length && ReadStamp(path) == stamp)
+                {
+                    if (AppSettings.Current.Collect != CollectMode.Own)
+                    {
+                        var digest = Library.PixelDigest(Library.Decode(bytes));
+                        var lib = Library.ImportShot(bytes, LibrarySource.Screenshot, stamp.ModifiedUtc.ToLocalTime(), digest);
+                        CancelPendingClip(digest);
+                        if (_line.Hang(lib)) _peek();
+                    }
+                    _seen[path] = stamp;
+                    _inflight.Remove(path);
+                    return;
+                }
             }
-            ScheduleRead(path, startedUtc);
-            return;
+            catch (Exception ex)
+            {
+                if (Environment.TickCount64 - started >= ReadDeadline.TotalMilliseconds)
+                    Log.Error("截图读取或入库失败: " + ex.Message);
+            }
         }
 
-        if (!_lastLength.TryGetValue(path, out var previous) || previous != length)
+        if (Environment.TickCount64 - started >= ReadDeadline.TotalMilliseconds)
         {
-            _lastLength[path] = length;
-            if (DateTime.UtcNow - startedUtc >= ReadDeadline)
-            {
-                _inflight.Remove(path);
-                _lastLength.Remove(path);
-                Log.Error("文件仍在写入 " + path);
-                return;
-            }
-            ScheduleRead(path, startedUtc);
+            _inflight.Remove(path);
+            Log.Error("3 秒内没有读完 " + path);
             return;
         }
-
-        _lastLength.Remove(path);
-        _inflight.Remove(path);
-        _seen.Add(path);
-        PreferFolderOverClipboard(width, height);
-        _recentFolder = new RecentFolderShot(width, height, DateTime.UtcNow);
-        HangAndPeek(path);
+        ScheduleRead(path, started, stamp);
     }
 
-    private static bool TryDecodeFile(string path, out int width, out int height, out int length)
+    private static FileStamp? ReadStamp(string path)
     {
-        width = 0;
-        height = 0;
-        length = 0;
         try
         {
-            var bytes = File.ReadAllBytes(path);
-            length = bytes.Length;
-            if (length == 0) return false;
-            using var stream = new MemoryStream(bytes, writable: false);
-            var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad);
-            if (decoder.Frames.Count == 0) return false;
-            var frame = decoder.Frames[0];
-            width = frame.PixelWidth;
-            height = frame.PixelHeight;
-            return width > 0 && height > 0;
+            var info = new FileInfo(path);
+            return info.Exists ? new FileStamp(info.CreationTimeUtc, info.LastWriteTimeUtc, info.Length) : null;
         }
-        catch (IOException)
-        {
-            return false;
-        }
-        catch (NotSupportedException)
-        {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
-    private void PreferFolderOverClipboard(int width, int height)
-    {
-        if (_pendingClip == null) return;
-        if (_pendingClip.Width != width || _pendingClip.Height != height) return;
-        if (DateTime.UtcNow - _pendingClip.ArrivedUtc > DedupWindow) return;
-        CancelPendingClip();
-        Log.Info($"1.5 秒内剪贴板有同尺寸图片 {width}x{height}，只挂文件夹这张");
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     private void ListenClipboard()
@@ -333,34 +329,35 @@ internal sealed class ScreenshotWatcher : IDisposable
         }
         if (image == null || image.PixelWidth <= 0 || image.PixelHeight <= 0) return;
 
-        var width = image.PixelWidth;
-        var height = image.PixelHeight;
-        if (MatchesRecentFolder(width, height))
-        {
-            Log.Info($"1.5 秒内文件夹已有同尺寸图片 {width}x{height}，跳过剪贴板");
-            return;
-        }
-
-        byte[] png;
         try
         {
-            png = EncodePng(image);
+            var digest = Library.PixelDigest(image);
+            if (_pendingClips.ContainsKey(digest)) return;
+
+            var png = Library.EncodePng(image);
+            var arrival = DateTime.Now;
+            var timer = new DispatcherTimer { Interval = ClipboardGrace };
+            timer.Tick += (_, _) =>
+            {
+                CancelPendingClip(digest);
+                if (_disposed || AppSettings.Current.Collect == CollectMode.Own) return;
+                try
+                {
+                    var path = Library.ImportShot(png, LibrarySource.Clipboard, arrival, digest);
+                    if (_line.Hang(path)) _peek();
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("写入图库失败: " + ex.Message);
+                }
+            };
+            _pendingClips.Add(digest, timer);
+            timer.Start();
         }
         catch (Exception ex)
         {
-            Log.Error("剪贴板图片转 png 失败: " + ex.Message);
-            return;
+            Log.Error("读取剪贴板像素或编码失败: " + ex.Message);
         }
-
-        if (_pendingClip != null && _pendingClip.Width == width && _pendingClip.Height == height)
-            return;
-
-        CancelPendingClip();
-        var pending = new PendingClip(png, width, height, DateTime.UtcNow);
-        pending.Timer = new DispatcherTimer(DedupWindow, DispatcherPriority.Background, (_, _) => CommitPendingClip(), _dispatcher);
-        pending.Timer.Start();
-        _pendingClip = pending;
-        Log.Info($"剪贴板位图 {width}x{height}，推迟 {DedupWindow.TotalSeconds:0.0} 秒再落盘");
     }
 
     /// 判断规则在 ClipboardRule（纯逻辑，有单测）；这里只取剪贴板上有哪些格式。
@@ -396,82 +393,10 @@ internal sealed class ScreenshotWatcher : IDisposable
         }
     }
 
-    private bool MatchesRecentFolder(int width, int height)
+    private void CancelPendingClip(string digest)
     {
-        if (_recentFolder == null) return false;
-        if (DateTime.UtcNow - _recentFolder.ArrivedUtc > DedupWindow) return false;
-        return _recentFolder.Width == width && _recentFolder.Height == height;
+        if (_pendingClips.Remove(digest, out var timer)) timer.Stop();
     }
 
-    private void CommitPendingClip()
-    {
-        var pending = _pendingClip;
-        _pendingClip = null;
-        if (pending == null || _disposed) return;
-        pending.Timer?.Stop();
-        try
-        {
-            var path = Library.ImportBytes(pending.Png, LibrarySource.Clipboard);
-            HangAndPeek(path);
-        }
-        catch (Exception ex)
-        {
-            Log.Error("写入图库失败: " + ex.Message);
-        }
-    }
-
-    private void CancelPendingClip()
-    {
-        if (_pendingClip == null) return;
-        _pendingClip.Timer?.Stop();
-        _pendingClip = null;
-    }
-
-    private void HangAndPeek(string path)
-    {
-        try
-        {
-            var lib = Library.ImportFile(path, LibrarySource.File);
-            if (_line.Hang(lib)) _peek();
-        }
-        catch (Exception ex)
-        {
-            Log.Error("挂图失败: " + ex.Message);
-        }
-    }
-
-    private static byte[] EncodePng(BitmapSource source)
-    {
-        BitmapSource normalized = source;
-        if (source.Format != PixelFormats.Bgra32 && source.Format != PixelFormats.Pbgra32 && source.Format != PixelFormats.Bgr32)
-        {
-            var converted = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
-            converted.Freeze();
-            normalized = converted;
-        }
-        var encoder = new PngBitmapEncoder();
-        encoder.Frames.Add(BitmapFrame.Create(normalized));
-        using var stream = new MemoryStream();
-        encoder.Save(stream);
-        return stream.ToArray();
-    }
-
-    private sealed class PendingClip
-    {
-        public PendingClip(byte[] png, int width, int height, DateTime arrivedUtc)
-        {
-            Png = png;
-            Width = width;
-            Height = height;
-            ArrivedUtc = arrivedUtc;
-        }
-
-        public byte[] Png { get; }
-        public int Width { get; }
-        public int Height { get; }
-        public DateTime ArrivedUtc { get; }
-        public DispatcherTimer? Timer { get; set; }
-    }
-
-    private sealed record RecentFolderShot(int Width, int Height, DateTime ArrivedUtc);
+    private sealed record FileStamp(DateTime CreatedUtc, DateTime ModifiedUtc, long Length);
 }

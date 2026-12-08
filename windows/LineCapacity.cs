@@ -14,6 +14,18 @@ internal static class LineCapacity
         return Math.Clamp(n, MinItems, MaxItemsCap);
     }
 
+    public static IReadOnlyList<T> Restore<T>(IEnumerable<string> paths, int capacity, Func<string, int, T?> load)
+        where T : class
+    {
+        // Read from newest to oldest so a missing file can be replaced by an older available one.
+        var newestFirst = new List<T>();
+        foreach (var (path, index) in paths.Select((path, index) => (path, index)).Reverse())
+        {
+            if (load(path, index) is { } item) newestFirst.Add(item);
+        }
+        return newestFirst.Take(capacity).Reverse().ToArray();
+    }
+
     /// 每块屏的绳子都挂同一串，按最窄那块算，免得窄屏两头挂出屏幕。没有屏时按上限。
     public static int ForScreens(IEnumerable<double> widthsDip)
     {

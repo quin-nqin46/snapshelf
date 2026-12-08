@@ -311,7 +311,9 @@ Scope {
         peekRequested();
     }
 
-    function openGallery() { desktop.withFocusedScreen(screen => gallery.toggle(screen)); }
+    function openGallery() {
+        desktop.withFocusedScreen(screen => { if (screen) gallery.toggle(screen); });
+    }
     function showGallery(screen) { gallery.showOn(screen); }
     function closeGallery() { gallery.requestClose(); }
     // 设置是普通窗口，图库浮层在它上面一层，先关图库
@@ -374,8 +376,13 @@ Scope {
         if (capturePending || captureProc.running || prepareProc.running) return;
         capturePending = true;
         desktop.withFocusedScreen(screen => {
-            root.captureScreenName = screen ? screen.name : "";
-            if (desktop.isKWin && screen) {
+            if (!screen) {
+                root.capturePending = false;
+                root.log("当前没有可截图的屏幕");
+                return;
+            }
+            root.captureScreenName = screen.name;
+            if (desktop.isKWin) {
                 prepareProc.ready = false;
                 prepareProc.command = [root.pythonBin, root.helper, "capture-prepare", screen.name]
                     .concat([screen.x, screen.y, screen.width, screen.height, screen.devicePixelRatio].map(String));
