@@ -487,7 +487,7 @@ PanelWindow {
 
     Process {
         id: scanProc
-        command: ["python3", shell.helper, "scan"]
+        command: [shell.pythonBin, shell.helper, "scan"]
         stdout: StdioCollector {
             onStreamFinished: win.applyScan(text)
         }

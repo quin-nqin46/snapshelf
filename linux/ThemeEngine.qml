@@ -10,6 +10,7 @@ Item {
     id: engine
 
     required property string helper
+    property string pythonBin: Quickshell.env("XITU_PYTHON") || "python3"
     required property string home
 
     property string themeId: "polaroid-blue"
@@ -537,7 +538,7 @@ Item {
     Process {
         id: kdeWatch
         running: engine.followKde
-        command: ["python3", engine.helper, "run", "inotifywait", "-m", "-q",
+        command: [engine.pythonBin, engine.helper, "run", "inotifywait", "-m", "-q",
                   "-e", "close_write,moved_to,delete,moved_from", "--format", "%f", engine.configDir]
         stdout: SplitParser {
             onRead: name => { if (name === "kdeglobals") kdeGlobals.reload(); }
@@ -565,7 +566,7 @@ Item {
             property string kind
             property var args: []
             running: true
-            command: ["python3", engine.helper].concat(args)
+            command: [engine.pythonBin, engine.helper].concat(args)
             stdout: StdioCollector {
                 onStreamFinished: engine.take(proc.kind, text)
             }
