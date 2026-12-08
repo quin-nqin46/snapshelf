@@ -1,216 +1,206 @@
 <p align="center">
-  <img src="windows/Assets/xitu-256.png" width="96" alt="Xitu icon">
+  <img src="windows/Assets/xitu-256.png" width="92" alt="Xitu icon">
 </p>
 
 <h1 align="center">Xitu 系图</h1>
 
 <p align="center">
-  Keep new screenshots within reach at the top of your screen,<br>
-  ready to copy, open, or drag into a chat.
+  <b>Keep new screenshots within reach at the top of your screen — copy, open, or drag straight into chat.</b><br>
+  A lightweight cross-platform screenshot clothesline and temporary gallery for Windows and Linux (Wayland).
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b5302a" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/Windows-.NET%208%20%2F%20WPF-2e3440" alt="Windows">
-  <img src="https://img.shields.io/badge/Linux-Wayland%20%2B%20Quickshell-c8a57a" alt="Linux">
+  <a href="https://github.com/quin-nqin46/xitu/releases/latest"><img src="https://img.shields.io/github/v/release/quin-nqin46/xitu?style=flat-square&color=3D6FE0&label=release" alt="Latest Release"></a>
+  <a href="https://github.com/quin-nqin46/xitu/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/quin-nqin46/xitu/build.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b5302a?style=flat-square" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/Windows-.NET%208%20%2F%20WPF-2e3440?style=flat-square" alt="Windows">
+  <img src="https://img.shields.io/badge/Linux-Wayland%20%2B%20Quickshell-c8a57a?style=flat-square" alt="Linux">
 </p>
-
-<p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <img src="docs/demo-rope.gif" alt="Screenshots flying onto the rope, then switching rope themes">
+  <a href="#install">Install</a> ·
+  <a href="#preview">Preview</a> ·
+  <a href="#highlights">Highlights</a> ·
+  <a href="#desktop-support">Desktop Support</a> ·
+  <a href="#development">Development</a> ·
+  <b>English</b> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-## What it is
+<p align="center">
+  <img src="docs/demo-rope.gif" width="760" alt="Screenshots flying onto the rope and switching themes">
+</p>
 
-Screenshots usually vanish into a folder. Xitu keeps the last few in sight: new images in your screenshot folder or clipboard appear in a drawer or on a rope at the top of the screen and stay there until you take them down. Click to copy, double-click to open, drag a photo straight into a chat window.
+---
 
-On Windows it is a tray app with one rope per screen. On Linux it runs on Wayland desktops (Hyprland, Sway, niri, KDE Plasma) with Quickshell. Linux defaults to a floating drawer in the upper-right corner, with the rope available in Settings.
+## Highlights
 
-
-Xitu started as a port of [Tendedero](https://github.com/alejandrobujan/tendedero) for macOS (MIT, see `NOTICE`). It has its own name and icon and is not Tendedero.
-
-| Path | Contents |
+| Feature | Details |
 |---|---|
-| `windows/` | Windows source (`Clothesline.csproj`, WPF; `Assets/`, `Capture/`, `tools/make-icon/`) |
-| `linux/` | Linux source (Quickshell shell: QML, `xitu_helper.py`) |
-| `shared/themes/` | rope themes (JSON), read by both Windows and Linux |
-| `shared/tests/` | test cases (JSON) run by both the Windows xunit tests and the Linux pytest tests |
-| `docs/` | demo images |
-| `LICENSE`, `NOTICE` | licensing |
+| **Automatic Capture & Dedup** | Watches screenshot folders (including **Omasnap**, `grim`, `hyprshot`, and OS screenshots) plus clipboard images with cross-source pixel deduplication. Picks up browser "Copy image" while ignoring bitmaps copied alongside text or spreadsheet cells. |
+| **Instant Actions & Drag-Out** | Hover the top edge to reveal recent shots: **click to copy**, **double-click to open**, **long-press to edit**, or **drag directly into chat/design apps**. Dismissing a card keeps the original safely in your gallery. |
+| **Dual UI & Adaptive Themes** | Choose between a **floating drawer** and a **breezy clothesline rope**. Windows and Linux share `shared/themes/` JSON specs; Linux natively follows **Omarchy 4.6**, **KDE Plasma**, and **Caelestia** palettes. |
+| **Material Design 3 Gallery** | Responsive grid grouped by date and source (screenshots, clipboard, drops, favorites) with multi-select batch actions. Auto-retention is anchored to **import time** with strict ownership checks so favorites and active cards are never swept. |
+
+---
+
+## Preview
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/demo-drawer.gif" alt="Linux floating drawer mode"><br>
+      <sub><b>Floating Drawer</b> (Linux default, hover upper-right edge or trigger via shortcut)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/preview-gallery.png" alt="Material Design 3 Gallery window"><br>
+      <sub><b>Material Design 3 Gallery</b> (responsive grid, category filters, batch actions)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/preview-settings.png" width="540" alt="Material Design 3 Settings window"><br>
+      <sub><b>Material Design 3 Settings</b> (safe library migration, retention chips, capture rules & theme swatches)</sub>
+    </td>
+  </tr>
+</table>
+
+---
 
 ## Install
 
-### Windows
+### Windows (10 / 11 x64)
 
-1. Download `Xitu-<version>-win-x64.zip` from [Releases](https://github.com/quin-nqin46/xitu/releases/latest) and unzip it somewhere permanent (for example `D:\Apps\Xitu\`).
-2. Double-click `Xitu.exe`. The .NET runtime is bundled; nothing else to install.
-3. On first launch Windows SmartScreen may say "Windows protected your PC" (the app is not code-signed): click "More info" → "Run anyway".
-4. Xitu lives in the tray. To start it with Windows: right-click the tray icon › 开机自启 (start at login).
+1. Download `Xitu-<version>-win-x64.zip` from [Releases](https://github.com/quin-nqin46/xitu/releases/latest) and extract it to a permanent folder (e.g. `D:\Apps\Xitu\`).
+2. Run `Xitu.exe` (self-contained .NET 8 build, no separate runtime required).
+   > If Windows SmartScreen warns on first launch (unsigned open-source build), click **More info** → **Run anyway**.
+3. Right-click the tray icon for **Start at login**, theme switching, and Settings. Default capture hotkey is `Ctrl+Shift+A` (customizable in Settings if another app owns it).
 
-Capture with Ctrl+Shift+A. If another app (WeChat, QQ, …) already owns that key, Xitu says so; pick another key in Settings › Hotkeys.
+### Linux (Wayland + Quickshell)
 
-### Linux (Hyprland, Sway, niri, KDE Plasma)
+1. Download and extract `xitu-<version>-linux.tar.gz` from [Releases](https://github.com/quin-nqin46/xitu/releases/latest), or `git clone` this repository.
+2. Run from the extracted folder or repository root:
 
-1. Download `xitu-<version>-linux.tar.gz` from [Releases](https://github.com/quin-nqin46/xitu/releases/latest) and extract it, or `git clone` this repository.
-2. From the extracted folder (or the repository root) run:
-
-   ```
-   sh linux/install.sh
-   ```
-
-   The script checks dependencies and prints the install command for your distro when something is missing (it never runs sudo itself); copies the app to `~/.local/share/Xitu/app` and a `xitu` command to `~/.local/bin/xitu`; then sets up start at login and Ctrl+Shift+A capture for your desktop: on Hyprland it writes `~/.config/hypr/xitu.conf` and asks before adding a `source` line to `hyprland.conf`; on Sway it writes `~/.config/sway/xitu.conf` and asks before adding an `include` line to `config`; on niri it prints the two lines to add to `config.kdl` (also saved as `~/.config/niri/xitu.kdl`); on KDE it writes `~/.config/autostart/xitu.desktop` and registers the screenshot shortcut through KGlobalAccel. It preserves any existing Ctrl+Shift+A binding and prints manual setup instructions if automatic registration is unavailable. Run inside one of these desktops, it starts Xitu right away.
-3. After installing any missing packages, run `xitu start` (or log in again).
-
-Required packages: quickshell, python3 with Pillow, wl-clipboard, inotify-tools, xdg-utils, gio (glib2). Optional: Spectacle and gdbus (capture, active output and shortcut registration on KDE), dbus-python and PyGObject (click-to-select windows on KDE), grim and slurp (built-in capture on other desktops), xdg-user-dirs, libnotify (notifications about missing packages), zenity or kdialog (Save As, folder picker), satty or swappy (editing). `sh linux/install.sh --check` checks dependencies. At startup Xitu also shows a notification if a required package is missing.
-
-Everyday commands: `xitu` (show or hide the drawer or rope), `xitu capture`, `xitu gallery`, `xitu settings`, `xitu quit`. Uninstall with `sh linux/install.sh --uninstall`; the gallery and settings are kept.
-
-Linux defaults to the floating drawer. Choose drawer or rope under Settings › 界面 and restart Xitu to apply the change. The choice is stored as `ui` in `settings.json` (`drawer` or `rope`). A valid `XITU_UI` environment value takes precedence. Set `"drawerStyle": "edge"` for the Caelestia-style drawer that sits against the edge.
-
-If something else is already bound to Ctrl+Shift+A, both will fire; edit the binding line in `xitu.conf`.
-
-Desktop support:
-
-| Desktop | Support | Notes |
-|---|---|---|
-| Hyprland | full | |
-| Sway | full | clicking a window while capturing grabs that window, as on Hyprland |
-| niri, river and other wlroots compositors | full | focus and fullscreen tracking via wlr-foreign-toplevel; capture is drag or whole screen only |
-| KDE Plasma (Wayland) | supported | Shortcuts use KWin’s active output, with the last screen touched by the pointer as a fallback. Fullscreen windows suppress edge hover, and shortcuts still open the UI. Spectacle freezes the current screen for window and region selection in Xitu. Spectacle also handles editing. Clipboard and drag-and-drop were verified on Plasma 6.8 hardware before the port. |
-| GNOME, any X11 session | not supported | no layer-shell or clipboard watching |
-
-## Features
-
-Both platforms:
-
-- Screenshots that appear in your screenshot folder or clipboard hang up on their own. Images copied in a browser ("Copy image") hang up too. Bitmaps copied together with table cells, text or files are ignored.
-- What hangs up on its own is set by `Collect` in `settings.json` (Settings › 自动挂上 on both; Linux opens Settings from the gallery's 设置… link, the rope's blank-area menu, or `qs ipc … call xitu settings`): `all` (default: screenshots and copied images), `screenshots` (no copied images), `own` (only screenshots Xitu took itself; the screenshot folder and clipboard are not watched). Dragged-in images always hang up.
-- Single click copies a photo, double click opens it. Hover and click the X to take it down; the file stays in the gallery.
-- A taken-down photo falls off; in rope mode photos sway gently and every so often a breeze passes.
-- A gallery window keeps everything that has been hung up.
-
-Windows:
-
-- Tray menu, one rope per screen, slides out from the top edge.
-- Global hotkey Ctrl+Shift+A by default: box-select, click a window, or press Enter for the whole screen; the photo flies onto the rope.
-- Rope themes: tray menu › 换主题. Same theme files as Linux (`shared/themes/`); the default is the blue rope with polaroid frames, the old red rope is still there as 红绳. Custom themes go in `%LOCALAPPDATA%\Xitu\themes\<id>.json`.
-- Press and hold to edit in Paint. Dragging a photo off the line only copies it; the photo stays on the rope.
-
-Linux (Wayland + Quickshell):
-
-- Settings window (library location with optional move, retention and 立即清理过期, 自动挂上, and theme), plus the Linux interface choice. The folder picker uses `zenity` or `kdialog` if installed; otherwise type the path.
-- No tray menu; expand, gallery and quit are triggered with `qs ipc` (see below) or from your bar or key bindings.
-- Press and hold a card (or right-click › 编辑) to edit: `$XITU_EDITOR` if set (path appended, or use `{}` as placeholder), then Spectacle on KDE, followed by satty, swappy and `xdg-open`. The card refreshes after saving (needs `inotifywait`).
-- The drawer shows the latest image at full card width and up to six thumbnails. In rope mode, drag cards to reorder them and use IPC to switch rope themes.
-- Drag an image from a browser or file manager to the upper-right edge for the drawer or the middle of the top edge for the rope. Release to import once the UI opens.
-- Both platforms: right-click a card › 另存为… to save a copy elsewhere (the original stays in the gallery). On Linux the save dialog needs `zenity` or `kdialog`.
-- Hover at the upper-right edge to open the drawer. Rope mode uses the same trigger as Windows, a roughly 0.3-second pause at the middle of the top edge.
-
-## Building Windows from source
-
-Requires the .NET 8 SDK.
-
+```sh
+sh linux/install.sh
 ```
+
+The installer never invokes `sudo` — it checks dependencies and prints your distro's install command when needed. Upgrades perform **atomic replacement with automatic rollback on startup failure** and preserve your custom desktop keybindings by default.
+
+| Command | Action |
+|---|---|
+| `xitu` | Toggle drawer/rope (starts Xitu if not running) |
+| `xitu capture` | Trigger built-in capture (`Ctrl+Shift+A` by default) |
+| `xitu gallery` / `xitu settings` | Open the Gallery / Settings window |
+| `xitu quit` | Stop the running instance |
+| `sh linux/install.sh --reconfigure` | Overwrite desktop shortcut & autostart snippets |
+| `sh linux/install.sh --uninstall` | Remove app & installer hooks (keeps library & settings) |
+
+<details>
+<summary><b>Full Linux dependencies & optional tools</b></summary>
+
+- **Required**: `quickshell` (`qs`), `python3` + `Pillow`, `wl-clipboard` (`wl-paste`/`wl-copy`), `inotify-tools` (`inotifywait`), `xdg-utils` (`xdg-open`), `glib2` (`gio` trash)
+- **Optional**:
+  - KDE Plasma: `spectacle`, `gdbus`, `dbus-python`, `PyGObject` (window click-capture & global shortcuts)
+  - Hyprland / Sway / niri: `grim`, `slurp` (built-in capture)
+  - Editors & dialogs: `satty` / `swappy`, `zenity` / `kdialog`, `libnotify`, `xdg-user-dirs`
+- Check dependencies only: `sh linux/install.sh --check`
+
+</details>
+
+---
+
+## Desktop Support
+
+| Environment | Status | Notes |
+|---|---|---|
+| **Windows 10 / 11** | Full | Tray app, one rope per monitor, region/window/full-screen capture, mixed-DPI |
+| **Hyprland** | Full | Native focus & fullscreen detection, click-window capture, **Omarchy 4.6** palette sync & **Omasnap** support |
+| **Sway** | Full | Native focus & fullscreen detection, click-window capture |
+| **niri, river & wlroots compositors** | Full | Focus/fullscreen via `wlr-foreign-toplevel`; region & full-screen capture |
+| **KDE Plasma (Wayland)** | Full | KGlobalAccel shortcuts, Spectacle freeze + window click-capture & editing, KDE accent color sync |
+| **Other `wlr-layer-shell` compositors** | Graceful fallback | Drawer/rope & auto-import work out of the box; falls back to pointer/primary screen |
+| **GNOME / any X11 session** | Not supported | Missing `wlr-layer-shell` and Wayland clipboard watch protocols |
+
+---
+
+## Development
+
+<details>
+<summary><b>Repository layout</b></summary>
+
+| Path | Contents |
+|---|---|
+| `windows/` | Windows client (.NET 8 / WPF, `Clothesline.csproj`, tests in `windows/tests/Xitu.Tests/`) |
+| `linux/` | Linux client (Quickshell QML, `xitu_helper.py`, `xitu_lib/`, `manifest.txt`, `install.sh`, `dev.sh`) |
+| `shared/themes/` | Shared rope theme specs (JSON) |
+| `shared/tests/` | Cross-platform rule fixtures (JSON) shared by xunit and pytest |
+| `docs/` | Demo GIFs and preview screenshots |
+
+</details>
+
+<details>
+<summary><b>Building Windows from source</b></summary>
+
+Requires .NET 8 SDK:
+
+```sh
+# Build on Windows
 dotnet build windows/
-```
 
-Building on a non-Windows machine needs `-p:EnableWindowsTargeting=true`:
-
-```
+# Cross-build on macOS / Linux
 dotnet build windows/ -p:EnableWindowsTargeting=true
+
+# Publish self-contained single-file executable (same as Releases)
+dotnet publish windows/ -c Release -r win-x64 --self-contained true \
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+  -p:EnableCompressionInSingleFile=true -o publish
 ```
 
-Publish (single file with the .NET runtime bundled, same as the release download):
+Pushing a `v*` tag (e.g. `git tag v0.5.0 && git push origin v0.5.0`) triggers `.github/workflows/release.yml` to build, smoke-test, and publish both Windows and Linux release archives.
 
-```
-dotnet publish windows/ -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o publish
-```
+</details>
 
-To cut a release, push a `v*` tag (`git tag v0.2.0 && git push origin v0.2.0`). `.github/workflows/release.yml` builds the Windows zip and the Linux tarball, smoke-tests both, and publishes a GitHub Release.
+<details>
+<summary><b>Linux isolated dev workflow & tests</b></summary>
 
-Regenerate the icon:
+```sh
+# Run all Python unit tests (no Wayland session needed)
+python3 -m pytest linux/tests/
 
-```
-dotnet run --project windows/tools/make-icon -- windows/Assets
-```
-
-Runtime files (source: `windows/AppPaths.cs`):
-
-- Log: `%LOCALAPPDATA%\Xitu\log.txt`
-- Rope state: `%LOCALAPPDATA%\Xitu\state.json`
-- Hotkey and gallery settings: `%LOCALAPPDATA%\Xitu\settings.json`
-- Clipboard staging: `%LOCALAPPDATA%\Xitu\Inbox\`
-- Gallery: `%USERPROFILE%\Pictures\系图\` (default; changeable in settings)
-
-## Running Linux from source
-
-Dependencies — only what the code actually calls:
-
-- Quickshell (`qs`): shell runtime. The repository does not pin a version.
-- A Wayland compositor with layer-shell. Focus and fullscreen tracking live in `linux/Desktop.qml`: Quickshell's Hyprland integration on Hyprland, its I3 integration on Sway, wlr-foreign-toplevel elsewhere, and the screen the pointer last touched when none of those is available.
-- Python 3 with Pillow: file and clipboard helper (`linux/xitu_helper.py`).
-- wl-clipboard: `wl-paste` (clipboard watch) and `wl-copy` (single-click copy).
-- inotify-tools: `inotifywait` (screenshot folder watch).
-- xdg-utils and gio: `xdg-open`, `xdg-user-dir PICTURES`, and `gio trash` (gallery deletion goes to the trash).
-
-The steps below run Xitu straight from the repository without the install script (for development).
-
-Tests for the helper script (need pytest and Pillow, plus node for the shared `layout.js` cases; no Wayland or desktop required):
-
-```
-python3 -m pytest linux/tests
+# Launch from repo with an isolated XITU_DATA_DIR (never touches your real library)
+sh linux/dev.sh
 ```
 
-Run from the repository root:
+IPC commands (`xitu <cmd>` or `qs ipc -p linux call xitu <cmd>`):
+`toggle` · `peek` · `clear` · `hang <path>` · `openLibrary` · `gallery` · `closeGallery` · `settings` · `capture` · `quit` · `setTheme <id>` · `themes` · `nextTheme` · `appInfo`
 
-```
-qs -p linux
-```
+</details>
 
-Keyboard shortcuts and menu entries talk over IPC:
+<details>
+<summary><b>Omarchy / Caelestia integration & environment variables</b></summary>
 
-```
-qs ipc -p linux call xitu toggle
-```
+- **Omarchy 4.6**: Exposes "Follow Omarchy" in Settings when `OMARCHY_PATH` is present (default for fresh setups without overwriting existing theme choices), watching both theme state and `~/.config/omarchy/shell.toml`.
+- **Caelestia**: Ships `shared/themes/caelestia.json`; `linux/XituCore.qml` is decoupled for embedding in external Quickshell shells; supports `"drawerStyle": "edge"`.
+- **Environment variables**:
+  - `XITU_SCREENSHOT_DIR` / `OMASNAP_SCREENSHOT_DIR` / `OMARCHY_SCREENSHOT_DIR`: override watched screenshot directory (auto-attaches on first creation)
+  - `XITU_DATA_DIR`: override data directory (default `${XDG_DATA_HOME:-~/.local/share}/Xitu`)
+  - `XITU_UI`: override UI mode (`drawer` or `rope`)
+  - `XITU_EDITOR`: custom editor command for long-press edit (supports `{}` placeholder)
+  - `XITU_ACCENT_QML` / `XITU_ACCENT_STATE`: external accent color & light/dark state overrides
 
-Built-in capture uses Ctrl+Shift+A. On KDE, Xitu freezes the active screen and highlights the topmost window under the pointer. Click a window, drag a rectangle, or click outside any window to capture the whole screen. Press Esc or right-click to cancel. Other desktops use `grim` and `slurp` when available for region or screen selection. Hyprland and Sway also support window selection. The installer configures the shortcut by desktop. To bind it manually in Hyprland, add this line (on Sway, use `bindsym Ctrl+Shift+a exec …`):
+</details>
 
-```
-bind = CTRL SHIFT, A, exec, qs ipc -p /path/to/xitu/linux call xitu capture
-```
+<details>
+<summary><b>Configuration & data paths</b></summary>
 
-The shot goes into the gallery and is copied unless `CopyToClipboard` is `false`. It flies from the selected region to the large drawer tile or its place on the rope. If KDE’s window list is unavailable, you can still drag a region or click to capture the whole screen. If freezing the screen fails, Xitu uses Spectacle’s region selector and the preview starts at the center of the target screen. If the capture tools are missing, Xitu prompts you to use the system screenshot shortcut. Images saved to the screenshot folder can still be imported automatically.
+- **Windows**: `%LOCALAPPDATA%\Xitu\` (`settings.json`, `state.json`, `log.txt`, `themes\`); default library `%USERPROFILE%\Pictures\系图\`.
+- **Linux**: `${XDG_DATA_HOME:-~/.local/share}/Xitu/` (`settings.json`, `state.json`, `hashes.json`, `log.txt`, `themes/`); default library `~/Pictures/系图/` (or `系图/` under `xdg-user-dir PICTURES`).
 
-Functions on IPC target `xitu`: `toggle`, `peek`, `clear`, `hang <path>`, `openLibrary`, `gallery`, `closeGallery`, `settings`, `capture`, `quit`, `setTheme <id>`, `themes`, `nextTheme`.
+</details>
 
-## Caelestia integration (optional)
+---
 
-Xitu runs on its own with `qs -p linux`; Caelestia is not required.
+## Credits & License
 
-- Rope theme: `shared/themes/caelestia.json` is a rope theme in Caelestia's palette; switch to it with `qs ipc -p linux call xitu setTheme caelestia`.
-- Embedding: the background logic lives in `linux/XituCore.qml`, separate from the windows, so another Quickshell shell can host it.
-
-The drawer, gallery, and Settings read Caelestia’s `scheme.json` first and KDE’s `kdeglobals` second, with built-in colors as a fallback. To override a rope theme’s `accent`, point both environment variables below at files provided by your shell. Without a usable override, KDE sessions use the system accent and other sessions keep the theme’s accent.
-
-- `XITU_ACCENT_QML` — a QML file containing an `activeWorkspaceBackground` color
-- `XITU_ACCENT_STATE` — an env file containing a `theme=light|dark` line
-
-## Config and data files
-
-Windows paths are listed under "Building Windows from source". Linux paths, with the source file that defines each:
-
-| Path | Purpose | Defined in |
-|---|---|---|
-| `${XDG_DATA_HOME:-~/.local/share}/Xitu/state.json` | what is on the rope (same format as Windows) | `linux/xitu_helper.py` |
-| `${XDG_DATA_HOME:-~/.local/share}/Xitu/settings.json` | settings (`Theme`, `LibraryPath`, `RetentionDays`, `Collect`, …) | `linux/xitu_helper.py` |
-| `${XDG_DATA_HOME:-~/.local/share}/Xitu/log.txt` | helper log | `linux/xitu_helper.py` |
-| `${XDG_DATA_HOME:-~/.local/share}/Xitu/themes/<id>.json` | custom themes (same id overrides the built-in) | `shared/themes/README.md` |
-| gallery root | `系图/` under `xdg-user-dir PICTURES` (falls back to `~/Pictures`), overridable via `LibraryPath` | `linux/xitu_helper.py` |
-| screenshot folder | watched for new screenshots: only `$XITU_SCREENSHOT_DIR` if set; else `XDG_SCREENSHOTS_DIR`; else existing `Screenshots/` and `屏幕截图/` under Pictures plus the Pictures folder itself (where grim, grimblast and hyprshot save by default; there only files named like screenshots are taken). Only existing folders are watched; none are created | `linux/xitu_helper.py` (`screenshot-dirs`) |
-
-## Acknowledgments and license
-
-- Xitu is a port of `alejandrobujan/tendedero` by Alejandro Buján, MIT licensed; its license is reproduced in `NOTICE`.
-- This repository is MIT licensed (`LICENSE`, copyright line `Copyright (c) 2026 quin-nqin46`); see also `NOTICE`.
-- The name Xitu and the icon are not part of the original license, and this program is not called Tendedero.
+- Originally ported from Alejandro Buján's [Tendedero](https://github.com/alejandrobujan/tendedero) (MIT, full notice in [NOTICE](NOTICE)), with its own name and icon.
+- Released under the [MIT License](LICENSE).
