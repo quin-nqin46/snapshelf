@@ -75,19 +75,22 @@ internal sealed class AppSettings
     public double GalleryWidth { get; set; } = 0;
     public double GalleryHeight { get; set; } = 0;
 
+    public bool LoadCorrupted { get; private set; }
+
     public static AppSettings Current { get; private set; } = new();
 
-    public static void Load()
+    public static void Load() => Current = Read(AppPaths.SettingsFile);
+
+    internal static AppSettings Read(string path)
     {
         try
         {
-            if (!File.Exists(AppPaths.SettingsFile)) return;
-            var dto = JsonSerializer.Deserialize<Dto>(File.ReadAllText(AppPaths.SettingsFile));
-            if (dto == null) return;
+            var dto = JsonSerializer.Deserialize<Dto>(File.ReadAllText(path))
+                ?? throw new JsonException("设置必须是 JSON 对象");
             var capture = new HotkeyChord(dto.CaptureModifiers, dto.CaptureKey);
             var toggle = new HotkeyChord(dto.ToggleModifiers, dto.ToggleKey);
             var gallery = new HotkeyChord(dto.GalleryModifiers, dto.GalleryKey);
-            Current = new AppSettings
+            return new AppSettings
             {
                 Capture = capture.IsBindable ? capture : HotkeyChord.CaptureDefault,
                 ToggleLine = toggle.IsBindable ? toggle : HotkeyChord.ToggleDefault,
@@ -103,18 +106,35 @@ internal sealed class AppSettings
                 GalleryHeight = dto.GalleryHeight ?? 0,
             };
         }
+        catch (FileNotFoundException) { return new AppSettings(); }
+        catch (DirectoryNotFoundException) { return new AppSettings(); }
         catch (Exception ex)
         {
-            Log.Error("读取 settings.json 失败: " + ex.Message);
-            Current = new AppSettings();
+            Log.Error("读取 settings.json 失败: " + ex.Message, Path.GetDirectoryName(path));
+            try { File.Copy(path, path + $".corrupt-{Guid.NewGuid():N}.bak"); }
+            catch (Exception backup) { Log.Error("备份 settings.json 失败: " + backup.Message, Path.GetDirectoryName(path)); }
+            return new AppSettings { LoadCorrupted = true };
         }
     }
 
-    public void Save()
+    public bool Save() => SaveTo(AppPaths.SettingsFile, LibraryPath);
+
+    public bool SetLibraryPath(string path)
     {
+        if (!SaveTo(AppPaths.SettingsFile, path)) return false;
+        LibraryPath = path;
+        return true;
+    }
+
+    internal bool SaveTo(string path, string libraryPath)
+    {
+        if (LoadCorrupted)
+        {
+            Log.Error("设置损坏，保留原 settings.json，修复并重启后可保存设置", Path.GetDirectoryName(path));
+            return false;
+        }
         try
         {
-            Directory.CreateDirectory(AppPaths.Root);
             var dto = new Dto
             {
                 CaptureModifiers = Capture.Modifiers,
@@ -125,7 +145,7 @@ internal sealed class AppSettings
                 GalleryKey = Gallery.Key,
                 CopyToClipboard = CopyToClipboard,
                 Collect = Collect,
-                LibraryPath = LibraryPath,
+                LibraryPath = libraryPath,
                 Theme = Theme,
                 RetentionDays = RetentionDays,
                 // 没摆过图库窗口时是 NaN；JSON 写不了 NaN，整个 settings.json 会写失败，存成 null
@@ -135,13 +155,13 @@ internal sealed class AppSettings
                 GalleryHeight = GalleryHeight,
             };
             var json = JsonSerializer.Serialize(dto, new JsonSerializerOptions { WriteIndented = true });
-            var tmp = AppPaths.SettingsFile + ".tmp";
-            File.WriteAllText(tmp, json);
-            File.Move(tmp, AppPaths.SettingsFile, overwrite: true);
+            AtomicFile.WriteText(path, json);
+            return true;
         }
         catch (Exception ex)
         {
-            Log.Error("写入 settings.json 失败: " + ex.Message);
+            Log.Error("写入 settings.json 失败: " + ex.Message, Path.GetDirectoryName(path));
+            return false;
         }
     }
 

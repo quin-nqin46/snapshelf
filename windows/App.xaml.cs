@@ -1,6 +1,8 @@
 // 移植自 alejandrobujan/tendedero（MIT）。名字与图标不在授权范围内。
 
+using System.Diagnostics;
 using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
@@ -16,6 +18,9 @@ public partial class App : Application
     private ScreenshotWatcher? _shots;
     private Mutex? _single;
     private EventWaitHandle? _showSignal;
+    private MemoryMappedFile? _instanceOwner;
+    private bool _diagnostic;
+    private const string OwnerName = @"Local\Xitu.InstanceOwner";
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -26,6 +31,15 @@ public partial class App : Application
         // 加 --gpu 可切回显卡渲染。
         if (!e.Args.Contains("--gpu"))
             System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+        var render = Array.FindIndex(e.Args, a => a.Equals("--render-themes", StringComparison.OrdinalIgnoreCase));
+        var memory = e.Args.Any(a => a.Equals("--mem-report", StringComparison.OrdinalIgnoreCase));
+        if (render >= 0 || memory)
+        {
+            _diagnostic = true;
+            RunDiagnostic(render, memory && render < 0, e.Args);
+            return;
+        }
+
         DispatcherUnhandledException += (_, args) =>
         {
             Log.Error(args.Exception.ToString());
@@ -33,15 +47,18 @@ public partial class App : Application
             args.Handled = true;
         };
 
-        // 只允许一个系图：再次双击时通知已在跑的那个放下绳子，自己退出。
+        // 同一路径重复启动会唤醒绳子。另一个安装目录启动时提示升级。
         _single = new Mutex(true, @"Local\Xitu.SingleInstance", out var first);
         _showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\Xitu.Show");
         if (!first)
         {
-            _showSignal.Set();
+            NotifyExistingInstance();
             Shutdown();
             return;
         }
+        _instanceOwner = MemoryMappedFile.CreateNew(OwnerName, sizeof(int));
+        using (var owner = _instanceOwner.CreateViewAccessor())
+            owner.Write(0, Environment.ProcessId);
         var signal = _showSignal;
         new Thread(() =>
         {
@@ -53,15 +70,20 @@ public partial class App : Application
         Autostart.ClearLegacy();
         var firstRun = !File.Exists(AppPaths.SettingsFile);
         AppSettings.Load();
-        ThemeStore.Load();
-        var render = Array.FindIndex(e.Args, a => string.Equals(a, "--render-themes", StringComparison.OrdinalIgnoreCase));
-        if (render >= 0)
+        try
         {
-            // 诊断：给每个主题画一张预览 PNG 后退出，不起托盘、热键和监听（见 ThemePreview）
-            ThemePreview.Run(render + 1 < e.Args.Length ? e.Args[render + 1] : "theme-previews", this);
+            Library.RecoverMigration();
+            ThemeStore.Load();
+            Library.Start(Dispatcher);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("图库启动失败: " + ex);
+            MessageBox.Show("无法打开图库。请检查图库位置、设置和磁盘权限后重新启动系图。\n\n" + ex.Message,
+                "系图", MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown(1);
             return;
         }
-        Library.Start(Dispatcher);
         _line = new Line();
         _line.Restore();
         _line.StartPruneTimer(Dispatcher);
@@ -95,14 +117,23 @@ public partial class App : Application
         };
         _tray = new TrayController(_line, _screens, capture, gallery, () => SettingsWindow.ShowPage(SettingsPage.Hotkeys));
 
-        _shots = new ScreenshotWatcher(_line, () => _screens.PeekUnderCursor(), Dispatcher);
-        _shots.Start();
+        if (!AppSettings.Current.LoadCorrupted)
+        {
+            _shots = new ScreenshotWatcher(_line, () => _screens.PeekUnderCursor(), Dispatcher);
+            _shots.Start();
+        }
+        else
+        {
+            _tray.Balloon("系图设置文件损坏",
+                "已保留原设置并暂停自动收集和清理。请修复 settings.json 后重新启动系图。");
+        }
 
         if (firstRun)
         {
             _tray.Balloon("系图已在右下角托盘运行",
                 $"鼠标移到屏幕最顶边停一下，绳子就会滑下来。截图按 {AppSettings.Current.Capture.Format()}。右键托盘图标可以打开图库和设置。");
-            AppSettings.Current.Save();
+            if (!AppSettings.Current.Save())
+                _tray.Balloon("系图设置未保存", "请检查用户数据目录的写入权限。");
         }
         else if (taken.Count > 0)
         {
@@ -122,21 +153,6 @@ public partial class App : Application
             later.Start();
         }
 
-        if (e.Args.Any(a => string.Equals(a, "--mem-report", StringComparison.OrdinalIgnoreCase)))
-        {
-            // 诊断：15 秒后记录托管堆与进程私有内存，强制回收前后各一次
-            var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
-            t.Tick += (_, _) =>
-            {
-                t.Stop();
-                var proc = System.Diagnostics.Process.GetCurrentProcess();
-                Log.Info($"[内存] 托管堆 {GC.GetTotalMemory(false) / 1048576} MB，私有 {proc.PrivateMemorySize64 / 1048576} MB");
-                GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
-                proc.Refresh();
-                Log.Info($"[内存] 回收后 托管堆 {GC.GetTotalMemory(true) / 1048576} MB，私有 {proc.PrivateMemorySize64 / 1048576} MB，工作集 {proc.WorkingSet64 / 1048576} MB");
-            };
-            t.Start();
-        }
         if (e.Args.Any(a => string.Equals(a, "--open-gallery", StringComparison.OrdinalIgnoreCase)))
         {
             Dispatcher.BeginInvoke(() =>
@@ -146,12 +162,100 @@ public partial class App : Application
         }
     }
 
-    protected override void OnExit(ExitEventArgs e)
+    private void RunDiagnostic(int render, bool memory, string[] args)
     {
         try
         {
+            AppPaths.StartDiagnostics();
+            DispatcherUnhandledException += (_, error) =>
+            {
+                Log.Error(error.Exception.ToString());
+                error.Handled = true;
+                Shutdown(1);
+            };
+            var output = render >= 0 && render + 1 < args.Length && !args[render + 1].StartsWith("--", StringComparison.Ordinal)
+                ? args[render + 1]
+                : memory ? "memory-report" : "theme-previews";
+            ThemePreview.Run(AppPaths.ValidateDiagnosticPath(output), this, memory);
+        }
+        catch (Exception ex)
+        {
+            if (AppPaths.DiagnosticRoot != null) Log.Error(ex.ToString());
+            Shutdown(1);
+        }
+    }
+
+    private void NotifyExistingInstance()
+    {
+        var existingPath = ExistingInstancePath();
+        if (existingPath != null && Environment.ProcessPath is string thisPath
+            && LibraryPaths.Same(existingPath, thisPath))
+        {
+            _showSignal!.Set();
+            return;
+        }
+
+        var where = existingPath == null ? "路径暂时无法读取。" : "运行路径：\n" + existingPath;
+        MessageBox.Show("已有系图仍在运行。\n" + where +
+            "\n\n请在任务栏右下角右键单击旧版系图图标，选择「退出」，然后重新打开新版 Xitu.exe。",
+            "系图升级", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private static string? ExistingInstancePath()
+    {
+        try
+        {
+            using var owner = MemoryMappedFile.OpenExisting(OwnerName, MemoryMappedFileRights.Read);
+            using var reader = owner.CreateViewAccessor(0, sizeof(int), MemoryMappedFileAccess.Read);
+            using var process = Process.GetProcessById(reader.ReadInt32(0));
+            return process.MainModule?.FileName;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+            or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            // v0.4 及更早的实例没有发布 PID。旧版 ZIP 的可执行文件名为 Xitu.exe。
+            using var current = Process.GetCurrentProcess();
+            var candidates = Process.GetProcessesByName("Xitu");
+            try
+            {
+                foreach (var process in candidates)
+                {
+                    try
+                    {
+                        if (process.Id != current.Id && process.SessionId == current.SessionId
+                            && process.MainModule?.FileName is string path) return path;
+                    }
+                    catch (Exception query) when (query is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                }
+                return null;
+            }
+            finally
+            {
+                foreach (var process in candidates) process.Dispose();
+            }
+        }
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        if (_diagnostic)
+        {
+            try
+            {
+                if (AppPaths.DiagnosticRoot is string root) Directory.Delete(root, recursive: true);
+            }
+            catch (Exception)
+            {
+                e.ApplicationExitCode = 1;
+            }
+            base.OnExit(e);
+            return;
+        }
+
+        try
+        {
             _line?.Save();
-            Log.Info("退出");
+            if (_instanceOwner != null) Log.Info("退出");
         }
         catch (Exception ex)
         {
@@ -161,6 +265,8 @@ public partial class App : Application
         _hotkey?.Dispose();
         _tray?.Dispose();
         _screens?.Dispose();
+        _instanceOwner?.Dispose();
+        // 唤醒线程与命名互斥体保持到进程结束。
         base.OnExit(e);
     }
 }

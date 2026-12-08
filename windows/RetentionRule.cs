@@ -12,6 +12,13 @@ internal static class RetentionRule
         (0, "永久"),
     };
 
+    // 图库副本的创建时间是入库时间。历史文件兼取较晚的文件名时间；文件名仍供展示。
+    public static DateTime IngestedAt(DateTime creationUtc, DateTime? filenameUtc) =>
+        filenameUtc is DateTime stamp && stamp > creationUtc ? stamp : creationUtc;
+
+    public static bool IsExpired(DateTime ingestedUtc, DateTime utcNow, int days) =>
+        days > 0 && (utcNow - ingestedUtc).TotalDays > days;
+
     public static string Label(int days)
     {
         foreach (var option in Options)

@@ -7,39 +7,36 @@ internal static class StateStore
 {
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
 
-    public static IReadOnlyList<string> Load()
+    public static IReadOnlyList<string> Read()
     {
         try
         {
-            if (!File.Exists(AppPaths.StateFile)) return Array.Empty<string>();
-            var file = JsonSerializer.Deserialize<StateFile>(File.ReadAllText(AppPaths.StateFile));
-            return file?.Paths ?? (IReadOnlyList<string>)Array.Empty<string>();
+            var state = JsonSerializer.Deserialize<StateFile>(File.ReadAllText(AppPaths.StateFile));
+            if (state?.Paths == null || state.Paths.Any(string.IsNullOrWhiteSpace))
+                throw new JsonException("绳上路径记录无效");
+            return state.Paths;
         }
-        catch (Exception ex)
-        {
-            Log.Error("读取 state.json 失败: " + ex.Message);
-            return Array.Empty<string>();
-        }
+        catch (FileNotFoundException) { return Array.Empty<string>(); }
+        catch (DirectoryNotFoundException) { return Array.Empty<string>(); }
     }
 
-    public static void Save(IEnumerable<string> paths)
+    public static bool Save(IEnumerable<string> paths)
     {
         try
         {
-            Directory.CreateDirectory(AppPaths.Root);
             var json = JsonSerializer.Serialize(new StateFile { Paths = paths.ToList() }, Json);
-            var tmp = AppPaths.StateFile + ".tmp";
-            File.WriteAllText(tmp, json);
-            File.Move(tmp, AppPaths.StateFile, overwrite: true);
+            AtomicFile.WriteText(AppPaths.StateFile, json);
+            return true;
         }
         catch (Exception ex)
         {
             Log.Error("写入 state.json 失败: " + ex.Message);
+            return false;
         }
     }
 
     private sealed class StateFile
     {
-        public List<string> Paths { get; set; } = new();
+        public List<string>? Paths { get; set; }
     }
 }

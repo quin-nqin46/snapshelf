@@ -682,12 +682,22 @@ internal sealed class GalleryWindow : Window
             MessageBoxButton.OKCancel,
             MessageBoxImage.Warning);
         if (ask != MessageBoxResult.OK) return;
+        var succeeded = 0;
+        var failed = 0;
         foreach (var path in _selected.ToList())
         {
+            if (!Library.Recycle(path))
+            {
+                failed++;
+                continue;
+            }
             _line.RemoveByPath(path);
-            Library.Recycle(path);
+            _selected.Remove(path);
+            succeeded++;
         }
-        _selected.Clear();
+        Log.Info($"图库删除完成，已回收 {succeeded} 张，失败 {failed} 张");
+        if (failed > 0)
+            MessageBox.Show(this, $"已回收 {succeeded} 张，{failed} 张回收失败。", "删除", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
     private void QueueThumb(GalleryCard card, string path)
@@ -735,7 +745,7 @@ internal sealed class GalleryWindow : Window
         AppSettings.Current.GalleryTop = Top;
         AppSettings.Current.GalleryWidth = Width;
         AppSettings.Current.GalleryHeight = Height;
-        AppSettings.Current.Save();
+        if (!AppSettings.Current.Save()) Log.Error("图库窗口位置未保存");
     }
 
     private static string DateTitle(DateTime day)
