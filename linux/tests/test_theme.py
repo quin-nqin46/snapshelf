@@ -133,3 +133,16 @@ def test_theme_next_cycles(helper, capsys):
         helper.cmd_theme_next()
         seen.append(json.loads(capsys.readouterr().out)["id"])
     assert seen == ids[1:] + ids[:1]
+
+
+def test_theme_list_preview_colors_are_opt_in(helper, capsys):
+    assert helper.main(["theme-list", "--json"]) == 0
+    options = json.loads(capsys.readouterr().out)
+    assert all(set(option) == {"id", "name"} for option in options)
+
+    assert helper.main(["theme-list", "--json", "--previews"]) == 0
+    previews = json.loads(capsys.readouterr().out)
+    assert [{key: item[key] for key in ("id", "name")} for item in previews] == options
+    colors = {item["id"]: item.get("preview") for item in previews}
+    assert len({colors[key] for key in ("polaroid-blue", "red-rope", "graphite", "linen")}) == 4
+    assert colors["omarchy"] is None

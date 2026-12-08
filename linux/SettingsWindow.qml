@@ -1,10 +1,11 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import "fonts.js" as F
+import "ui-format.js" as Format
 
-// 设置窗口，内容照 Windows 版 SettingsWindow.cs 的「图库」「通用」两页，外加主题。
 // 普通的浮动窗口（xdg toplevel），和图库浮层分开；从图库打开时图库先关掉，免得浮层盖住它。
 // 读写都经助手：settings-get / settings-set / library-move / sweep / pick-folder。
 FloatingWindow {
@@ -14,12 +15,11 @@ FloatingWindow {
 
     title: "系图设置"
     visible: false
-    color: paletteTheme.gallerySettingsSurface
-    implicitWidth: 520
-    implicitHeight: 600
-    minimumSize: Qt.size(460, 520)
+    color: paletteTheme.gallerySurface
+    implicitWidth: 560
+    implicitHeight: 680
+    minimumSize: Qt.size(480, 540)
 
-    readonly property string fontFamily: F.ui
     readonly property var paletteTheme: shell.theme
 
     property bool loaded: false
@@ -47,13 +47,6 @@ FloatingWindow {
         getProc.running = true;
     }
 
-    function formatSize(n) {
-        if (n < 1024) return n + " B";
-        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
-        if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " MB";
-        return (n / 1024 / 1024 / 1024).toFixed(2) + " GB";
-    }
-
     function setValue(key, value) {
         if (key === "ui") {
             if (savingUi || value === info.ui) return;
@@ -63,7 +56,7 @@ FloatingWindow {
         setJob.createObject(win, { key: key, value: String(value) });
     }
 
-    // 「更改」：路径没变不做事；图库里有图时先问要不要搬，同 ChangePath
+    // 「应用」：路径没变不做事；图库里有图时先问要不要搬，同 ChangePath
     function changeLibrary(dest) {
         dest = dest.trim();
         if (dest === "" || busy) return;
@@ -190,11 +183,10 @@ FloatingWindow {
         stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") { win.busy = false; win.cleanResult = text.trim(); } }
     }
 
-    // ---- 小部件与窗口使用同一套配色 ----
     component Heading: Text {
         color: win.paletteTheme.galleryFg
         font.family: F.ui
-        font.pixelSize: 13
+        font.pixelSize: 16
         font.weight: Font.DemiBold
     }
 
@@ -205,211 +197,323 @@ FloatingWindow {
         wrapMode: Text.Wrap
     }
 
-    component PlainButton: Rectangle {
-        id: btn
-        property string text
-        property bool danger: false
-        signal clicked()
-        implicitWidth: label.implicitWidth + 28
-        implicitHeight: 28
-        radius: 6
-        color: !enabled ? win.paletteTheme.galleryButtonDisabled
-            : area.pressed ? win.paletteTheme.galleryButtonPressed
-            : area.containsMouse ? win.paletteTheme.galleryButtonHover : win.paletteTheme.galleryButtonBg
-        border.color: win.paletteTheme.galleryControlOutline
+    component Action: M3Button {
+        theme: win.paletteTheme
+    }
+
+    component Section: Rectangle {
+        id: section
+        property string title
+        default property alias fields: fieldsColumn.data
+
+        implicitHeight: heading.implicitHeight + fieldsColumn.implicitHeight + 46
+        radius: 16
+        color: win.paletteTheme.galleryContainer
         border.width: 1
-        Text {
-            id: label
-            anchors.centerIn: parent
-            text: btn.text
-            color: !btn.enabled ? win.paletteTheme.galleryButtonFgDisabled
-                : btn.danger && win.paletteTheme.galleryFollowsSystem ? win.paletteTheme.galleryDanger
-                : win.paletteTheme.galleryButtonFg
-            font.family: F.ui
-            font.pixelSize: 12
+        border.color: win.paletteTheme.galleryOutline
+
+        Heading {
+            id: heading
+            x: 16
+            y: 16
+            text: section.title
         }
-        MouseArea {
-            id: area
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: btn.clicked()
+
+        Column {
+            id: fieldsColumn
+            x: 16
+            y: heading.y + heading.height + 14
+            width: section.width - 32
+            spacing: 10
         }
     }
 
-    // 单选的一行：圆点 + 文字
-    component Choice: Item {
-        id: choice
-        property string text
-        property bool checked: false
-        signal picked()
-        implicitWidth: row.implicitWidth
-        implicitHeight: 26
-        Row {
-            id: row
-            spacing: 8
-            anchors.verticalCenter: parent.verticalCenter
+    component OptionRow: Button {
+        id: option
+        property bool selected: false
+        property bool swatch: false
+        property color preview: win.paletteTheme.galleryPrimary
+
+        implicitHeight: 40
+        padding: 0
+        hoverEnabled: true
+        font.family: F.ui
+        font.pixelSize: 13
+
+        background: Rectangle {
+            radius: 10
+            color: option.selected ? win.paletteTheme.gallerySelected : "transparent"
+            border.width: option.visualFocus || option.selected || option.swatch ? 1 : 0
+            border.color: option.selected || option.visualFocus
+                ? win.paletteTheme.galleryPrimary : win.paletteTheme.galleryOutline
+            Behavior on color { ColorAnimation { duration: win.paletteTheme.galleryMotion } }
+            Behavior on border.color { ColorAnimation { duration: win.paletteTheme.galleryMotion } }
+
             Rectangle {
-                width: 14; height: 14; radius: 7
-                anchors.verticalCenter: parent.verticalCenter
-                color: {
-                    var theme = win.paletteTheme;
-                    if (theme.galleryFollowsSystem) {
-                        if (choice.checked) return Qt.tint(theme.galleryInputBg, theme.gallerySelected);
-                        if (choiceHit.containsMouse && choice.enabled) return Qt.tint(theme.galleryInputBg, theme.galleryHover);
-                    }
-                    return theme.galleryInputBg;
-                }
-                border.color: choice.checked ? win.paletteTheme.galleryAccent : win.paletteTheme.galleryControlOutline
-                border.width: choice.checked ? 2 : 1
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: 6; height: 6; radius: 3
-                    color: win.paletteTheme.galleryAccent
-                    visible: choice.checked
-                }
-            }
-            Text {
-                text: choice.text
-                color: !choice.enabled && win.paletteTheme.galleryFollowsSystem
-                    ? win.paletteTheme.galleryFgDisabled : win.paletteTheme.galleryFg
-                font.family: F.ui
-                font.pixelSize: 12
-                anchors.verticalCenter: parent.verticalCenter
+                anchors.fill: parent
+                radius: parent.radius
+                color: win.paletteTheme.galleryHover
+                opacity: option.down ? 1 : option.hovered ? 0.8 : 0
+                Behavior on opacity { NumberAnimation { duration: win.paletteTheme.galleryMotion } }
             }
         }
-        MouseArea {
-            id: choiceHit
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: if (!choice.checked) choice.picked()
+
+        contentItem: Item {
+            Rectangle {
+                id: indicator
+                x: 12
+                anchors.verticalCenter: parent.verticalCenter
+                width: 18
+                height: 18
+                radius: 9
+                color: option.swatch ? option.preview : "transparent"
+                border.width: option.selected && !option.swatch ? 2 : 1
+                border.color: option.selected && !option.swatch
+                    ? win.paletteTheme.galleryPrimary : win.paletteTheme.galleryControlOutline
+                Behavior on color { ColorAnimation { duration: win.paletteTheme.galleryMotion } }
+                Behavior on border.color { ColorAnimation { duration: win.paletteTheme.galleryMotion } }
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 8
+                    height: 8
+                    radius: 4
+                    color: win.paletteTheme.galleryPrimary
+                    opacity: option.selected && !option.swatch ? 1 : 0
+                    Behavior on opacity { NumberAnimation { duration: win.paletteTheme.galleryMotion } }
+                }
+            }
+
+            Text {
+                anchors.left: indicator.right
+                anchors.leftMargin: 10
+                anchors.right: option.swatch ? tick.left : parent.right
+                anchors.rightMargin: 8
+                anchors.verticalCenter: parent.verticalCenter
+                text: option.text
+                elide: Text.ElideRight
+                color: win.paletteTheme.galleryFg
+                font.family: option.font.family
+                font.pixelSize: option.font.pixelSize
+                font.weight: option.selected ? Font.DemiBold : Font.Normal
+            }
+
+            Text {
+                id: tick
+                anchors.right: parent.right
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                text: "✓"
+                color: win.paletteTheme.galleryFg
+                font.family: F.ui
+                font.pixelSize: 15
+                opacity: option.selected && option.swatch ? 1 : 0
+                Behavior on opacity { NumberAnimation { duration: win.paletteTheme.galleryMotion } }
+            }
+        }
+
+        HoverHandler { cursorShape: Qt.PointingHandCursor }
+    }
+
+    Rectangle {
+        id: pageHeader
+        width: parent.width
+        height: 78
+        color: win.paletteTheme.gallerySurface
+
+        Column {
+            x: 22
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 4
+            Heading {
+                text: "系图设置"
+                font.pixelSize: 24
+            }
+            Note { text: "管理图库、收图规则和外观" }
+        }
+
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            height: 1
+            color: win.paletteTheme.galleryOutline
         }
     }
 
     Flickable {
-        anchors.fill: parent
-        contentHeight: body.implicitHeight + 36
+        id: settingsScroll
+        anchors.top: pageHeader.bottom
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        contentHeight: body.implicitHeight + 32
         clip: true
         boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: ScrollBar {
+            policy: win.loaded && settingsScroll.contentHeight > settingsScroll.height
+                ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+            palette.mid: win.paletteTheme.galleryControlOutline
+            palette.dark: win.paletteTheme.galleryFgDim
+        }
 
         Column {
             id: body
-            x: 18
-            y: 18
-            width: parent.width - 36
-            spacing: 6
+            x: 16
+            y: 16
+            width: settingsScroll.width - 32
+            spacing: 14
             visible: win.loaded
 
-            // ---- 图库 ----
-            Heading { text: "位置" }
-            Row {
-                spacing: 8
-                width: parent.width
-                Rectangle {
-                    width: parent.width - change.width - browse.width - 16
-                    height: 28
-                    radius: 6
-                    color: win.paletteTheme.galleryInputBg
-                    border.color: pathInput.activeFocus ? win.paletteTheme.galleryAccent : win.paletteTheme.galleryControlOutline
-                    border.width: pathInput.activeFocus ? 1.5 : 1
-                    TextInput {
-                        id: pathInput
-                        anchors.fill: parent
-                        anchors.leftMargin: 8
-                        anchors.rightMargin: 8
-                        verticalAlignment: TextInput.AlignVCenter
-                        clip: true
-                        text: win.pathText
-                        onTextEdited: win.pathText = text
-                        color: !enabled && win.paletteTheme.galleryFollowsSystem
-                            ? win.paletteTheme.galleryFgDisabled : win.paletteTheme.galleryInputFg
-                        Binding on selectionColor {
-                            when: win.paletteTheme.galleryFollowsSystem
-                            value: win.paletteTheme.gallerySelectionBg
-                        }
-                        Binding on selectedTextColor {
-                            when: win.paletteTheme.galleryFollowsSystem
-                            value: win.paletteTheme.gallerySelectionFg
-                        }
-                        selectByMouse: true
-                        font.family: win.fontFamily
-                        font.pixelSize: 12
-                        enabled: !win.busy
-                        onAccepted: win.changeLibrary(text)
-                    }
-                }
-                PlainButton {
-                    id: browse
-                    text: "浏览…"
-                    enabled: !win.busy
-                    onClicked: {
-                        if (pickProc.running) return;
-                        pickProc.command = [win.shell.pythonBin, win.shell.helper, "pick-folder", win.info.libraryPath || win.shell.home];
-                        pickProc.running = true;
-                    }
-                }
-                PlainButton {
-                    id: change
-                    text: "更改"
-                    enabled: !win.busy && win.pathText.trim() !== "" && win.pathText !== win.info.libraryPath
-                    onClicked: win.changeLibrary(win.pathText)
-                }
-            }
+            Section {
+                width: body.width
+                title: "图库存储"
 
-            // 有图时问要不要搬，同 Windows 的「是 / 否 / 取消」
-            Rectangle {
-                width: parent.width
-                height: askCol.implicitHeight + 20
-                radius: 8
-                color: win.paletteTheme.galleryFrame
-                border.color: win.paletteTheme.galleryFollowsSystem
-                    ? win.paletteTheme.galleryOutline : win.paletteTheme.galleryControlOutline
-                visible: win.askMove
-                Column {
-                    id: askCol
-                    x: 10; y: 10
-                    width: parent.width - 20
+                Row {
                     spacing: 8
-                    Text {
-                        text: "把现有 " + (win.info.count || 0) + " 张图搬到新位置吗？"
-                        color: win.paletteTheme.galleryInputFg
-                        font.family: win.fontFamily
-                        font.pixelSize: 12
+                    width: parent.width
+
+                    Rectangle {
+                        width: parent.width - applyPath.width - browse.width - 16
+                        height: 38
+                        radius: 10
+                        color: win.paletteTheme.galleryInputBg
+                        border.color: pathInput.activeFocus ? win.paletteTheme.galleryPrimary
+                            : win.paletteTheme.galleryControlOutline
+                        border.width: pathInput.activeFocus ? 2 : 1
+                        Behavior on border.color { ColorAnimation { duration: win.paletteTheme.galleryMotion } }
+
+                        TextInput {
+                            id: pathInput
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            verticalAlignment: TextInput.AlignVCenter
+                            clip: true
+                            text: win.pathText
+                            onTextEdited: win.pathText = text
+                            color: enabled ? win.paletteTheme.galleryInputFg : win.paletteTheme.galleryFgDisabled
+                            selectionColor: win.paletteTheme.gallerySelectionBg
+                            selectedTextColor: win.paletteTheme.gallerySelectionFg
+                            selectByMouse: true
+                            font.family: F.ui
+                            font.pixelSize: 13
+                            enabled: !win.busy
+                            Accessible.name: "图库位置"
+                            onAccepted: win.changeLibrary(text)
+                        }
                     }
-                    Row {
+
+                    Action {
+                        id: browse
+                        text: "浏览"
+                        enabled: !win.busy && !pickProc.running
+                        onClicked: {
+                            pickProc.command = [win.shell.pythonBin, win.shell.helper, "pick-folder",
+                                win.info.libraryPath || win.shell.home];
+                            pickProc.running = true;
+                        }
+                    }
+                    Action {
+                        id: applyPath
+                        text: "应用"
+                        variant: "filled"
+                        enabled: !win.busy && win.pathText.trim() !== "" && win.pathText !== win.info.libraryPath
+                        onClicked: win.changeLibrary(win.pathText)
+                    }
+                }
+
+                Rectangle {
+                    width: parent.width
+                    height: askCol.implicitHeight + 24
+                    radius: 12
+                    color: win.paletteTheme.gallerySelected
+                    visible: win.askMove
+
+                    Column {
+                        id: askCol
+                        x: 12
+                        y: 12
+                        width: parent.width - 24
                         spacing: 8
-                        PlainButton { text: "搬过去"; onClicked: win.runMove(true) }
-                        PlainButton { text: "不搬，只换位置"; onClicked: win.runMove(false) }
-                        PlainButton { text: "取消"; onClicked: { win.askMove = false; win.pathText = win.info.libraryPath; } }
+                        Heading {
+                            width: parent.width
+                            text: "把现有 " + (win.info.count || 0) + " 张图搬到新位置吗？"
+                            font.pixelSize: 13
+                            wrapMode: Text.Wrap
+                        }
+                        Flow {
+                            width: parent.width
+                            spacing: 8
+                            Action { text: "搬过去"; variant: "filled"; onClicked: win.runMove(true) }
+                            Action { text: "不搬，只换位置"; variant: "outlined"; onClicked: win.runMove(false) }
+                            Action {
+                                text: "取消"
+                                variant: "text"
+                                onClicked: {
+                                    win.askMove = false;
+                                    win.pathText = win.info.libraryPath;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Note { text: win.status; visible: text !== ""; width: parent.width }
+
+                Rectangle {
+                    width: parent.width
+                    height: 46
+                    radius: 10
+                    color: win.paletteTheme.galleryFrame
+
+                    Note {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 10
+                        anchors.right: openFolder.left
+                        anchors.rightMargin: 8
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "共 " + (win.info.count || 0) + " 张 · 占用 " + Format.formatSize(win.info.occupied)
+                        wrapMode: Text.NoWrap
+                        elide: Text.ElideRight
+                    }
+
+                    Action {
+                        id: openFolder
+                        anchors.right: parent.right
+                        anchors.rightMargin: 4
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "打开文件夹"
+                        variant: "text"
+                        onClicked: win.shell.openLibrary()
                     }
                 }
             }
 
-            Note { text: win.status; visible: win.status !== ""; width: parent.width }
+            Section {
+                width: body.width
+                title: "自动清理与保留期"
 
-            Item { width: 1; height: 8 }
-            Heading { text: "保存时间" }
-            Flow {
-                width: parent.width
-                spacing: 14
-                Repeater {
-                    model: win.info.retentionOptions || []
-                    Choice {
-                        required property var modelData
-                        text: modelData.label
-                        checked: win.info.retentionDays === modelData.days
-                        onPicked: win.setValue("RetentionDays", modelData.days)
+                Flow {
+                    width: parent.width
+                    spacing: 8
+                    Repeater {
+                        model: win.info.retentionOptions || []
+                        delegate: Action {
+                            id: chip
+                            required property var modelData
+                            variant: "chip"
+                            implicitHeight: 34
+                            selected: win.info.retentionDays === modelData.days
+                            text: (selected ? "✓  " : "") + modelData.label
+                            onClicked: if (!selected) win.setValue("RetentionDays", modelData.days)
+                        }
                     }
                 }
-            }
-            Note { text: "过期图片会移到回收站。已收藏或仍在抽屉或绳子上的图片会保留。"; width: parent.width }
-            Note { text: "图库 " + (win.info.count || 0) + " 张 · 占用 " + win.formatSize(win.info.occupied || 0); width: parent.width }
-            Row {
-                spacing: 8
-                PlainButton {
+                Note { text: "过期图片会移到回收站。已收藏或仍在抽屉或绳子上的图片会保留。"; width: parent.width }
+                Action {
                     text: sweepNow.running ? "清理中…" : "立即清理过期"
-                    danger: true
+                    variant: "dangerOutline"
                     enabled: !win.busy && !sweepNow.running
                     onClicked: {
                         win.cleanResult = "";
@@ -418,58 +522,98 @@ FloatingWindow {
                         sweepNow.running = true;
                     }
                 }
-                PlainButton { text: "打开文件夹"; onClicked: win.shell.openLibrary() }
-                Note { text: win.cleanResult; anchors.verticalCenter: parent.verticalCenter }
+                Note { text: win.cleanResult; visible: text !== ""; width: parent.width }
             }
 
-            // ---- 通用 ----
-            Item { width: 1; height: 12 }
-            Heading { text: "自动挂上" }
-            Repeater {
-                model: win.info.collectOptions || []
-                Choice {
-                    required property var modelData
-                    text: modelData.label
-                    checked: win.info.collect === modelData.value
-                    onPicked: win.setValue("Collect", modelData.value)
-                }
-            }
-            Note { text: "拖进来的和用快捷键挂上的不受这项影响。"; width: parent.width }
+            Section {
+                width: body.width
+                title: "收图规则与界面模式"
 
-            Item { width: 1; height: 12; visible: win.shell.standalone }
-            Heading { text: "界面"; visible: win.shell.standalone }
-            Row {
-                visible: win.shell.standalone
-                enabled: win.loaded && !win.savingUi
-                spacing: 14
-                Choice {
-                    text: "抽屉"
-                    checked: win.info.ui === "drawer"
-                    onPicked: win.setValue("ui", "drawer")
+                Note { text: "自动挂上" }
+                Column {
+                    width: parent.width
+                    spacing: 3
+                    Repeater {
+                        model: win.info.collectOptions || []
+                        delegate: OptionRow {
+                            required property var modelData
+                            width: parent.width
+                            text: modelData.label
+                            selected: win.info.collect === modelData.value
+                            onClicked: if (!selected) win.setValue("Collect", modelData.value)
+                        }
+                    }
                 }
-                Choice {
-                    text: "绳子"
-                    checked: win.info.ui === "rope"
-                    onPicked: win.setValue("ui", "rope")
+                Note { text: "拖进来的和用快捷键挂上的不受这项影响。"; width: parent.width }
+
+                Rectangle {
+                    visible: win.shell.standalone
+                    width: parent.width
+                    height: 1
+                    color: win.paletteTheme.galleryOutline
                 }
-            }
-            Note {
-                visible: win.shell.standalone
-                text: win.uiStatus || (win.shell.uiOverride !== ""
-                    ? "当前界面由 XITU_UI 覆盖。"
-                    : "更改后重启系图即可切换界面。")
-                width: parent.width
+                Note { text: "界面风格"; visible: win.shell.standalone }
+
+                Rectangle {
+                    id: segments
+                    visible: win.shell.standalone
+                    enabled: !win.savingUi
+                    width: Math.min(parent.width, 244)
+                    height: 42
+                    radius: 21
+                    color: win.paletteTheme.galleryFrame
+                    border.width: 1
+                    border.color: win.paletteTheme.galleryControlOutline
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.margins: 2
+                        spacing: 2
+
+                        Repeater {
+                            model: [{ label: "抽屉", value: "drawer" }, { label: "绳子", value: "rope" }]
+                            delegate: Action {
+                                required property var modelData
+                                width: (segments.width - 6) / 2
+                                variant: "text"
+                                selected: win.info.ui === modelData.value
+                                text: (selected ? "✓  " : "") + modelData.label
+                                onClicked: win.setValue("ui", modelData.value)
+                            }
+                        }
+                    }
+                }
+                Note {
+                    visible: win.shell.standalone
+                    text: win.uiStatus || (win.shell.uiOverride !== ""
+                        ? "当前界面由 XITU_UI 覆盖。"
+                        : "更改后重启系图即可切换界面。")
+                    width: parent.width
+                }
             }
 
-            Item { width: 1; height: 12 }
-            Heading { text: "主题" }
-            Repeater {
-                model: win.paletteTheme.themeOptions
-                Choice {
-                    required property var modelData
-                    text: modelData.name
-                    checked: win.paletteTheme.themeId === modelData.id
-                    onPicked: win.paletteTheme.setTheme(modelData.id)
+            Section {
+                width: body.width
+                title: "外观与主题"
+
+                Grid {
+                    id: themeGrid
+                    width: parent.width
+                    columns: 2
+                    spacing: 8
+
+                    Repeater {
+                        model: win.paletteTheme.themeOptions
+                        delegate: OptionRow {
+                            required property var modelData
+                            width: Math.floor((themeGrid.width - themeGrid.spacing) / 2)
+                            swatch: true
+                            preview: win.paletteTheme.themePreview(modelData)
+                            text: modelData.name
+                            selected: win.paletteTheme.themeId === modelData.id
+                            onClicked: if (!selected) win.paletteTheme.setTheme(modelData.id)
+                        }
+                    }
                 }
             }
         }

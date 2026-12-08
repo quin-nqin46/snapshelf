@@ -10,6 +10,7 @@ linux/DesktopSway.qml
 linux/DrawerPanel.qml
 linux/DrawerWindow.qml
 linux/GalleryWindow.qml
+linux/M3Button.qml
 linux/Rope.qml
 linux/RopeWindow.qml
 linux/SettingsWindow.qml
@@ -18,6 +19,7 @@ linux/XituCore.qml
 linux/shell.qml
 linux/fonts.js
 linux/layout.js
+linux/ui-format.js
 linux/xitu_helper.py
 shared/themes
 linux/xitu_lib/__init__.py
