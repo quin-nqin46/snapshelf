@@ -322,7 +322,8 @@ FloatingWindow {
         color: win.paletteTheme.gallerySurface
 
         Column {
-            x: 22
+            width: Math.min(parent.width - 36, 720)
+            x: Math.round((parent.width - width) / 2)
             anchors.verticalCenter: parent.verticalCenter
             spacing: 4
             Heading {
@@ -359,9 +360,9 @@ FloatingWindow {
 
         Column {
             id: body
-            x: 16
+            width: Math.min(settingsScroll.width - 36, 720)
+            x: Math.round((settingsScroll.width - width) / 2)
             y: 16
-            width: settingsScroll.width - 32
             spacing: 14
             visible: win.loaded
 
