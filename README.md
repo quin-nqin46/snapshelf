@@ -2,16 +2,16 @@
   <img src="windows/Assets/xitu-256.png" width="92" alt="Xitu icon">
 </p>
 
-<h1 align="center">Xitu 系图</h1>
+<h1 align="center">SnapShelf</h1>
 
 <p align="center">
-  <b>Keep new screenshots within reach at the top of your screen — copy, open, or drag straight into chat.</b><br>
-  A lightweight cross-platform screenshot clothesline and temporary gallery for Windows and Linux (Wayland).
+  <b>A floating shelf & clothesline for your recent screenshots — copy, open, or drag straight into chat.</b><br>
+  Lightweight cross-platform screenshot shelf and Material Design 3 gallery for Windows and Linux (Wayland).
 </p>
 
 <p align="center">
-  <a href="https://github.com/quin-nqin46/xitu/releases/latest"><img src="https://img.shields.io/github/v/release/quin-nqin46/xitu?style=flat-square&color=3D6FE0&label=release" alt="Latest Release"></a>
-  <a href="https://github.com/quin-nqin46/xitu/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/quin-nqin46/xitu/build.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
+  <a href="https://github.com/quin-nqin46/snapshelf/releases/latest"><img src="https://img.shields.io/github/v/release/quin-nqin46/snapshelf?style=flat-square&color=3D6FE0&label=release" alt="Latest Release"></a>
+  <a href="https://github.com/quin-nqin46/snapshelf/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/quin-nqin46/snapshelf/build.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b5302a?style=flat-square" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Windows-.NET%208%20%2F%20WPF-2e3440?style=flat-square" alt="Windows">
   <img src="https://img.shields.io/badge/Linux-Wayland%20%2B%20Quickshell-c8a57a?style=flat-square" alt="Linux">
@@ -70,14 +70,14 @@
 
 ### Windows (10 / 11 x64)
 
-1. Download `Xitu-<version>-win-x64.zip` from [Releases](https://github.com/quin-nqin46/xitu/releases/latest) and extract it to a permanent folder (e.g. `D:\Apps\Xitu\`).
-2. Run `Xitu.exe` (self-contained .NET 8 build, no separate runtime required).
+1. Download `SnapShelf-<version>-win-x64.zip` from [Releases](https://github.com/quin-nqin46/snapshelf/releases/latest) and extract it to a permanent folder (e.g. `D:\Apps\SnapShelf\`).
+2. Run `SnapShelf.exe` (self-contained .NET 8 build, no separate runtime required).
    > If Windows SmartScreen warns on first launch (unsigned open-source build), click **More info** → **Run anyway**.
 3. Right-click the tray icon for **Start at login**, theme switching, and Settings. Default capture hotkey is `Ctrl+Shift+A` (customizable in Settings if another app owns it).
 
 ### Linux (Wayland + Quickshell)
 
-1. Download and extract `xitu-<version>-linux.tar.gz` from [Releases](https://github.com/quin-nqin46/xitu/releases/latest), or `git clone` this repository.
+1. Download and extract `snapshelf-<version>-linux.tar.gz` from [Releases](https://github.com/quin-nqin46/snapshelf/releases/latest), or `git clone` this repository.
 2. Run from the extracted folder or repository root:
 
 ```sh
@@ -88,10 +88,10 @@ The installer never invokes `sudo` — it checks dependencies and prints your di
 
 | Command | Action |
 |---|---|
-| `xitu` | Toggle drawer/rope (starts Xitu if not running) |
-| `xitu capture` | Trigger built-in capture (`Ctrl+Shift+A` by default) |
-| `xitu gallery` / `xitu settings` | Open the Gallery / Settings window |
-| `xitu quit` | Stop the running instance |
+| `snapshelf` | Toggle drawer/rope (starts SnapShelf if not running; `xitu` alias also provided) |
+| `snapshelf capture` | Trigger built-in capture (`Ctrl+Shift+A` by default) |
+| `snapshelf gallery` / `snapshelf settings` | Open the Gallery / Settings window |
+| `snapshelf quit` | Stop the running instance |
 | `sh linux/install.sh --reconfigure` | Overwrite desktop shortcut & autostart snippets |
 | `sh linux/install.sh --uninstall` | Remove app & installer hooks (keeps library & settings) |
 
@@ -171,7 +171,7 @@ python3 -m pytest linux/tests/
 sh linux/dev.sh
 ```
 
-IPC commands (`xitu <cmd>` or `qs ipc -p linux call xitu <cmd>`):
+IPC commands (`snapshelf <cmd>` or `qs ipc -p linux call xitu <cmd>`):
 `toggle` · `peek` · `clear` · `hang <path>` · `openLibrary` · `gallery` · `closeGallery` · `settings` · `capture` · `quit` · `setTheme <id>` · `themes` · `nextTheme` · `appInfo`
 
 </details>

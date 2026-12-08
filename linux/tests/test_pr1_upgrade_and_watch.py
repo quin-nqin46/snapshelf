@@ -157,7 +157,8 @@ def test_install_sh_upgrade_preserve_rollback_and_uninstall(tmp_path):
     app = home / ".local" / "share" / "Xitu" / "app"
     assert (app / "linux" / "xitu_helper.py").is_file()
     assert (app / "shared" / "themes" / "polaroid-blue.json").is_file()
-    assert (home / ".local" / "bin" / "xitu").is_file()
+    assert (home / ".local" / "bin" / "snapshelf").is_file()
+    assert (home / ".local" / "bin" / "xitu").is_symlink()
 
     # 2. 升级默认保留用户自定义快捷键
     xitu_conf = hypr_dir / "xitu.conf"

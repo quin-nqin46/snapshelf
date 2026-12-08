@@ -1,8 +1,8 @@
 name: Release
 
 # 推一个 v* 标签（例如 git tag v0.2.0 && git push origin v0.2.0）就打包并发一个 GitHub Release：
-#   Xitu-<版本>-win-x64.zip   Windows 单文件，自带 .NET 运行时，不用另装
-#   xitu-<版本>-linux.tar.gz  Linux 绳子版 + install.sh
+#   SnapShelf-<版本>-win-x64.zip   Windows 单文件，自带 .NET 运行时，不用另装
+#   snapshelf-<版本>-linux.tar.gz  Linux 版 + install.sh
 # 也可以在 Actions 页面手动运行，填上标签（例如 v0.2.0）：会在当前提交上建这个标签并发 Release。
 # 改到打包相关文件的 PR 也会跑一遍打包和冒烟测试，只是不发 Release。
 on:
@@ -85,18 +85,18 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          $stage = "stage/Xitu"
+          $stage = "stage/SnapShelf"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item publish/Xitu.exe, LICENSE, NOTICE $stage
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Xitu-${env:VERSION}-win-x64.zip"
+          Copy-Item publish/SnapShelf.exe, LICENSE, NOTICE $stage
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/SnapShelf-${env:VERSION}-win-x64.zip"
           Get-ChildItem dist | Format-Table Name, Length
 
       - name: Smoke test the release ZIP
         shell: pwsh
         run: |
-          $unpacked = Join-Path $env:RUNNER_TEMP "Xitu release unpacked"
-          Expand-Archive -LiteralPath "dist/Xitu-${env:VERSION}-win-x64.zip" -DestinationPath $unpacked
-          ./.github/scripts/windows-smoke.ps1 -Executable (Join-Path $unpacked "Xitu.exe") -OutputDirectory smoke
+          $unpacked = Join-Path $env:RUNNER_TEMP "SnapShelf release unpacked"
+          Expand-Archive -LiteralPath "dist/SnapShelf-${env:VERSION}-win-x64.zip" -DestinationPath $unpacked
+          ./.github/scripts/windows-smoke.ps1 -Executable (Join-Path $unpacked "SnapShelf.exe") -OutputDirectory smoke
 
       - uses: actions/upload-artifact@v4
         with:
@@ -115,7 +115,7 @@ jobs:
 
       - name: Pack
         run: |
-          name="xitu-${VERSION}"
+          name="snapshelf-${VERSION}"
           mkdir -p "stage/$name/linux" dist
           while IFS= read -r raw || [ -n "$raw" ]; do
             entry=$(printf '%s' "$raw" | sed 's/#.*$//' | xargs)
@@ -141,17 +141,18 @@ jobs:
           sudo apt-get update -q >/dev/null
           sudo apt-get install -y -q python3-pil >/dev/null
           work=$(mktemp -d)
-          tar -C "$work" -xzf "dist/xitu-${VERSION}-linux.tar.gz"
+          tar -C "$work" -xzf "dist/snapshelf-${VERSION}-linux.tar.gz"
           export HOME="$work/home"
           # 跑器上设了 XDG_CONFIG_HOME 等，指向真实 HOME；清掉才是一个全新用户
           unset XDG_CONFIG_HOME XDG_DATA_HOME
           mkdir -p "$HOME/.config/hypr" && echo "# test" > "$HOME/.config/hypr/hyprland.conf"
           mkdir -p "$HOME/.config/sway" && echo "# test" > "$HOME/.config/sway/config"
           mkdir -p "$HOME/.config/niri" && echo "binds {}" > "$HOME/.config/niri/config.kdl"
-          cd "$work/xitu-${VERSION}"
+          cd "$work/snapshelf-${VERSION}"
           sh linux/install.sh --check || true
           sh linux/install.sh --yes
           app="$HOME/.local/share/Xitu/app"
+          test -x "$HOME/.local/bin/snapshelf"
           test -x "$HOME/.local/bin/xitu"
           grep -q "xitu start" "$HOME/.config/hypr/xitu.conf"
           grep -q "source = $HOME/.config/hypr/xitu.conf" "$HOME/.config/hypr/hyprland.conf"
@@ -227,7 +228,7 @@ jobs:
           # 手动运行时标签由这里在当前提交上新建
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           target_commitish: ${{ github.sha }}
-          name: 系图 ${{ github.event.inputs.tag || github.ref_name }}
+          name: SnapShelf ${{ github.event.inputs.tag || github.ref_name }}
           files: dist/*
           generate_release_notes: true
           prerelease: ${{ contains(github.event.inputs.tag || github.ref_name, '-') }}

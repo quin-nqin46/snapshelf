@@ -38,7 +38,7 @@ jobs:
 
       - name: Render theme previews
         shell: pwsh
-        run: ./.github/scripts/windows-smoke.ps1 -Executable publish/Xitu.exe -OutputDirectory theme-previews
+        run: ./.github/scripts/windows-smoke.ps1 -Executable publish/SnapShelf.exe -OutputDirectory theme-previews
 
       - uses: actions/upload-artifact@v4
         with:
@@ -48,7 +48,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: xitu-win-x64
+          name: snapshelf-win-x64
           path: publish/
           retention-days: 14
 
