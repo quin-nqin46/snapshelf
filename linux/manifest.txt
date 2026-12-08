@@ -1,0 +1,22 @@
+# 系图 Linux 端发布与安装统一文件清单（相对于仓库根目录）
+# release.yml 打包与 linux/install.sh 安装共用此清单，新增运行时文件只需改此处。
+linux/CaptureFlight.qml
+linux/CaptureSelection.qml
+linux/Card.qml
+linux/Desktop.qml
+linux/DesktopHyprland.qml
+linux/DesktopKWin.qml
+linux/DesktopSway.qml
+linux/DrawerPanel.qml
+linux/DrawerWindow.qml
+linux/GalleryWindow.qml
+linux/Rope.qml
+linux/RopeWindow.qml
+linux/SettingsWindow.qml
+linux/ThemeEngine.qml
+linux/XituCore.qml
+linux/shell.qml
+linux/fonts.js
+linux/layout.js
+linux/xitu_helper.py
+shared/themes

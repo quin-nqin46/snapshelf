@@ -20,9 +20,10 @@
   sweep [绳上路径]...    过期清理（同 Windows Retention.cs）：超过 RetentionDays、没收藏、不在绳上的进回收站，
                          输出清理张数。RetentionDays 为 0（永久）时什么也不做
   reveal <路径>          在文件管理器中显示。只对 IsOwned 生效
-  screenshot-dir         每行一个要盯的截图文件夹（只列已存在的，不建）：$XITU_SCREENSHOT_DIR；否则
-                         XDG_SCREENSHOTS_DIR；否则「图片」下的 Screenshots / 屏幕截图 和「图片」根目录
-  watch-shots            exec 成 inotifywait 盯上面这些文件夹，每个新文件一行路径
+  screenshot-dir         每行一个要盯的截图文件夹（只列已存在的，不建）：$XITU_SCREENSHOT_DIR /
+                         $OMASNAP_SCREENSHOT_DIR / $OMARCHY_SCREENSHOT_DIR；否则 XDG_SCREENSHOTS_DIR；
+                         否则「图片」下的 Screenshots / 屏幕截图 和「图片」根目录
+  watch-shots            盯上面这些文件夹（含首次创建目录自动挂载与补扫），每行输出 JSON 事件 {"event","path"}
   check-deps [--notify]  列出缺的依赖；--notify 时缺必需的就弹一次通知
   theme-current          输出当前主题（缺字段已补上）的一行 JSON
   theme-list             每行「id 显示名」
@@ -64,7 +65,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 HOME = Path.home()
-DATA = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "Xitu"
+_DATA_ENV = os.environ.get("XITU_DATA_DIR", "").strip()
+DATA = Path(_DATA_ENV).expanduser() if _DATA_ENV else Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "Xitu"
 STATE_FILE = DATA / "state.json"
 SETTINGS_FILE = DATA / "settings.json"
 HASH_CACHE = DATA / "hashes.json"
@@ -83,6 +85,7 @@ PLAIN_TEXT_ATOMS = ("utf8_string", "string", "text", "compound_text")
 OWN_CLIP_SECONDS = 30
 CLIP_MATCH_SECONDS = 15
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 FETCH_TIMEOUT = 15
 FETCH_MAX = 30 * 1024 * 1024
 
@@ -120,16 +123,37 @@ def _xdg_screenshots_dir():
     return None
 
 
+def _env_screenshot_dir():
+    """显式环境变量指定的截图目录：XITU_SCREENSHOT_DIR > OMASNAP_SCREENSHOT_DIR > OMARCHY_SCREENSHOT_DIR。"""
+    for var in ("XITU_SCREENSHOT_DIR", "OMASNAP_SCREENSHOT_DIR", "OMARCHY_SCREENSHOT_DIR"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            return Path(val).expanduser()
+    return None
+
+
+def configured_screenshot_targets():
+    """期望监听的截图文件夹列表 [(文件夹, 只认像截图的文件名)]，包含尚未创建的目录。"""
+    env_dir = _env_screenshot_dir()
+    if env_dir is not None:
+        return [(env_dir, False)]
+    xdg = _xdg_screenshots_dir()
+    if xdg is not None:
+        return [(xdg, False)]
+    pics = pictures_dir()
+    return [(pics / "Screenshots", False), (pics / "屏幕截图", False), (pics, True)]
+
+
 def screenshot_dirs():
     """要盯的截图文件夹，[(文件夹, 只认像截图的文件名)]。不建文件夹：只返回已经存在的。
 
-    设了 $XITU_SCREENSHOT_DIR 就只盯它；否则 XDG_SCREENSHOTS_DIR（grimblast 等用它）；
+    设了 $XITU_SCREENSHOT_DIR / $OMASNAP_SCREENSHOT_DIR / $OMARCHY_SCREENSHOT_DIR 就只盯它；
+    否则 XDG_SCREENSHOTS_DIR（grimblast 等用它）；
     都没有时盯「图片」下的 Screenshots / 屏幕截图，再加「图片」根目录本身——grim、grimblast、hyprshot
     没配置时都存在那里。根目录里别的图也很多，只收文件名像截图的（见 SHOT_NAME）。"""
-    env = os.environ.get("XITU_SCREENSHOT_DIR", "").strip()
-    if env:
-        d = Path(env).expanduser()
-        return [(d, False)] if d.is_dir() else []
+    env_dir = _env_screenshot_dir()
+    if env_dir is not None:
+        return [(env_dir, False)] if env_dir.is_dir() else []
     xdg = _xdg_screenshots_dir()
     if xdg is not None and xdg.is_dir():
         return [(xdg, False)]
@@ -476,13 +500,30 @@ def cmd_fetch(url):
                 pass
 
 
-def cmd_auto_import(path):
+def _is_complete_png_bytes(data):
+    return data.startswith(PNG_SIGNATURE) and data.endswith(PNG_IEND)
+
+
+def cmd_auto_import(path, created=False):
     """截图文件夹里的新文件。Collect 为 own 时不收，什么也不输出。"""
-    if collect_mode(load_settings()) == "own":
+    if collect_mode(load_settings()) == "own" or not is_screenshot_file(path):
         return 0
-    if not is_screenshot_file(path):
+    if not created:
+        return cmd_import(path, "截图")
+
+    # Omasnap 已经写完匿名临时文件，发布文件名时只有 CREATE。
+    # 普通文件也会先触发 CREATE。此时只接收已经写到 IEND 的 PNG，其余等 CLOSE_WRITE。
+    path = Path(path)
+    if path.suffix.lower() != ".png" or not path.is_file():
         return 0
-    return cmd_import(path, "截图")
+    try:
+        data = path.read_bytes()
+        when = datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError:
+        return 0
+    if not _is_complete_png_bytes(data):
+        return 0
+    return _emit_imported(import_bytes(data, "截图", when))
 
 
 def cmd_import(path, label):
@@ -641,9 +682,23 @@ def cmd_load_state():
 
 def cmd_save_state(paths):
     DATA.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"Paths": paths}, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(STATE_FILE)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=DATA, prefix=".state.", suffix=".tmp", mode="w", encoding="utf-8", delete=False
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(json.dumps({"Paths": paths}, ensure_ascii=False, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, STATE_FILE)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     return 0
 
 
@@ -679,19 +734,149 @@ def cmd_run(args):
     os.execvp(args[0], args)
 
 
+def _nearest_existing_parent(path):
+    """返回尚未创建的路径的最近已存在祖先目录。"""
+    cur = path.parent
+    while cur != cur.parent:
+        if cur.is_dir():
+            return cur
+        cur = cur.parent
+    return cur if cur.is_dir() else None
+
+
+def _watch_plan():
+    """返回 (active_dirs, missing_targets, parent_watches)。
+    active_dirs: 已存在的截图目标目录（resolve 后的 Path 集合）
+    missing_targets: 尚未创建的截图目标目录列表
+    parent_watches: 为发现缺失目录创建而额外订阅的最近祖先目录集合
+    """
+    active = []
+    missing = []
+    for d, _ in configured_screenshot_targets():
+        if d.is_dir():
+            active.append(d)
+        else:
+            missing.append(d)
+    active_resolved = {d.resolve() for d in active}
+    parents = []
+    seen = set(active_resolved)
+    for m in missing:
+        p = _nearest_existing_parent(m)
+        if p is not None:
+            pr = p.resolve()
+            if pr not in seen:
+                seen.add(pr)
+                parents.append(p)
+    return active, missing, parents
+
+
+def _emit_watch_event(event, path):
+    sys.stdout.write(json.dumps({"event": event, "path": str(path)}, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _rescan_new_dir(directory, since_ts):
+    """新出现的截图目录里补扫自 since_ts 以来写入的图片文件。"""
+    try:
+        entries = sorted(directory.iterdir(), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.is_file():
+            continue
+        if entry.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+            continue
+        try:
+            if entry.stat().st_mtime >= since_ts - 2.0:
+                _emit_watch_event("RESCAN", entry)
+        except OSError:
+            continue
+
+
 def cmd_watch_shots():
-    """盯截图文件夹，每个新文件输出一行完整路径（交给 auto-import 判断）。exec 成 inotifywait。
-    一个文件夹都没有、或没装 inotifywait 时记日志后等 5 分钟再退出，免得界面那边每 5 秒重启一次。"""
+    """盯截图文件夹（含尚未创建目录的最近祖先），每行输出 JSON 事件 {"event","path"}。
+    当缺失的目标目录被首次创建时自动补扫新文件并重新挂载 inotifywait。"""
     import shutil
-    dirs = [str(d) for d, _ in screenshot_dirs()]
-    if not dirs:
-        log("没有可盯的截图文件夹（可设 XITU_SCREENSHOT_DIR），5 分钟后再看")
-    elif not shutil.which("inotifywait"):
+    if not shutil.which("inotifywait"):
         log("没装 inotifywait（inotify-tools），截图文件夹不会自动挂上")
-    else:
-        os.execvp("inotifywait", ["inotifywait", "-m", "-q", "-e", "close_write,moved_to", "--format", "%w%f"] + dirs)
-    time.sleep(300)
-    return 0
+        time.sleep(300)
+        return 0
+
+    while True:
+        active, missing, parents = _watch_plan()
+        watch_dirs = [str(d) for d in active] + [str(p) for p in parents]
+        if not watch_dirs:
+            log("没有可盯的截图文件夹（可设 XITU_SCREENSHOT_DIR），60 秒后再看")
+            time.sleep(60)
+            continue
+
+        active_resolved = {d.resolve() for d in active}
+        missing_targets = list(missing)
+        started_at = time.time()
+        proc = subprocess.Popen(
+            ["inotifywait", "-m", "-q", "-e", "create,close_write,moved_to", "--format", "%e\t%w%f", *watch_dirs],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        need_rearm = False
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = raw.rstrip("\r\n")
+                sep = line.find("\t")
+                if sep < 0:
+                    continue
+                ev_str, file_path = line[:sep], line[sep + 1:]
+                events = set(ev_str.split(","))
+                p = Path(file_path)
+
+                if missing_targets and ("ISDIR" in events or p.is_dir()):
+                    # 检查是否有缺失目录或其祖先刚被创建
+                    newly_ready = [m for m in missing_targets if m.is_dir()]
+                    if newly_ready:
+                        for d in newly_ready:
+                            _rescan_new_dir(d, started_at)
+                        need_rearm = True
+                        break
+                    # 若只是中间祖先目录出现，也重挂以盯更近的父目录
+                    try:
+                        p_res = p.resolve()
+                        if any(p_res in m.parents for m in missing_targets):
+                            need_rearm = True
+                            break
+                    except OSError:
+                        pass
+                    continue
+
+                if "ISDIR" in events:
+                    continue
+                try:
+                    parent_res = p.parent.resolve()
+                except OSError:
+                    continue
+                if parent_res not in active_resolved:
+                    continue
+                if "CLOSE_WRITE" in events:
+                    primary = "CLOSE_WRITE"
+                elif "MOVED_TO" in events:
+                    primary = "MOVED_TO"
+                elif "CREATE" in events:
+                    primary = "CREATE"
+                else:
+                    primary = ev_str
+                _emit_watch_event(primary, file_path)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+
+        if not need_rearm:
+            return proc.returncode or 0
 
 
 # 启动时查一遍。(命令, 用途, 是否必需)。必需的缺了会弹一次通知。
@@ -1880,7 +2065,7 @@ def main(argv):
         if cmd == "import":
             return cmd_import(args[0], args[1] if len(args) > 1 else "文件")
         if cmd == "auto-import":
-            return cmd_auto_import(args[0])
+            return cmd_auto_import(args[0], created="--created" in args[1:])
         if cmd == "import-b64":
             return cmd_import_b64(args[0] if args else "拖入")
         if cmd == "fetch":

@@ -1,13 +1,13 @@
 #!/bin/sh
-# 系图 Linux 版安装脚本。在仓库或发布包的根目录运行：sh linux/install.sh
+# 系图 Linux 版安装与升级脚本。在仓库或发布包的根目录运行：sh linux/install.sh
 #
-#   sh linux/install.sh            检查依赖，装到 ~/.local/share/Xitu/app，装命令 ~/.local/bin/xitu，
-#                                  按桌面写开机自启和 Ctrl+Shift+A 截图：
-#                                    Hyprland ~/.config/hypr/xitu.conf、Sway ~/.config/sway/xitu.conf（问要不要接进主配置），
-#                                    niri 打印要加进 config.kdl 的几行，KDE 写 XDG 自启并登记全局快捷键
-#   sh linux/install.sh --yes      不问，直接接进 hyprland.conf / sway config 并启动
-#   sh linux/install.sh --check    只检查依赖，打印安装命令
-#   sh linux/install.sh --uninstall  删掉程序、命令和上面写的配置（图库、设置、绳上条目都留着）
+#   sh linux/install.sh                安装或升级到 ~/.local/share/Xitu/app，安装命令 ~/.local/bin/xitu；
+#                                      首次安装按桌面写开机自启和 Ctrl+Shift+A 截图，升级默认保留用户自定义配置
+#   sh linux/install.sh --yes          非交互自动确认接进 hyprland.conf / sway config
+#   sh linux/install.sh --reconfigure  升级时强制重写桌面配置片段（会覆盖自定义快捷键）
+#   sh linux/install.sh --no-start     只安装/升级文件，不自动启动或重启系图
+#   sh linux/install.sh --check        只检查依赖，打印安装命令
+#   sh linux/install.sh --uninstall    删掉程序、命令和安装器写入的配置（图库、设置和日志都保留）
 #
 # 不会用 sudo 装任何东西：缺的包只打印安装命令，由你自己运行。
 set -eu
@@ -29,24 +29,67 @@ KDE_SHORTCUT_NAME=org.xitu.Capture.desktop
 KDE_SHORTCUT="$DATA_HOME/applications/$KDE_SHORTCUT_NAME"
 KDE_ACTION="['$KDE_SHORTCUT_NAME', '_launch', '系图截图', '系图截图']"
 KDE_KEY=$((0x04000000 + 0x02000000 + 0x41))
+MANIFEST="$SRC/linux/manifest.txt"
+LOCK_DIR="$DATA_HOME/Xitu/.install.lock"
 
 mode=install
 yes=0
+reconfigure=0
+no_start=0
 for a in "$@"; do
     case "$a" in
         --check) mode=check ;;
         --uninstall) mode=uninstall ;;
         --yes|-y) yes=1 ;;
-        -h|--help) sed -n '2,13p' "$0"| sed 's/^# \{0,1\}//'; exit 0 ;;
-        *) echo "不认识的参数：$a（--help 看用法）" >&2; exit 2 ;;
+        --reconfigure) reconfigure=1 ;;
+        --no-start) no_start=1 ;;
+        -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "不认识的参数：${a}（--help 看用法）" >&2; exit 2 ;;
     esac
 done
 
 say() { printf '%s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# 统一解析实际使用的 qs 与 python3，依赖检查与生成启动器绑定同一解释器
+QS_BIN=${XITU_QS:-$(command -v qs 2>/dev/null || true)}
+PY_BIN=${XITU_PYTHON:-$(command -v python3 2>/dev/null || true)}
+
+# ---- 安装锁与清理 ----
+LOCK_HELD=0
+STAGE_DIR=""
+cleanup() {
+    if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+        rm -rf "$STAGE_DIR"
+    fi
+    if [ "$LOCK_HELD" = 1 ]; then
+        rm -rf "$LOCK_DIR"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+acquire_lock() {
+    mkdir -p "$DATA_HOME/Xitu"
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+        LOCK_HELD=1
+        return 0
+    fi
+    old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
+        rm -rf "$LOCK_DIR"
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+            LOCK_HELD=1
+            return 0
+        fi
+    fi
+    say "另一个系图安装/卸载进程正在运行（锁：${LOCK_DIR}）。" >&2
+    exit 1
+}
+
 # ---- 当前桌面 ----
-# 支持 Hyprland、Sway、niri 和 KDE Plasma 的 Wayland 会话。
+# 支持 Hyprland、Sway、niri、KDE Plasma 及其他支持 wlr-layer-shell 的 Wayland 会话。
 desktop=other
 cur=$(printf '%s' "${XDG_CURRENT_DESKTOP:-}:${XDG_SESSION_DESKTOP:-}" | tr '[:upper:]' '[:lower:]')
 if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then desktop=hyprland
@@ -115,7 +158,9 @@ need_optional=""
 check_one() {  # 命令 必需(1/0) 用途
     ok=0
     if [ "$1" = pillow ]; then
-        have python3 && python3 -c 'import PIL' >/dev/null 2>&1 && ok=1
+        [ -n "$PY_BIN" ] && "$PY_BIN" -c 'import PIL' >/dev/null 2>&1 && ok=1
+    elif [ "$1" = qs ]; then
+        [ -n "$QS_BIN" ] && [ -x "$QS_BIN" ] && ok=1
     else
         have "$1" && ok=1
     fi
@@ -132,9 +177,11 @@ check_one() {  # 命令 必需(1/0) 用途
 
 check_deps() {
     say "检查依赖："
-    if ! have python3; then
+    if [ -z "$PY_BIN" ]; then
         say "  ✗ python3（必需）"
         need_required="$need_required python3"
+    else
+        say "  ✓ python3 ($PY_BIN)"
     fi
     check_one qs 1 "Quickshell，界面运行时"
     check_one pillow 1 "Pillow，读写图片"
@@ -163,7 +210,6 @@ check_deps() {
             *) say "  ? 没认出桌面。支持 layer-shell 的 Wayland 合成器一般能用；多屏和全屏判断要合成器支持 wlr-foreign-toplevel。" ;;
         esac
     fi
-    # wl-paste 和 wl-copy 同一个包，去重
     # shellcheck disable=SC2086
     req=$(printf '%s\n' $need_required | sort -u | xargs)
     # shellcheck disable=SC2086
@@ -240,10 +286,105 @@ EOF
     say "已登记 KDE 截图快捷键 Ctrl+Shift+A。"
 }
 
+# 按精确目标行移除安装器写入的 hook 行（以及紧邻其前的 "# 系图" 注释），不误删用户其他行
+remove_hook_line() {  # 配置文件 精确包含目标路径的串
+    cfg=$1
+    target=$2
+    [ -f "$cfg" ] || return 1
+    grep -Fq "$target" "$cfg" || return 1
+    tmp_cfg=$(mktemp "${cfg}.xitu.XXXXXX")
+    awk -v tgt="$target" '
+        {
+            if (prev_comment) {
+                if (index($0, tgt) > 0) {
+                    prev_comment = 0
+                    next
+                }
+                print "# 系图"
+                prev_comment = 0
+            }
+            if ($0 == "# 系图") {
+                prev_comment = 1
+                next
+            }
+            if (index($0, tgt) > 0) {
+                next
+            }
+            print
+        }
+        END {
+            if (prev_comment) print "# 系图"
+        }
+    ' "$cfg" > "$tmp_cfg"
+    mv "$tmp_cfg" "$cfg"
+    return 0
+}
+
+# 读取 manifest.txt 复制全部运行时文件，缺文件立即失败
+stage_from_manifest() {  # 源根目录 目标暂存目录
+    src_root=$1
+    dst_root=$2
+    if [ ! -f "$MANIFEST" ]; then
+        say "找不到发布清单 $MANIFEST" >&2
+        return 1
+    fi
+    while IFS= read -r raw || [ -n "$raw" ]; do
+        entry=$(printf '%s' "$raw" | sed 's/#.*$//' | xargs)
+        [ -z "$entry" ] && continue
+        src_item="$src_root/$entry"
+        if [ ! -e "$src_item" ]; then
+            say "发布清单中的文件缺失：$entry" >&2
+            return 1
+        fi
+        dst_item="$dst_root/$entry"
+        mkdir -p "$(dirname "$dst_item")"
+        if [ -d "$src_item" ]; then
+            cp -R "$src_item" "$dst_item"
+        else
+            cp "$src_item" "$dst_item"
+        fi
+    done < "$MANIFEST"
+    cp "$MANIFEST" "$dst_root/linux/manifest.txt"
+    [ -f "$src_root/VERSION" ] && cp "$src_root/VERSION" "$dst_root/"
+    return 0
+}
+
+ipc_alive() {  # qs_bin app_linux_dir
+    [ -n "$1" ] && [ -d "$2" ] && "$1" ipc -p "$2" call xitu themes >/dev/null 2>&1
+}
+
+wait_stopped() {  # qs_bin app_linux_dir
+    i=0
+    while [ "$i" -lt 30 ]; do
+        if ! ipc_alive "$1" "$2"; then return 0; fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+wait_started() {  # qs_bin app_linux_dir
+    i=0
+    while [ "$i" -lt 30 ]; do
+        if "$1" ipc -p "$2" call xitu appInfo >/dev/null 2>&1 || ipc_alive "$1" "$2"; then
+            return 0
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+start_detached() {  # bin_path
+    (setsid "$1" start >/dev/null 2>&1 &) 2>/dev/null || (nohup "$1" start >/dev/null 2>&1 &)
+}
+
 # ---- 卸载 ----
-if [ $mode = uninstall ]; then
-    if have qs && [ -d "$APP/linux" ]; then
-        qs ipc -p "$APP/linux" call xitu quit >/dev/null 2>&1 || true
+if [ "$mode" = uninstall ]; then
+    acquire_lock
+    if [ -n "$QS_BIN" ] && [ -d "$APP/linux" ]; then
+        "$QS_BIN" ipc -p "$APP/linux" call xitu quit >/dev/null 2>&1 || true
+        wait_stopped "$QS_BIN" "$APP/linux" || true
     fi
     rm -rf "$APP"
     [ -f "$BIN/xitu" ] && grep -q 'Xitu/app' "$BIN/xitu" && rm -f "$BIN/xitu"
@@ -255,13 +396,11 @@ if [ $mode = uninstall ]; then
         fi
         rm -f "$KDE_SHORTCUT"
     fi
-    if [ -f "$HYPR_CONF" ] && grep -q 'xitu.conf' "$HYPR_CONF"; then
-        sed -i -e '/xitu\.conf/d' -e '/^# 系图$/d' "$HYPR_CONF"
-        say "已从 hyprland.conf 去掉 source xitu.conf 那一行。"
+    if remove_hook_line "$HYPR_CONF" "$XITU_CONF"; then
+        say "已从 hyprland.conf 去掉 source ${XITU_CONF}。"
     fi
-    if [ -f "$SWAY_CONF" ] && grep -q 'xitu.conf' "$SWAY_CONF"; then
-        sed -i -e '/xitu\.conf/d' -e '/^# 系图$/d' "$SWAY_CONF"
-        say "已从 Sway 的 config 去掉 include xitu.conf 那一行。"
+    if remove_hook_line "$SWAY_CONF" "$SWAY_XITU"; then
+        say "已从 Sway 的 config 去掉 include ${SWAY_XITU}。"
     fi
     if [ -f "$NIRI_DIR/config.kdl" ] && grep -q 'xitu' "$NIRI_DIR/config.kdl"; then
         say "niri 的 config.kdl 里还有系图的几行（spawn-at-startup 和 Ctrl+Shift+A），请自己删掉。"
@@ -270,51 +409,85 @@ if [ $mode = uninstall ]; then
     exit 0
 fi
 
-if [ $mode = check ]; then
+if [ "$mode" = check ]; then
     check_deps
     exit $?
 fi
 
-# ---- 安装 ----
-if [ ! -f "$SRC/linux/shell.qml" ] || [ ! -d "$SRC/shared/themes" ]; then
-    say "找不到 linux/shell.qml 或 shared/themes。请在仓库或发布包解压出来的目录里运行：sh linux/install.sh" >&2
+# ---- 安装 / 升级 ----
+if [ ! -f "$SRC/linux/shell.qml" ] || [ ! -d "$SRC/shared/themes" ] || [ ! -f "$MANIFEST" ]; then
+    say "找不到 linux/shell.qml、shared/themes 或 linux/manifest.txt。请在仓库或发布包解压出来的目录里运行：sh linux/install.sh" >&2
     exit 1
 fi
+
+acquire_lock
 
 deps_ok=1
 check_deps || deps_ok=0
 say ""
 
-# 程序文件：linux/ 和 shared/ 保持仓库里的相对位置（助手按 ../shared/themes 找内置主题）
-tmp="$APP.new"
-rm -rf "$tmp"
-mkdir -p "$tmp/linux" "$tmp/shared"
-for f in "$SRC"/linux/*.qml "$SRC"/linux/*.js "$SRC"/linux/xitu_helper.py; do
-    cp "$f" "$tmp/linux/"
-done
-cp -R "$SRC/shared/themes" "$tmp/shared/"
-[ -f "$SRC/VERSION" ] && cp "$SRC/VERSION" "$tmp/"
-rm -rf "$APP"
-mv "$tmp" "$APP"
+is_upgrade=0
+was_running=0
+BACKUP_DIR=""
+if [ -d "$APP" ]; then
+    is_upgrade=1
+    if ipc_alive "$QS_BIN" "$APP/linux"; then
+        was_running=1
+        say "检测到系图正在运行，先停止旧实例再切换版本…"
+        "$QS_BIN" ipc -p "$APP/linux" call xitu quit >/dev/null 2>&1 || true
+        wait_stopped "$QS_BIN" "$APP/linux" || true
+    fi
+fi
+
+# 按 manifest.txt 准备暂存目录（任一文件缺失直接失败，绝不碰现有 $APP）
+STAGE_DIR=$(mktemp -d "$DATA_HOME/Xitu/app.stage.XXXXXX")
+stage_from_manifest "$SRC" "$STAGE_DIR"
+
+# 原子切换：先备份旧版本，再移入新版本
+if [ "$is_upgrade" = 1 ]; then
+    BACKUP_DIR=$(mktemp -d "$DATA_HOME/Xitu/app.prev.XXXXXX")
+    rmdir "$BACKUP_DIR"
+    mv "$APP" "$BACKUP_DIR"
+fi
+if ! mv "$STAGE_DIR" "$APP"; then
+    if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
+        mv "$BACKUP_DIR" "$APP" || true
+    fi
+    say "切换到新版本目录失败，已恢复旧版本。" >&2
+    exit 1
+fi
+STAGE_DIR=""
 say "程序装到了 $APP"
 
-# 命令 xitu：不带参数启动（已经在跑就切换界面），带参数转成 qs ipc call xitu ...
+# 生成启动器 $BIN/xitu（绑定实际解析出的 qs 与 python3，原子替换）
 mkdir -p "$BIN"
-cat > "$BIN/xitu" <<EOF
+launcher_tmp=$(mktemp "$BIN/.xitu.XXXXXX")
+cat > "$launcher_tmp" <<EOF
 #!/bin/sh
 # 系图启动器（install.sh 生成）。
 #   xitu start   启动（开机自启用这个）
 #   xitu         已经在跑就展开 / 收起，没在跑就启动
 #   xitu capture | toggle | gallery | settings | clear | quit ...   发给正在跑的系图（qs ipc call xitu ...）
 APP="$APP/linux"
-if [ "\${1:-}" = start ]; then exec qs -p "\$APP"; fi
-if [ \$# -eq 0 ]; then
-    if qs ipc -p "\$APP" call xitu toggle >/dev/null 2>&1; then exit 0; fi
-    exec qs -p "\$APP"
+QS_BIN="\${XITU_QS:-$QS_BIN}"
+if [ -z "\$QS_BIN" ] || [ ! -x "\$QS_BIN" ]; then
+    QS_BIN=\$(command -v qs 2>/dev/null || echo qs)
 fi
-exec qs ipc -p "\$APP" call xitu "\$@"
+PY_BIN="\${XITU_PYTHON:-$PY_BIN}"
+if [ -z "\$PY_BIN" ] || [ ! -x "\$PY_BIN" ]; then
+    PY_BIN=\$(command -v python3 2>/dev/null || echo python3)
+fi
+export XITU_PYTHON="\$PY_BIN"
+export QS_APP_ID=io.github.quin_nqin46.Xitu
+if [ "\${1:-}" = start ]; then exec "\$QS_BIN" -p "\$APP"; fi
+if [ \$# -eq 0 ]; then
+    if "\$QS_BIN" ipc -p "\$APP" call xitu toggle >/dev/null 2>&1; then exit 0; fi
+    exec "\$QS_BIN" -p "\$APP"
+fi
+exec "\$QS_BIN" ipc -p "\$APP" call xitu "\$@"
 EOF
-chmod +x "$BIN/xitu"
+chmod +x "$launcher_tmp"
+mv "$launcher_tmp" "$BIN/xitu"
 say "命令装到了 $BIN/xitu"
 case ":$PATH:" in *":$BIN:"*) ;; *) say "（$BIN 不在 PATH 里；桌面配置里用的是完整路径，不受影响）" ;; esac
 
@@ -326,11 +499,11 @@ ask() {  # 提示 → 0 = 同意。--yes 时直接同意，不在终端里时不
     case "${answer:-y}" in y|Y|yes) return 0 ;; *) return 1 ;; esac
 }
 
-hook_into() {  # 主配置 要加的一行 桌面名：往主配置末尾接一行（已经接过就不动）
+hook_into() {  # 主配置 要加的一行 桌面名 精确路径
     if [ ! -f "$1" ]; then
         say "没找到 $1。要开机自启和快捷键，在你的 $3 配置里加一行：$2"
-    elif grep -q 'xitu.conf' "$1"; then
-        say "$3 的配置里已经接上了 xitu.conf。"
+    elif grep -Fq "$4" "$1"; then
+        say "$3 的配置里已经接上了 $4。"
     elif ask "要在 $1 末尾加一行 $2 吗？"; then
         printf '\n# 系图\n%s\n' "$2" >> "$1"
         say "已加上。"
@@ -340,40 +513,49 @@ hook_into() {  # 主配置 要加的一行 桌面名：往主配置末尾接一�
 }
 
 # ---- 各桌面的开机自启和 Ctrl+Shift+A ----
-# 当前桌面一定写；别的桌面有配置文件夹也写上，换桌面登录时也能用。
+# 升级默认保留用户自定义配置片段，传 --reconfigure 时强制重写。
 
-# Hyprland：单独一个文件，hyprland.conf 里 source 它，卸载时好删
-if [ $desktop = hyprland ] || [ -d "$HYPR_DIR" ]; then
+# Hyprland
+if [ "$desktop" = hyprland ] || [ -d "$HYPR_DIR" ]; then
     mkdir -p "$HYPR_DIR"
-    cat > "$XITU_CONF" <<EOF
-# 系图（install.sh 生成，重新安装会覆盖；要改快捷键就改这里或在 hyprland.conf 里另绑）
+    if [ ! -f "$XITU_CONF" ] || [ "$reconfigure" = 1 ]; then
+        cat > "$XITU_CONF" <<EOF
+# 系图（install.sh 生成；升级默认保留你的修改，如需重置请加 --reconfigure）
 exec-once = $BIN/xitu start
 bind = CTRL SHIFT, A, exec, $BIN/xitu capture
 EOF
-    say "Hyprland 配置写到了 $XITU_CONF（开机自启，Ctrl+Shift+A 截图）"
-    hook_into "$HYPR_CONF" "source = $XITU_CONF" Hyprland
+        say "Hyprland 配置写到了 ${XITU_CONF}（开机自启，Ctrl+Shift+A 截图）"
+    else
+        say "保留现有 Hyprland 配置 ${XITU_CONF}（如需重置请加 --reconfigure）"
+    fi
+    hook_into "$HYPR_CONF" "source = $XITU_CONF" Hyprland "$XITU_CONF"
 fi
 
-# Sway：同样单独一个文件，config 里 include 它
-if [ $desktop = sway ] || [ -d "$SWAY_DIR" ]; then
+# Sway
+if [ "$desktop" = sway ] || [ -d "$SWAY_DIR" ]; then
     mkdir -p "$SWAY_DIR"
-    cat > "$SWAY_XITU" <<EOF
-# 系图（install.sh 生成，重新安装会覆盖；要改快捷键就改这里或在 config 里另绑）
+    if [ ! -f "$SWAY_XITU" ] || [ "$reconfigure" = 1 ]; then
+        cat > "$SWAY_XITU" <<EOF
+# 系图（install.sh 生成；升级默认保留你的修改，如需重置请加 --reconfigure）
 exec $BIN/xitu start
 bindsym Ctrl+Shift+a exec $BIN/xitu capture
 EOF
-    say "Sway 配置写到了 $SWAY_XITU（开机自启，Ctrl+Shift+A 截图）"
-    if [ ! -f "$SWAY_CONF" ] && [ -f /etc/sway/config ]; then
-        say "你还在用系统默认的 /etc/sway/config。先 cp /etc/sway/config $SWAY_CONF，再在末尾加一行：include $SWAY_XITU"
+        say "Sway 配置写到了 ${SWAY_XITU}（开机自启，Ctrl+Shift+A 截图）"
     else
-        hook_into "$SWAY_CONF" "include $SWAY_XITU" Sway
+        say "保留现有 Sway 配置 ${SWAY_XITU}（如需重置请加 --reconfigure）"
+    fi
+    if [ ! -f "$SWAY_CONF" ] && [ -f /etc/sway/config ]; then
+        say "你还在用系统默认的 /etc/sway/config。先 cp /etc/sway/config ${SWAY_CONF}，再在末尾加一行：include ${SWAY_XITU}"
+    else
+        hook_into "$SWAY_CONF" "include $SWAY_XITU" Sway "$SWAY_XITU"
     fi
 fi
 
-# niri：KDL 配置不好自动改，写一份片段并打印出来，由你加进 config.kdl
-if [ $desktop = niri ] || [ -d "$NIRI_DIR" ]; then
+# niri
+if [ "$desktop" = niri ] || [ -d "$NIRI_DIR" ]; then
     mkdir -p "$NIRI_DIR"
-    cat > "$NIRI_DIR/xitu.kdl" <<EOF
+    if [ ! -f "$NIRI_DIR/xitu.kdl" ] || [ "$reconfigure" = 1 ]; then
+        cat > "$NIRI_DIR/xitu.kdl" <<EOF
 // 系图（install.sh 生成）。把下面的内容加进 config.kdl：
 // spawn-at-startup 放在最外层，Ctrl+Shift+A 那行放进已有的 binds { } 里。
 spawn-at-startup "$BIN/xitu" "start"
@@ -381,6 +563,7 @@ binds {
     Ctrl+Shift+A { spawn "$BIN/xitu" "capture"; }
 }
 EOF
+    fi
     if [ -f "$NIRI_DIR/config.kdl" ] && grep -q 'xitu' "$NIRI_DIR/config.kdl"; then
         say "niri 的 config.kdl 里已经有系图了。"
     else
@@ -390,10 +573,11 @@ EOF
     fi
 fi
 
-# KDE 和没认出的桌面：写 XDG 自启文件。KDE 另用 KGlobalAccel 登记截图键。
-if [ $desktop = kde ] || [ $desktop = other ]; then
+# KDE 和没认出的桌面
+if [ "$desktop" = kde ] || [ "$desktop" = other ]; then
     mkdir -p "$(dirname "$AUTOSTART")"
-    cat > "$AUTOSTART" <<EOF
+    if [ ! -f "$AUTOSTART" ] || [ "$reconfigure" = 1 ]; then
+        cat > "$AUTOSTART" <<EOF
 [Desktop Entry]
 Type=Application
 Name=系图
@@ -401,8 +585,11 @@ Comment=在屏幕顶边收集截图（install.sh 生成）
 Exec=$BIN/xitu start
 NoDisplay=true
 EOF
-    say "开机自启写到了 $AUTOSTART"
-    if [ $desktop = kde ]; then
+        say "开机自启写到了 $AUTOSTART"
+    else
+        say "保留现有开机自启 ${AUTOSTART}（如需重置请加 --reconfigure）"
+    fi
+    if [ "$desktop" = kde ]; then
         if ! kde_register_shortcut; then
             say "无法自动登记截图快捷键。打开系统设置 › 键盘 › 快捷键，添加命令 $BIN/xitu capture 并绑定 Ctrl+Shift+A。"
         fi
@@ -411,21 +598,41 @@ EOF
     fi
 fi
 
-# 在能跑的 Wayland 桌面里装的就顺手启动（重新加载配置不会再跑开机自启那一行）
+# 提醒旧独立目录避免双实例冲突
+if [ -d "$CONFIG/quickshell/xitu" ]; then
+    say "注意：检测到旧目录 $CONFIG/quickshell/xitu。请确认桌面自启已改为 $BIN/xitu start，避免两套实例同时收图。"
+fi
+
+# ---- 启动校验与失败回滚 ----
 can_start=0
-if [ -n "${WAYLAND_DISPLAY:-}" ] && [ $desktop != gnome ]; then can_start=1; fi
-if [ $deps_ok = 1 ] && [ $can_start = 1 ] && have qs; then
-    if qs ipc -p "$APP/linux" call xitu themes >/dev/null 2>&1; then
-        say "系图已经在运行；要用新装的版本，先 xitu quit 再 xitu。"
+if [ "$no_start" = 0 ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ "$desktop" != gnome ]; then can_start=1; fi
+
+if [ "$deps_ok" = 1 ] && [ "$can_start" = 1 ] && [ -n "$QS_BIN" ]; then
+    start_detached "$BIN/xitu"
+    if wait_started "$QS_BIN" "$APP/linux"; then
+        [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR"
+        say "系图已启动并校验通过。运行 xitu 可展开或收起。"
     else
-        (setsid qs -p "$APP/linux" >/dev/null 2>&1 &) 2>/dev/null || (nohup qs -p "$APP/linux" >/dev/null 2>&1 &)
-        say "系图已启动。运行 xitu 可展开或收起。"
+        say "新版本启动校验失败！" >&2
+        if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
+            say "正在自动回滚到上一版本…" >&2
+            rm -rf "$APP"
+            mv "$BACKUP_DIR" "$APP"
+            if [ "$was_running" = 1 ]; then
+                start_detached "$BIN/xitu"
+            fi
+            say "已回滚到上一版本。" >&2
+        fi
+        exit 1
     fi
-elif [ $deps_ok = 0 ]; then
-    say ""
-    say "先把上面缺的必需包装上，再运行 xitu（或重新登录）。"
-elif [ $desktop = gnome ] || [ $x11 = 1 ]; then
-    say "装好了，但当前桌面跑不了系图；换到 Hyprland、Sway、niri 或 KDE Plasma（Wayland）登录后会自动启动。"
 else
-    say "运行 xitu 启动，或重新登录。"
+    [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR"
+    if [ "$deps_ok" = 0 ]; then
+        say ""
+        say "先把上面缺的必需包装上，再运行 xitu（或重新登录）。"
+    elif [ "$desktop" = gnome ] || [ "$x11" = 1 ]; then
+        say "装好了，但当前桌面跑不了系图；换到 Hyprland、Sway、niri 或 KDE Plasma（Wayland）登录后会自动启动。"
+    else
+        say "运行 xitu 启动，或重新登录。"
+    fi
 fi

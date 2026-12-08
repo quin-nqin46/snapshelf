@@ -12,6 +12,7 @@ Scope {
 
     property string dir: Qt.resolvedUrl(".").toString().replace("file://", "").replace(/\/$/, "")
     readonly property string helper: dir + "/xitu_helper.py"
+    readonly property string pythonBin: Quickshell.env("XITU_PYTHON") || "python3"
     readonly property string home: Quickshell.env("HOME")
 
     property bool followCaelestia: true
@@ -28,6 +29,7 @@ Scope {
     ThemeEngine {
         id: themeEngine
         helper: root.helper
+        pythonBin: root.pythonBin
         home: root.home
         followCaelestia: root.followCaelestia
         followKde: desktop.isKWin
@@ -69,8 +71,29 @@ Scope {
         return out;
     }
 
+    // 单写者串行保存 state.json：合并连续触发的快照，保证最新状态原子落盘且不乱序。
+    property var pendingSavePaths: null
+    Process {
+        id: stateSaveProc
+        stderr: StdioCollector {
+            onStreamFinished: if (text.trim() !== "") root.log(text.trim())
+        }
+        onExited: {
+            if (root.pendingSavePaths !== null) root.flushSave();
+        }
+    }
+
+    function flushSave() {
+        if (stateSaveProc.running || pendingSavePaths === null) return;
+        var snapshot = pendingSavePaths;
+        pendingSavePaths = null;
+        stateSaveProc.command = [root.pythonBin, root.helper, "save-state"].concat(snapshot);
+        stateSaveProc.running = true;
+    }
+
     function save() {
-        Quickshell.execDetached(["python3", helper, "save-state"].concat(livePaths()));
+        pendingSavePaths = livePaths();
+        flushSave();
     }
 
     // 挂上一张（已经在图库里的）图。quiet：恢复时不弹出绳子
@@ -154,9 +177,9 @@ Scope {
         log("换位置 → " + slot);
     }
 
-    function copyFile(path) { Quickshell.execDetached(["python3", helper, "copy", path]); }
+    function copyFile(path) { Quickshell.execDetached([root.pythonBin, helper, "copy", path]); }
     function openFile(path) { Quickshell.execDetached(["xdg-open", path]); }
-    function revealFile(path) { Quickshell.execDetached(["python3", helper, "reveal", path]); }
+    function revealFile(path) { Quickshell.execDetached([root.pythonBin, helper, "reveal", path]); }
 
     // 另存为：助手弹 zenity / kdialog 的保存对话框，复制一份过去（同 Windows GrabArea.SaveAs）
     function saveAs(path) { saveAsJob.createObject(root, { file: path }); }
@@ -167,7 +190,7 @@ Scope {
             id: saveProc
             property string file
             running: true
-            command: ["python3", root.helper, "save-as", file]
+            command: [root.pythonBin, root.helper, "save-as", file]
             stdout: StdioCollector { onStreamFinished: if (text.trim() !== "") root.log("另存为 " + text.trim()) }
             stderr: StdioCollector {
                 onStreamFinished: {
@@ -207,7 +230,7 @@ Scope {
             id: editProc
             property string file
             running: true
-            command: ["python3", root.helper, "edit", file]
+            command: [root.pythonBin, root.helper, "edit", file]
             stdout: StdioCollector { onStreamFinished: if (text.trim() !== "") root.log("编辑器 " + text.trim()) }
             stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") root.log(text.trim()) }
             onExited: editProc.destroy()
@@ -225,7 +248,7 @@ Scope {
             function restartLife() { life.restart(); }
             Process {
                 running: true
-                command: ["python3", root.helper, "run", "inotifywait", "-m", "-q", "-e", "close_write,moved_to", "--format", "%f", watchScope.dirName]
+                command: [root.pythonBin, root.helper, "run", "inotifywait", "-m", "-q", "-e", "close_write,moved_to", "--format", "%f", watchScope.dirName]
                 stdout: SplitParser {
                     onRead: line => { if (line === watchScope.baseName) settle.restart(); }
                 }
@@ -319,9 +342,10 @@ Scope {
             property string file
             property string source
             property bool fromFolder: false
+            property bool created: false
             running: true
-            command: fromFolder ? ["python3", root.helper, "auto-import", file]
-                          : ["python3", root.helper, "import", file, source]
+            command: fromFolder ? [root.pythonBin, root.helper, "auto-import", file].concat(created ? ["--created"] : [])
+                          : [root.pythonBin, root.helper, "import", file, source]
             stdout: StdioCollector {
                 onStreamFinished: {
                     var p = text.trim();
@@ -353,7 +377,7 @@ Scope {
             root.captureScreenName = screen ? screen.name : "";
             if (desktop.isKWin && screen) {
                 prepareProc.ready = false;
-                prepareProc.command = ["python3", root.helper, "capture-prepare", screen.name]
+                prepareProc.command = [root.pythonBin, root.helper, "capture-prepare", screen.name]
                     .concat([screen.x, screen.y, screen.width, screen.height, screen.devicePixelRatio].map(String));
                 prepareProc.running = true;
             } else {
@@ -364,7 +388,7 @@ Scope {
     }
 
     function startLegacyCapture() {
-        captureProc.command = ["python3", helper, "capture"];
+        captureProc.command = [root.pythonBin, helper, "capture"];
         captureProc.running = true;
     }
 
@@ -420,7 +444,7 @@ Scope {
             var frozen = root.preparedCapture;
             root.preparedCapture = null;
             captureProc.cropping = true;
-            captureProc.command = ["python3", root.helper, "capture-crop", frozen.path]
+            captureProc.command = [root.pythonBin, root.helper, "capture-crop", frozen.path]
                 .concat([box.x, box.y, box.width, box.height, frozen.scale, frozen.scaleY,
                          frozen.x, frozen.y].map(String));
             captureProc.running = true;
@@ -458,8 +482,8 @@ Scope {
         }
     }
 
-    function importFile(file, source, fromFolder) {
-        importJob.createObject(root, { file: file, source: source, fromFolder: !!fromFolder });
+    function importFile(file, source, fromFolder, created) {
+        importJob.createObject(root, { file: file, source: source, fromFolder: !!fromFolder, created: !!created });
     }
 
     Component {
@@ -467,7 +491,7 @@ Scope {
         Process {
             property string url
             running: true
-            command: ["python3", root.helper, "fetch", url]
+            command: [root.pythonBin, root.helper, "fetch", url]
             stdout: StdioCollector {
                 onStreamFinished: {
                     var p = text.trim();
@@ -487,7 +511,7 @@ Scope {
             property string payload
             stdinEnabled: true
             running: true
-            command: ["python3", root.helper, "import-b64", "拖入"]
+            command: [root.pythonBin, root.helper, "import-b64", "拖入"]
             stdout: StdioCollector {
                 onStreamFinished: {
                     var p = text.trim();
@@ -576,7 +600,7 @@ Scope {
     // ---- 启动：恢复上次绳上的照片 ----
     Process {
         running: true
-        command: ["python3", root.helper, "load-state"]
+        command: [root.pythonBin, root.helper, "load-state"]
         stdout: StdioCollector {
             onStreamFinished: {
                 var lines = text.split("\n");
@@ -591,7 +615,7 @@ Scope {
     // ---- 启动时查一遍依赖：缺必需的（wl-clipboard、inotify-tools 等）弹一次通知，见 xitu_helper.py check-deps ----
     Process {
         running: true
-        command: ["python3", root.helper, "check-deps", "--notify"]
+        command: [root.pythonBin, root.helper, "check-deps", "--notify"]
     }
 
     // ---- 截图文件夹：新文件进图库并挂上 ----
@@ -600,11 +624,29 @@ Scope {
         running: true
         // 文件夹由助手定（XITU_SCREENSHOT_DIR、XDG_SCREENSHOTS_DIR，或「图片」下的 Screenshots / 屏幕截图 和「图片」根目录），
         // 只盯已有的，不替用户建文件夹。见 xitu_helper.py screenshot-dirs / watch-shots
-        command: ["python3", root.helper, "run", "python3", root.helper, "watch-shots"]
+        command: [root.pythonBin, root.helper, "run", root.pythonBin, root.helper, "watch-shots"]
         stdout: SplitParser {
             onRead: line => {
-                // 走 auto-import：设置 Collect 为 own 时助手不收
-                if (/\.(png|jpe?g|webp)$/i.test(line)) root.importFile(line, "截图", true);
+                // 走 auto-import：设置 Collect 为 own 时助手不收。
+                // 优先解析 JSON 事件 {"event","path"}，并兼容旧版 "EVENT\tpath" 或纯路径。
+                var event = "";
+                var path = line;
+                if (line.length > 0 && line.charAt(0) === "{") {
+                    try {
+                        var ev = JSON.parse(line);
+                        event = String(ev.event || "");
+                        path = String(ev.path || "");
+                    } catch (e) {
+                        return;
+                    }
+                } else {
+                    var sep = line.indexOf("\t");
+                    if (sep >= 0) {
+                        event = line.slice(0, sep);
+                        path = line.slice(sep + 1);
+                    }
+                }
+                if (/\.(png|jpe?g|webp)$/i.test(path)) root.importFile(path, "截图", true, event === "CREATE");
             }
         }
         onExited: restartFolder.start()
@@ -615,7 +657,7 @@ Scope {
     Process {
         id: clipWatch
         running: true
-        command: ["python3", root.helper, "run", "wl-paste", "--watch", "python3", root.helper, "clip"]
+        command: [root.pythonBin, root.helper, "run", "wl-paste", "--watch", root.pythonBin, root.helper, "clip"]
         stdout: SplitParser {
             // wl-paste --watch 一启动就会对现有内容跑一次，那张不算新截图
             onRead: line => { if (clipArmed.armed) root.hang(line, false); }
@@ -633,7 +675,7 @@ Scope {
         onTriggered: {
             var paths = root.livePaths();
             if (paths.length === 0) return;
-            pruneProc.command = ["python3", root.helper, "missing"].concat(paths);
+            pruneProc.command = [root.pythonBin, root.helper, "missing"].concat(paths);
             pruneProc.running = true;
         }
     }
@@ -662,7 +704,7 @@ Scope {
         onTriggered: {
             interval = 6 * 3600 * 1000;
             if (sweepProc.running) return;
-            sweepProc.command = ["python3", root.helper, "sweep"].concat(root.livePaths());
+            sweepProc.command = [root.pythonBin, root.helper, "sweep"].concat(root.livePaths());
             sweepProc.running = true;
         }
     }
@@ -685,7 +727,7 @@ Scope {
     // 打开图库文件夹。Quickshell 0.3.2 的 SystemTray 只能显示别人的托盘项，发不出自己的。
     Process {
         id: libRoot
-        command: ["python3", root.helper, "library-root"]
+        command: [root.pythonBin, root.helper, "library-root"]
         stdout: StdioCollector {
             onStreamFinished: {
                 var p = text.trim();
@@ -711,6 +753,7 @@ Scope {
         function setTheme(id: string): void { themeEngine.setTheme(id); }
         function themes(): string { return themeEngine.themes(); }
         function nextTheme(): void { themeEngine.nextTheme(); }
+        function appInfo(): string { return JSON.stringify({ dir: root.dir, python: root.pythonBin }); }
     }
 
     GalleryWindow {
@@ -731,7 +774,7 @@ Scope {
             property string flag
             property var rest: []
             running: true
-            command: ["python3", root.helper, "favorite", file, flag]
+            command: [root.pythonBin, root.helper, "favorite", file, flag]
             stdout: StdioCollector {
                 onStreamFinished: {
                     var p = text.trim();
@@ -764,7 +807,7 @@ Scope {
             property string file
             property var rest: []
             running: true
-            command: ["python3", root.helper, "trash", file]
+            command: [root.pythonBin, root.helper, "trash", file]
             stdout: StdioCollector {
                 onStreamFinished: {
                     if (text.trim() !== "") root.takeOffPath(trashProc.file);

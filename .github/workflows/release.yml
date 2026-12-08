@@ -115,9 +115,19 @@ jobs:
       - name: Pack
         run: |
           name="xitu-${VERSION}"
-          mkdir -p "stage/$name/linux" "stage/$name/shared" dist
-          cp linux/*.qml linux/*.js linux/xitu_helper.py linux/install.sh "stage/$name/linux/"
-          cp -R shared/themes "stage/$name/shared/"
+          mkdir -p "stage/$name/linux" dist
+          while IFS= read -r raw || [ -n "$raw" ]; do
+            entry=$(printf '%s' "$raw" | sed 's/#.*$//' | xargs)
+            [ -z "$entry" ] && continue
+            test -e "$entry" || { echo "manifest 缺失: $entry" >&2; exit 1; }
+            mkdir -p "stage/$name/$(dirname "$entry")"
+            if [ -d "$entry" ]; then
+              cp -R "$entry" "stage/$name/$entry"
+            else
+              cp "$entry" "stage/$name/$entry"
+            fi
+          done < linux/manifest.txt
+          cp linux/install.sh linux/manifest.txt "stage/$name/linux/"
           cp LICENSE NOTICE README.md README.zh-CN.md "stage/$name/"
           echo "$VERSION" > "stage/$name/VERSION"
           tar -C stage -czf "dist/$name-linux.tar.gz" "$name"
@@ -147,6 +157,10 @@ jobs:
           grep -q "bindsym Ctrl+Shift+a exec $HOME/.local/bin/xitu capture" "$HOME/.config/sway/xitu.conf"
           grep -q "include $HOME/.config/sway/xitu.conf" "$HOME/.config/sway/config"
           grep -q "spawn-at-startup" "$HOME/.config/niri/xitu.kdl"
+          # 升级默认保留用户自定义快捷键
+          echo "# user-custom-bind" >> "$HOME/.config/hypr/xitu.conf"
+          sh linux/install.sh --yes
+          grep -q "# user-custom-bind" "$HOME/.config/hypr/xitu.conf"
           # KDE：在隔离的 HOME 用 D-Bus 替身检查登记、冲突和注销。
           mkdir "$work/stubs"
           export PATH="$work/stubs:$PATH" XITU_KDE_LOG="$work/kde-shortcuts.log"

@@ -79,13 +79,13 @@ FloatingWindow {
         askMove = false;
         busy = true;
         status = move ? "正在搬图…" : "";
-        moveProc.command = ["python3", shell.helper, "library-move", pendingDest, move ? "1" : "0"];
+        moveProc.command = [shell.pythonBin, shell.helper, "library-move", pendingDest, move ? "1" : "0"];
         moveProc.running = true;
     }
 
     Process {
         id: getProc
-        command: ["python3", win.shell.helper, "settings-get"]
+        command: [win.shell.pythonBin, win.shell.helper, "settings-get"]
         stdout: StdioCollector {
             onStreamFinished: {
                 try {
@@ -107,7 +107,7 @@ FloatingWindow {
             property string key
             property string value
             running: true
-            command: ["python3", win.shell.helper, "settings-set", key, value]
+            command: [win.shell.pythonBin, win.shell.helper, "settings-set", key, value]
             stdout: StdioCollector {
                 onStreamFinished: {
                     if (text.trim() !== "") {
@@ -345,7 +345,7 @@ FloatingWindow {
                     enabled: !win.busy
                     onClicked: {
                         if (pickProc.running) return;
-                        pickProc.command = ["python3", win.shell.helper, "pick-folder", win.info.libraryPath || win.shell.home];
+                        pickProc.command = [win.shell.pythonBin, win.shell.helper, "pick-folder", win.info.libraryPath || win.shell.home];
                         pickProc.running = true;
                     }
                 }
@@ -414,7 +414,7 @@ FloatingWindow {
                     onClicked: {
                         win.cleanResult = "";
                         win.busy = true;
-                        sweepNow.command = ["python3", win.shell.helper, "sweep"].concat(win.shell.livePaths());
+                        sweepNow.command = [win.shell.pythonBin, win.shell.helper, "sweep"].concat(win.shell.livePaths());
                         sweepNow.running = true;
                     }
                 }
