@@ -142,6 +142,92 @@ def test_hash_cache_is_written_and_reused(helper, library, sample_png, monkeypat
     assert calls == []
 
 
+def test_import_bytes_inserts_into_hash_cache_immediately(helper, library, sample_png, monkeypatch):
+    first = helper.import_bytes(sample_png, "截图", WHEN)
+    cache = json.loads(helper.HASH_CACHE.read_text(encoding="utf-8"))
+    assert str(first) in cache
+    assert cache[str(first)]["hash"] == helper.sha256_bytes(sample_png)
+
+    # Next import must not re-read the already-cached first file.
+    read_paths = []
+    real_read_bytes = type(first).read_bytes
+
+    def track_read(self):
+        read_paths.append(self)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(type(first), "read_bytes", track_read)
+    second = helper.import_bytes(make_image(color=(12, 34, 56)), "文件", WHEN)
+    assert first not in read_paths
+    cache_after = json.loads(helper.HASH_CACHE.read_text(encoding="utf-8"))
+    assert str(first) in cache_after and str(second) in cache_after
+
+
+def test_find_by_hash_fast_path_skips_scan_and_clean_rewrite(helper, library, sample_png, monkeypatch):
+    first = helper.import_bytes(sample_png, "截图", WHEN)
+    digest = helper.sha256_bytes(sample_png)
+
+    monkeypatch.setattr(helper, "owned_files", lambda root: (_ for _ in ()).throw(AssertionError("should not scan")))
+    monkeypatch.setattr(helper, "_save_hash_cache", lambda cache: (_ for _ in ()).throw(AssertionError("should not rewrite")))
+    assert helper.find_by_hash(library, digest) == first
+
+
+def test_find_by_hash_skips_rewrite_when_clean_on_miss(helper, library, sample_png, monkeypatch):
+    helper.import_bytes(sample_png, "截图", WHEN)
+    monkeypatch.setattr(helper, "_save_hash_cache", lambda cache: (_ for _ in ()).throw(AssertionError("should not rewrite")))
+    assert helper.find_by_hash(library, "0" * 64) is None
+
+
+def test_find_by_hash_fallback_exits_early_and_preserves_unvisited_cache(helper, library, monkeypatch):
+    a = helper.import_bytes(make_image(color=(1, 2, 3)), "截图", WHEN)
+    b = helper.import_bytes(make_image(color=(4, 5, 6)), "截图", WHEN)
+    c = helper.import_bytes(make_image(color=(7, 8, 9)), "截图", WHEN)
+    # Remove `a` from cache so find_by_hash must fall back to scanning owned_files.
+    cache = json.loads(helper.HASH_CACHE.read_text(encoding="utf-8"))
+    del cache[str(a)]
+    helper.HASH_CACHE.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+
+    visited = []
+
+    def ordered_owned(root):
+        for p in (a, b, c):
+            visited.append(p)
+            yield p
+
+    monkeypatch.setattr(helper, "owned_files", ordered_owned)
+    hit = helper.find_by_hash(library, helper.sha256_bytes(a.read_bytes()))
+    assert hit == a
+    assert visited == [a]
+    updated = json.loads(helper.HASH_CACHE.read_text(encoding="utf-8"))
+    assert set(updated) == {str(a), str(b), str(c)}
+
+
+def test_owned_files_rejects_symlinks_and_non_regular_entries(helper, library, tmp_path, sample_png):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_img = outside / "截图_20260304_050607.png"
+    outside_img.write_bytes(sample_png)
+
+    # Real owned file
+    real = helper.import_bytes(sample_png, "截图", WHEN)
+
+    # Symlinked month folder and favorites folder
+    (library / "2026-04").symlink_to(outside, target_is_directory=True)
+    (library / "收藏").symlink_to(outside, target_is_directory=True)
+
+    # Symlinked PNG file and directory disguised as a PNG inside a valid month folder
+    month = library / "2026-03"
+    (month / "文件_20260304_050608.png").symlink_to(outside_img)
+    (month / "文件_20260304_050609.png").mkdir()
+
+    assert list(helper.owned_files(library)) == [real]
+
+    # Symlinked library root itself must yield nothing
+    root_link = tmp_path / "library-link"
+    root_link.symlink_to(library, target_is_directory=True)
+    assert list(helper.owned_files(root_link)) == []
+
+
 # ---- 命令入口 ----
 
 def test_cmd_import_uses_file_mtime(helper, library, tmp_path, sample_png, capsys):
@@ -509,3 +595,11 @@ def test_fetch_rejects_oversized_pixel_dimensions(helper, library, monkeypatch, 
     finally:
         server.shutdown()
 
+
+
+@pytest.mark.parametrize("label", ["文件", "拖入"])
+def test_plain_import_skips_pixel_hash(helper, library, sample_png, monkeypatch, label):
+    monkeypatch.setattr(helper, "pixel_hash", lambda data: pytest.fail("unexpected pixel decode"))
+    first = helper.import_bytes(sample_png, label, WHEN)
+    assert first.is_file()
+    assert helper.import_bytes(sample_png, label, WHEN) == first

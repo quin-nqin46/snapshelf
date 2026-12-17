@@ -400,6 +400,63 @@ def test_clip_pixel_match_falls_back_to_bytes_without_pillow(helper, library, mo
     assert len(list(helper.owned_files(library))) == 1
 
 
+def test_clip_recent_match_and_hash_cache_stay_direct_after_favorite(
+    helper, library, monkeypatch, sample_png, capsys
+):
+    clock = [1000.0]
+    monkeypatch.setattr(helper.time, "time", lambda: clock[0])
+    original = helper.import_bytes(sample_png, "截图", WHEN)
+    assert helper.cmd_favorite(str(original), "1") == 0
+    fav = Path(capsys.readouterr().out.strip())
+
+    # Both recent-imports.json and hashes.json should now point to the favorited path.
+    recent_data = json.loads(helper.RECENT_IMPORTS.read_text(encoding="utf-8"))
+    ident = helper.file_identity(fav)
+    assert recent_data[ident]["path"] == str(library / "收藏" / fav.name)
+    assert recent_data[ident]["pixel_hash"] == helper.pixel_hash(sample_png)
+    hash_cache = json.loads(helper.HASH_CACHE.read_text(encoding="utf-8"))
+    assert str(original) not in hash_cache
+    assert str(library / "收藏" / fav.name) in hash_cache
+
+    # Matching re-encoded clipboard pixels and exact hash must not scan owned_files.
+    encoded = make_image(mode="RGBA", color=(200, 30, 60, 255))
+    assert encoded != sample_png
+    monkeypatch.setattr(subprocess, "run", FakeWlPaste(["image/png"], {"image/png": encoded}))
+    monkeypatch.setattr(helper, "owned_files", lambda root: (_ for _ in ()).throw(AssertionError("should not scan")))
+    clock[0] += 5
+    assert helper.cmd_clip() == 0
+    assert capsys.readouterr().out == ""
+    assert helper.find_by_hash(library, helper.sha256_bytes(sample_png)) == library / "收藏" / fav.name
+
+
+def test_find_recent_pixels_falls_back_for_legacy_and_externally_moved_entries(
+    helper, library, sample_png
+):
+    original = helper.import_bytes(sample_png, "截图", WHEN)
+    ident = helper.file_identity(original)
+    now = time.time()
+
+    # Legacy dict without path/pixel_hash and legacy bare float timestamp
+    for legacy_payload in (
+        {ident: {"time": now, "source": "截图"}},
+        {ident: now},
+    ):
+        helper.RECENT_IMPORTS.write_text(json.dumps(legacy_payload), encoding="utf-8")
+        recent = helper.recent_imports(now + 1)
+        assert helper.find_recent_pixels(library, sample_png, recent) == original
+
+    # File moved externally (outside xitu_helper.py) so stored path is stale
+    (library / "收藏").mkdir(exist_ok=True)
+    moved = library / "收藏" / original.name
+    original.rename(moved)
+    stale_payload = {
+        ident: {"time": now, "source": "截图", "path": str(original), "pixel_hash": helper.pixel_hash(sample_png)}
+    }
+    helper.RECENT_IMPORTS.write_text(json.dumps(stale_payload), encoding="utf-8")
+    recent = helper.recent_imports(now + 1)
+    assert helper.find_recent_pixels(library, sample_png, recent) == moved
+
+
 def test_clip_ignores_text(helper, library, monkeypatch, capsys):
     monkeypatch.setattr(subprocess, "run", FakeWlPaste(["text/plain"], {}))
     assert helper.cmd_clip() == 0
@@ -1186,3 +1243,57 @@ def test_favorite_rejects_symlink_destination(helper, library, tmp_path, monkeyp
     result, = json.loads(capsys.readouterr().out)
     assert not result["ok"] and result["error"]
     assert src.exists() and not list(outside.iterdir())
+
+
+def test_edited_favorite_does_not_inherit_original_hash(helper, library, sample_png, capsys):
+    src = helper.import_bytes(sample_png, "截图", WHEN)
+    edited = make_image(color=(4, 5, 6))
+    src.write_bytes(edited)
+    assert helper.cmd_favorite(str(src), "1") == 0
+    moved = Path(capsys.readouterr().out.strip())
+    assert "pixel_hash" not in helper.recent_imports(time.time())[helper.file_identity(moved)]
+    restored = helper.import_bytes(sample_png, "截图", WHEN)
+    assert restored != moved and restored.read_bytes() == sample_png
+    assert moved.read_bytes() == edited
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_recent_pixels_recheck_in_place_edit(helper, library, sample_png, fallback):
+    path = helper.import_bytes(sample_png, "截图", WHEN)
+    recent = helper.recent_imports(time.time())
+    identity = helper.file_identity(path)
+    assert recent[identity]["sig"] == helper._file_sig(path.stat())
+    if fallback:
+        recent[identity].pop("path")
+    edited = make_image(color=(20, 40, 60))
+    path.write_bytes(edited)
+    assert helper.file_identity(path) == identity
+    assert helper.find_recent_pixels(library, sample_png, recent) is None
+    assert helper.find_recent_pixels(library, edited, recent) == path
+
+
+@pytest.mark.parametrize("fail", [None, "_save_hash_cache", "_save_recent_imports"])
+def test_favorite_batch_saves_once_and_tolerates_cache_errors(helper, library, monkeypatch, capsys, fail):
+    from unittest.mock import Mock
+
+    paths = [put(helper, (12, i, 10)) for i in range(3)]
+    saves = {}
+    for name in ("_save_hash_cache", "_save_recent_imports"):
+        saves[name] = Mock(wraps=getattr(helper, name))
+        if name == fail:
+            saves[name].side_effect = OSError("cache unavailable")
+        monkeypatch.setattr(helper, name, saves[name])
+    assert helper.cmd_favorite_batch(json.dumps([{"path": str(p), "want": True} for p in paths])) == 0
+    results = json.loads(capsys.readouterr().out)
+    assert len(results) == len(paths)
+    for save in saves.values():
+        save.assert_called_once()
+    for result in results:
+        moved = Path(result["new"])
+        assert result["ok"] and moved.is_file()
+        if fail != "_save_hash_cache":
+            assert helper.load_hash_cache()[str(moved)]["sig"] == helper._file_sig(moved.stat())
+        if fail != "_save_recent_imports":
+            assert helper.recent_imports(time.time())[helper.file_identity(moved)]["path"] == str(moved)
+    if fail:
+        assert "cache unavailable" in helper.LOG_FILE.read_text(encoding="utf-8")
