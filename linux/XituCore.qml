@@ -179,8 +179,9 @@ Scope {
     function takeOffPath(path) {
         for (var i = 0; i < lineModel.count; i++) {
             var e = lineModel.get(i);
-            if (!e.gone && e.path === path) { takeOff(i); return; }
+            if (!e.gone && e.path === path) { takeOff(i); return true; }
         }
+        return false;
     }
 
     function discard(id) {
@@ -312,22 +313,23 @@ Scope {
     }
 
     // 收藏移动之后绳上的路径要跟着改，否则卡片还指着旧文件。tick 为 false 时先不通知图库，一批做完再通知。
-    function relocate(oldPath, newPath, tick) {
+    function relocate(oldPath, newPath, tick, deferSave) {
+        var changed = false;
         if (newPath && oldPath !== newPath) {
-            var changed = false;
             for (var i = 0; i < lineModel.count; i++) {
                 if (lineModel.get(i).path === oldPath) {
                     lineModel.setProperty(i, "path", newPath);
                     changed = true;
                 }
             }
-            if (changed) {
+            if (changed && !deferSave) {
                 version++;
                 if (restored) save();
                 log("绳上路径改为 " + newPath);
             }
         }
         if (tick !== false) libraryTick++;
+        return changed;
     }
 
     function setFavorite(path, on) {
@@ -336,19 +338,17 @@ Scope {
 
     function setFavorites(pairs) {
         if (!pairs || pairs.length === 0) return;
-        var first = pairs[0];
-        movingPaths.push(first.path);
-        favJob.createObject(root, {
-            file: first.path,
-            flag: first.want ? "1" : "0",
-            rest: pairs.slice(1),
-        });
+        var items = [];
+        for (var i = 0; i < pairs.length; i++) {
+            movingPaths.push(pairs[i].path);
+            items.push({ path: pairs[i].path, want: !!pairs[i].want });
+        }
+        favJob.createObject(root, { payload: JSON.stringify(items) });
     }
 
     function trashOwned(paths) {
         if (!paths || paths.length === 0) return;
-        checkMissing();
-        trashJob.createObject(root, { file: paths[0], rest: paths.slice(1) });
+        trashJob.createObject(root, { payload: JSON.stringify(paths) });
     }
 
     // 挂回绳上。已经在绳上的跳过，最后统一展开一次。
@@ -889,28 +889,45 @@ Scope {
         id: favJob
         Process {
             id: favProc
-            property string file
-            property string flag
-            property var rest: []
+            property string payload
+            stdinEnabled: true
             running: true
-            command: [root.pythonBin, root.helper, "favorite", file, flag]
+            command: [root.pythonBin, root.helper, "favorite-batch"]
             stdout: StdioCollector {
                 onStreamFinished: {
-                    var p = text.trim();
-                    if (p !== "") root.relocate(favProc.file, p, false);
+                    var changed = false;
+                    try {
+                        var results = JSON.parse(text);
+                        if (!Array.isArray(results)) return;
+                        for (var i = 0; i < results.length; i++) {
+                            var item = results[i];
+                            if (item && item.ok && item["new"] && root.relocate(item.old, item["new"], false, true))
+                                changed = true;
+                        }
+                    } catch (e) {
+                        root.log("favorite-batch 读不懂：" + e);
+                    } finally {
+                        var pairs = JSON.parse(favProc.payload);
+                        for (var j = 0; j < pairs.length; j++) {
+                            var index = root.movingPaths.indexOf(pairs[j].path);
+                            if (index >= 0) root.movingPaths.splice(index, 1);
+                        }
+                        if (changed) {
+                            root.version++;
+                            if (root.restored) root.save();
+                        }
+                        root.libraryTick++;
+                    }
                 }
             }
             stderr: StdioCollector {
                 onStreamFinished: if (text.trim() !== "") root.log(text.trim());
             }
-            onExited: {
-                root.movingPaths.splice(root.movingPaths.indexOf(favProc.file), 1);
-                if (favProc.rest.length > 0)
-                    root.setFavorites(favProc.rest);
-                else
-                    root.libraryTick++;
-                destroy();
+            onStarted: {
+                write(payload);
+                stdinEnabled = false;
             }
+            onExited: destroy()
         }
     }
 
@@ -918,26 +935,40 @@ Scope {
         id: trashJob
         Process {
             id: trashProc
-            property string file
-            property var rest: []
+            property string payload
+            stdinEnabled: true
             running: true
-            command: [root.pythonBin, root.helper, "trash", file]
+            command: [root.pythonBin, root.helper, "trash-batch"]
             stdout: StdioCollector {
                 onStreamFinished: {
-                    if (text.trim() !== "") root.takeOffPath(trashProc.file);
+                    var changed = false;
+                    try {
+                        var results = JSON.parse(text);
+                        if (!Array.isArray(results)) return;
+                        for (var i = 0; i < results.length; i++) {
+                            var item = results[i];
+                            if (item && item.ok && item.path && root.takeOffPath(item.path))
+                                changed = true;
+                        }
+                    } catch (e) {
+                        root.log("trash-batch 读不懂：" + e);
+                    } finally {
+                        if (changed) {
+                            root.version++;
+                            root.save();
+                        }
+                        root.libraryTick++;
+                    }
                 }
             }
             stderr: StdioCollector {
                 onStreamFinished: if (text.trim() !== "") root.log(text.trim());
             }
-            onExited: {
-                var more = trashProc.rest;
-                if (more && more.length > 0)
-                    trashJob.createObject(root, { file: more[0], rest: more.slice(1) });
-                else
-                    root.libraryTick++;
-                destroy();
+            onStarted: {
+                write(payload);
+                stdinEnabled = false;
             }
+            onExited: destroy()
         }
     }
 }
