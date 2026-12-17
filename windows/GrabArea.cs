@@ -119,6 +119,8 @@ internal sealed class GrabSession
         card.ContextMenu = menu;
     }
 
+    internal void InvokeCopy() => Copy();
+
     public void Retire()
     {
         if (_retired) return;

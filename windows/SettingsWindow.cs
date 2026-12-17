@@ -3,6 +3,8 @@
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -26,6 +28,7 @@ internal sealed class SettingsWindow : Window
     private readonly Border _libPane;
     private readonly Border _genPane;
     private readonly Dictionary<SettingsPage, Border> _nav = new();
+    private SettingsPage _currentPage = SettingsPage.Hotkeys;
     private TextBlock _space = null!;
     private TextBlock _cleanResult = null!;
     private TextBox _pathBox = null!;
@@ -109,6 +112,8 @@ internal sealed class SettingsWindow : Window
 
     public void SwitchPage(SettingsPage page)
     {
+        var previousPage = _currentPage;
+        _currentPage = page;
         Border target = page switch
         {
             SettingsPage.Library => _libPane,
@@ -125,13 +130,18 @@ internal sealed class SettingsWindow : Window
         target.Opacity = 0;
         Motion.Fade(target, 1, 120);
         foreach (var (key, border) in _nav)
-            border.Background = key == page ? Theme.MenuHoverBrush : Brushes.Transparent;
+        {
+            var isSelected = key == page;
+            border.Background = isSelected ? Theme.MenuHoverBrush : Brushes.Transparent;
+            if (UIElementAutomationPeer.FromElement(border) is SelectableItemPeer peer)
+                peer.NotifySelectedChanged(key == previousPage, isSelected);
+        }
         if (page == SettingsPage.Library) RefreshSpace();
     }
 
     private Border Nav(SettingsPage page, string text)
     {
-        var hover = new Border
+        var hover = new DecorativeBorder
         {
             Background = Motion.WashBrush,
             CornerRadius = new CornerRadius(8),
@@ -142,13 +152,19 @@ internal sealed class SettingsWindow : Window
         var grid = new Grid();
         grid.Children.Add(hover);
         grid.Children.Add(label);
-        var border = new Border
+        var border = new A11yBorder(owner => new SelectableItemPeer(
+            owner,
+            isSelected: () => _currentPage == page,
+            select: () => SwitchPage(page),
+            getName: () => text,
+            controlType: AutomationControlType.TabItem))
         {
             CornerRadius = new CornerRadius(8),
             Margin = new Thickness(0, 2, 0, 2),
             Background = Brushes.Transparent,
             Child = grid,
         };
+        A11y.SetName(border, text);
         border.MouseEnter += (_, _) => Motion.Fade(hover, 1, 120);
         border.MouseLeave += (_, _) => Motion.Fade(hover, 0, 120);
         border.MouseLeftButtonUp += (_, _) => SwitchPage(page);
@@ -174,9 +190,9 @@ internal sealed class SettingsWindow : Window
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         for (var i = 0; i < 8; i++) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        AddRow(grid, 0, "截图", captureBox, DefaultButton(() => OnChordKey(HotKey.CaptureId, "截图", HotkeyChord.CaptureDefault, captureBox, captureError, _capture)));
+        AddRow(grid, 0, "截图", captureBox, DefaultButton(() => OnChordKey(HotKey.CaptureId, "截图", HotkeyChord.CaptureDefault, captureBox, captureError, _capture), "恢复默认：截图"));
         Grid.SetRow(captureError, 1); Grid.SetColumn(captureError, 1); grid.Children.Add(captureError);
-        AddRow(grid, 2, "显示/隐藏绳子", toggleBox, DefaultButton(() => OnChordKey(HotKey.ToggleId, "显示/隐藏绳子", HotkeyChord.ToggleDefault, toggleBox, toggleError, _toggle)));
+        AddRow(grid, 2, "显示/隐藏绳子", toggleBox, DefaultButton(() => OnChordKey(HotKey.ToggleId, "显示/隐藏绳子", HotkeyChord.ToggleDefault, toggleBox, toggleError, _toggle), "恢复默认：显示/隐藏绳子"));
         Grid.SetRow(toggleError, 3); Grid.SetColumn(toggleError, 1); grid.Children.Add(toggleError);
         AddRow(grid, 4, "打开图库", galleryBox, DefaultButton(() =>
         {
@@ -191,7 +207,7 @@ internal sealed class SettingsWindow : Window
             _hotkey.Clear(HotKey.GalleryId);
             galleryBox.Text = "未设置";
             galleryError.Visibility = Visibility.Collapsed;
-        }));
+        }, "恢复默认：打开图库"));
         Grid.SetRow(galleryError, 5); Grid.SetColumn(galleryError, 1); grid.Children.Add(galleryError);
 
         var note = new TextBlock
@@ -263,6 +279,7 @@ internal sealed class SettingsWindow : Window
             VerticalAlignment = VerticalAlignment.Center,
             Opacity = 0,
         };
+        A11y.SetLiveSetting(_cleanResult, AutomationLiveSetting.Polite);
         clean.Click += (_, _) =>
         {
             clean.Content = "清理中…";
@@ -277,6 +294,7 @@ internal sealed class SettingsWindow : Window
                     : n == 0 ? "没有过期的图" : "已清理 " + n + " 张（进回收站）";
                 _cleanResult.Opacity = 0;
                 Motion.Fade(_cleanResult, 1, 160);
+                A11y.RaiseLiveRegionChanged(_cleanResult);
                 RefreshSpace();
             }, DispatcherPriority.Background);
         };
@@ -284,14 +302,7 @@ internal sealed class SettingsWindow : Window
         cleanRow.Children.Add(clean);
         cleanRow.Children.Add(_cleanResult);
 
-        var open = new TextBlock
-        {
-            Text = "打开文件夹",
-            Foreground = Theme.RedBrush,
-            Cursor = Cursors.Hand,
-            Margin = new Thickness(0, 4, 0, 0),
-        };
-        open.MouseLeftButtonUp += (_, _) =>
+        void OpenFolder()
         {
             try
             {
@@ -299,12 +310,26 @@ internal sealed class SettingsWindow : Window
                 Process.Start(new ProcessStartInfo { FileName = Library.Root, UseShellExecute = true });
             }
             catch (Exception ex) { Log.Error(ex.Message); }
+        }
+        var open = new A11yTextBlock(owner => new ActionPeer(owner, OpenFolder, () => "打开文件夹"))
+        {
+            Text = "打开文件夹",
+            Foreground = Theme.RedBrush,
+            Cursor = Cursors.Hand,
+            Margin = new Thickness(0, 4, 0, 0),
         };
+        A11y.SetName(open, "打开文件夹");
+        open.MouseLeftButtonUp += (_, _) => OpenFolder();
+
+        var pathLabel = new TextBlock { Text = "位置", FontWeight = FontWeights.SemiBold };
+        A11y.SetLabeledBy(_pathBox, pathLabel);
+        var retentionLabel = new TextBlock { Text = "保存时间", FontWeight = FontWeights.SemiBold };
+        A11y.SetLabeledBy(combo, retentionLabel);
 
         var stack = new StackPanel { Margin = new Thickness(18) };
-        stack.Children.Add(new TextBlock { Text = "位置", FontWeight = FontWeights.SemiBold });
+        stack.Children.Add(pathLabel);
         stack.Children.Add(pathRow);
-        stack.Children.Add(new TextBlock { Text = "保存时间", FontWeight = FontWeights.SemiBold });
+        stack.Children.Add(retentionLabel);
         stack.Children.Add(combo);
         stack.Children.Add(_space);
         stack.Children.Add(cleanRow);
@@ -362,10 +387,12 @@ internal sealed class SettingsWindow : Window
                 ShowSettingsSaveError();
             }
         };
+        var collectLabel = new TextBlock { Text = "自动挂上", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) };
+        A11y.SetLabeledBy(collect, collectLabel);
         var stack = new StackPanel { Margin = new Thickness(18) };
         stack.Children.Add(start);
         stack.Children.Add(copy);
-        stack.Children.Add(new TextBlock { Text = "自动挂上", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+        stack.Children.Add(collectLabel);
         stack.Children.Add(collect);
         return new Border { Child = stack };
     }
@@ -441,6 +468,7 @@ internal sealed class SettingsWindow : Window
             error.Visibility = Visibility.Visible;
             error.Opacity = 0;
             Motion.Fade(error, 1, 120);
+            A11y.RaiseLiveRegionChanged(error);
             if (box.RenderTransform is TranslateTransform shake) Motion.ShakeX(shake);
             return;
         }
@@ -481,6 +509,9 @@ internal sealed class SettingsWindow : Window
     private static void AddRow(Grid grid, int row, string label, TextBox box, Button reset)
     {
         var text = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 6, 8, 0) };
+        A11y.SetLabeledBy(box, text);
+        if (string.IsNullOrEmpty(AutomationProperties.GetName(reset)))
+            A11y.SetName(reset, "恢复默认：" + label);
         box.Margin = new Thickness(0, 6, 8, 0);
         reset.Margin = new Thickness(0, 6, 0, 0);
         Grid.SetRow(text, row);
@@ -520,17 +551,22 @@ internal sealed class SettingsWindow : Window
         return box;
     }
 
-    private static TextBlock ErrorLine() => new()
+    private static TextBlock ErrorLine()
     {
-        Text = "该组合已被占用",
-        Foreground = Theme.RedBrush,
-        FontSize = 11,
-        Margin = new Thickness(0, 2, 0, 0),
-        Opacity = 0,
-        Visibility = Visibility.Collapsed,
-    };
+        var error = new TextBlock
+        {
+            Text = "该组合已被占用",
+            Foreground = Theme.RedBrush,
+            FontSize = 11,
+            Margin = new Thickness(0, 2, 0, 0),
+            Opacity = 0,
+            Visibility = Visibility.Collapsed,
+        };
+        A11y.SetLiveSetting(error, AutomationLiveSetting.Assertive);
+        return error;
+    }
 
-    private static Button DefaultButton(Action click)
+    private static Button DefaultButton(Action click, string? accessibleName = null)
     {
         var button = new Button
         {
@@ -540,6 +576,7 @@ internal sealed class SettingsWindow : Window
             Foreground = Theme.WhiteBrush,
             BorderThickness = new Thickness(0),
         };
+        if (!string.IsNullOrEmpty(accessibleName)) A11y.SetName(button, accessibleName);
         button.Click += (_, _) => click();
         return button;
     }

@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 
@@ -30,6 +31,7 @@ internal sealed class LineView : Canvas
             Text = IdleHint,
             FontSize = 12,
         };
+        A11y.SetLiveSetting(_hintText, AutomationLiveSetting.Polite);
         _hint.Child = _hintText;
         PaintHint();
 
@@ -253,6 +255,7 @@ internal sealed class LineView : Canvas
         _dropping = ok;
         _hintText.Text = ok ? "松开，挂到绳上" : IdleHint;
         UpdateHint();
+        A11y.RaiseLiveRegionChanged(_hintText);
         if (ok) Motion.BreatheOpacity(_hint, 0.85, 1, 1.2);
         else
         {
@@ -277,6 +280,7 @@ internal sealed class LineView : Canvas
         _dropping = false;
         _hintText.Text = IdleHint;
         UpdateHint();
+        A11y.RaiseLiveRegionChanged(_hintText);
     }
 
     private void UpdateHint()

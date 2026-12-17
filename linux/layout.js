@@ -147,7 +147,8 @@ function capacity(widthDip) {
 function timeAgo(path) {
     var m = /_(\d{8})_(\d{6})(?:_\d+)?\.png$/i.exec(String(path));
     if (!m) return "";
-    var s = m[1] + "T" + m[2].slice(0, 2) + ":" + m[2].slice(2, 4) + ":" + m[2].slice(4, 6);
+    var day = m[1].slice(0, 4) + "-" + m[1].slice(4, 6) + "-" + m[1].slice(6);
+    var s = day + "T" + m[2].slice(0, 2) + ":" + m[2].slice(2, 4) + ":" + m[2].slice(4, 6);
     var t = new Date(s);
     if (isNaN(t.getTime())) return "";
     var sec = Math.max(0, (Date.now() - t.getTime()) / 1000);

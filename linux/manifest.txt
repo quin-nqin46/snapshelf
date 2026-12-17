@@ -1,5 +1,6 @@
 # 系图 Linux 端发布与安装统一文件清单（相对于仓库根目录）
 # release.yml 打包与 linux/install.sh 安装共用此清单，新增运行时文件只需改此处。
+linux/A11yStatus.qml
 linux/CaptureFlight.qml
 linux/CaptureSelection.qml
 linux/Card.qml

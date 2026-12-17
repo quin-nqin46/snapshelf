@@ -28,12 +28,26 @@ Item {
         var parts = path.split("/");
         return parts.length >= 2 && parts[parts.length - 2] === "收藏";
     }
+    readonly property string timeLabel: L.timeAgo(path)
+    readonly property string accessibleLabel: (timeLabel !== "" ? "截图，" + timeLabel : "截图")
+        + (favorite ? "，已收藏" : "")
     readonly property var photo: L.photoSize(img.implicitWidth, img.implicitHeight)
     readonly property real frameW: photo.w + theme.padLeft + theme.padRight
     readonly property real frameH: photo.h + theme.padTop + theme.padBottom
 
     width: L.CardWidth
     height: frameTop + frameH
+
+    Accessible.role: Accessible.Button
+    Accessible.name: card.accessibleLabel
+    Accessible.onPressAction: {
+        card.host.copyFile(card.path);
+        card.showCopied();
+    }
+
+    A11yStatus {
+        id: statusAnnouncer
+    }
 
     // ---- 物理状态 ----
     property real px: 0
@@ -151,6 +165,7 @@ Item {
     function showCopied() {
         copiedShown = true;
         copiedTimer.restart();
+        statusAnnouncer.announce("已复制");
         nudge(3);
     }
 
@@ -216,6 +231,7 @@ Item {
         y: 0
         width: card.theme.clipWidth
         height: card.theme.clipHeight
+        Accessible.ignored: true
 
         RectangularShadow {
             visible: card.theme.clipShadow
@@ -224,6 +240,7 @@ Item {
             blur: 5
             radius: clipBody.radius
             color: Qt.rgba(27 / 255, 36 / 255, 64 / 255, 0.25)
+            Accessible.ignored: true
         }
 
         Rectangle {
@@ -265,6 +282,7 @@ Item {
             blur: 14
             radius: card.theme.frameRadius
             color: Qt.rgba(0, 0, 0, card.lifted || card.hover ? 0.45 : 0.35)
+            Accessible.ignored: true
             Behavior on offset.y { NumberAnimation { duration: 180 } }
         }
 
@@ -295,6 +313,7 @@ Item {
                 fillMode: Image.Stretch
                 smooth: true
                 mipmap: true
+                Accessible.ignored: true
             }
         }
 
@@ -442,6 +461,9 @@ Item {
             opacity: shown ? 1 : 0
             scale: shown ? 1 : 0.6
             visible: opacity > 0
+            Accessible.role: Accessible.Button
+            Accessible.name: "取下"
+            Accessible.onPressAction: card.host.discard(card.entryId)
             Behavior on opacity { NumberAnimation { duration: 120 } }
             Behavior on scale { NumberAnimation { duration: 120 } }
 
@@ -452,6 +474,7 @@ Item {
                 color: "white"
                 font.pixelSize: 15
                 font.bold: true
+                Accessible.ignored: true
             }
 
             MouseArea {
@@ -473,6 +496,7 @@ Item {
             width: 17
             height: 17
             z: 2
+            Accessible.ignored: true
             onPaint: {
                 var ctx = getContext("2d");
                 ctx.reset();

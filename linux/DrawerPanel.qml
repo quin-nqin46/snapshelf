@@ -41,6 +41,14 @@ Item {
     ListModel { id: items }
     property int liveCount: 0
 
+    A11yStatus {
+        id: statusAnnouncer
+    }
+
+    function announceCopied() {
+        statusAnnouncer.announce("已复制");
+    }
+
     implicitHeight: card ? L.cardDrawerHeight(liveCount) : 0
 
     function sync() {
@@ -316,10 +324,21 @@ Item {
                 var parts = path.split("/");
                 return parts.length >= 2 && parts[parts.length - 2] === "收藏";
             }
+            readonly property string timeLabel: L.timeAgo(path)
+            readonly property string accessibleLabel: (timeLabel !== "" ? "截图，" + timeLabel : "截图")
+                + (favorite ? "，已收藏" : "")
             readonly property url fileUrl: "file://" + path
             readonly property bool flashing: panel.flashPath !== "" && panel.flashPath === path && big
 
             readonly property real corner: panel.card ? (big ? L.CardBigRadius : L.CardTileRadius) : (big ? 12 : 8)
+
+            Accessible.role: Accessible.Button
+            Accessible.name: tile.accessibleLabel
+            Accessible.onPressAction: {
+                panel.shell.copyFile(tile.path);
+                if (panel.card) copiedTimer.restart();
+                panel.announceCopied();
+            }
 
             x: panel.card ? L.CardPad + (big ? 0 : (index - 1) % L.CardCols * (L.CardTileW + L.CardGap))
                : panel.conc + (big ? L.DrawerPad
@@ -368,6 +387,7 @@ Item {
                     fillMode: Image.PreserveAspectCrop
                     smooth: true
                     mipmap: true
+                    Accessible.ignored: true
                 }
 
                 // 悬停描边
@@ -412,6 +432,7 @@ Item {
                 width: 17
                 height: 17
                 z: 2
+                Accessible.ignored: true
                 onPaint: {
                     var ctx = getContext("2d");
                     ctx.reset();
@@ -535,6 +556,7 @@ Item {
                 onTriggered: {
                     panel.shell.copyFile(tile.path);
                     if (panel.card) copiedTimer.restart();
+                    panel.announceCopied();
                 }
             }
 
@@ -580,7 +602,14 @@ Item {
 
         Native.MenuItem { text: "打开图库"; onTriggered: panel.shell.openGallery() }
         Native.MenuSeparator {}
-        Native.MenuItem { text: "复制"; visible: !!panel.picked; onTriggered: panel.shell.copyFile(panel.picked.path) }
+        Native.MenuItem {
+            text: "复制"
+            visible: !!panel.picked
+            onTriggered: {
+                panel.shell.copyFile(panel.picked.path);
+                panel.announceCopied();
+            }
+        }
         Native.MenuItem {
             text: "另存为…"
             visible: !!panel.picked && typeof panel.shell.saveAs === "function"

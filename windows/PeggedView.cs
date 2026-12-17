@@ -1,4 +1,6 @@
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
@@ -17,6 +19,7 @@ internal sealed class PeggedView : Canvas
     private readonly Border _frame;
     private readonly Border _cross;
     private readonly Border _copied;
+    private readonly TextBlock _copiedText;
     private readonly Border _starHost;
     private readonly Path _star;
     private readonly ScaleTransform _scale = new(1, 1);
@@ -86,7 +89,7 @@ internal sealed class PeggedView : Canvas
         _clip = new RectangleGeometry(new Rect(0, 0, photo.Width, photo.Height), look.Frame.PhotoRadius, look.Frame.PhotoRadius);
         _image.Clip = _clip;
 
-        _frame = new Border
+        _frame = new DecorativeBorder
         {
             Width = photo.Width + look.Frame.PadLeft + look.Frame.PadRight,
             Height = photo.Height + look.Frame.PadTop + look.Frame.PadBottom,
@@ -99,7 +102,7 @@ internal sealed class PeggedView : Canvas
         };
         _shadow = new SoftShadow(_frame.Width, _frame.Height, look.Frame.Radius, blur: 14, depth: 6, opacity: 0.35);
 
-        _cross = new Border
+        _cross = new A11yBorder(owner => new ActionPeer(owner, () => _line.Discard(Item.Id), () => "取下"))
         {
             Width = 22,
             Height = 22,
@@ -124,7 +127,15 @@ internal sealed class PeggedView : Canvas
                 IsHitTestVisible = false,
             },
         };
+        A11y.SetName(_cross, "取下");
 
+        _copiedText = new TextBlock
+        {
+            Text = "已复制",
+            FontSize = 12,
+            Foreground = Theme.WhiteBrush,
+        };
+        A11y.SetLiveSetting(_copiedText, AutomationLiveSetting.Polite);
         _copied = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Center,
@@ -137,12 +148,7 @@ internal sealed class PeggedView : Canvas
             Opacity = 0,
             IsHitTestVisible = false,
             RenderTransform = _copiedT,
-            Child = new TextBlock
-            {
-                Text = "已复制",
-                FontSize = 12,
-                Foreground = Theme.WhiteBrush,
-            },
+            Child = _copiedText,
         };
 
         // 压在卡片右上角的徽章：白描边让它在照片和桌面上都读得出来。
@@ -156,7 +162,7 @@ internal sealed class PeggedView : Canvas
         starShade.StrokeThickness = 2.4;
         starShade.Opacity = 0.18;
         starShade.RenderTransform = new TranslateTransform(0, 1);
-        _starHost = new Border
+        _starHost = new DecorativeBorder
         {
             Width = 17,
             Height = 17,
@@ -173,7 +179,10 @@ internal sealed class PeggedView : Canvas
             },
         };
 
-        _card = new Grid
+        _card = new A11yGrid(owner => new ActionPeer(
+            owner,
+            invoke: () => _grab?.InvokeCopy(),
+            getName: () => A11y.FormatPeggedCardName(Item.Path, _favorite)))
         {
             Width = _frame.Width,
             Height = _frame.Height,
@@ -184,6 +193,7 @@ internal sealed class PeggedView : Canvas
             RenderTransform = new TransformGroup { Children = { _scale, _lift } },
             Children = { _shadow, _frame, _cross, _copied, _starHost },
         };
+        A11y.SetName(_card, A11y.FormatPeggedCardName(Item.Path, _favorite));
 
         _pin = new Clothespin { IsHitTestVisible = false };
         Children.Add(_pin);
@@ -294,6 +304,7 @@ internal sealed class PeggedView : Canvas
         }
         var was = _favorite;
         _favorite = fav;
+        A11y.SetName(_card, A11y.FormatPeggedCardName(Item.Path, _favorite));
         if (fav)
         {
             _starHost.Visibility = Visibility.Visible;
@@ -359,6 +370,7 @@ internal sealed class PeggedView : Canvas
         _copied.Visibility = Visibility.Visible;
         Motion.Fade(_copied, 1, 160);
         Motion.Move(_copiedT, 0, 0, 160);
+        A11y.RaiseLiveRegionChanged(_copiedText);
         _copiedTimer = new DispatcherTimer { Interval = Layout.CopiedHint };
         _copiedTimer.Tick += (_, _) =>
         {
@@ -578,6 +590,8 @@ internal sealed class Clothespin : Grid
     {
         ApplyTheme();
     }
+
+    protected override AutomationPeer OnCreateAutomationPeer() => new DecorativePeer(this);
 
     public void ApplyTheme()
     {

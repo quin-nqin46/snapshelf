@@ -600,6 +600,7 @@ PanelWindow {
             blur: 32
             radius: 18
             color: win.galleryTheme.galleryShadow
+            Accessible.ignored: true
         }
 
         Rectangle {
@@ -688,6 +689,11 @@ PanelWindow {
                                     radius: 20
                                     color: current ? win.galleryTheme.gallerySelected
                                         : navMouse.containsMouse ? win.galleryTheme.galleryHover : "transparent"
+                                    Accessible.role: Accessible.RadioButton
+                                    Accessible.checkable: true
+                                    Accessible.checked: filterPill.current
+                                    Accessible.name: filterPill.modelData.label + " " + win.countOf(filterPill.modelData.key)
+                                    Accessible.onPressAction: win.switchFilter(filterPill.modelData.key)
                                     Behavior on color { ColorAnimation { duration: win.galleryTheme.galleryMotion } }
 
                                     Text {
@@ -870,7 +876,7 @@ PanelWindow {
                                 rightPadding: 0
                                 font.pixelSize: 22
                                 text: "×"
-                                Accessible.name: "关闭图库"
+                                accessibleName: "关闭图库"
                                 onClicked: win.requestClose("button")
                             }
                         }
@@ -919,6 +925,7 @@ PanelWindow {
                                 font.family: F.ui
                                 font.pixelSize: 13
                                 font.weight: Font.Medium
+                                Accessible.role: Accessible.Heading
                             }
 
                             Row {
@@ -980,6 +987,7 @@ PanelWindow {
                         blur: 16
                         offset.y: 4
                         color: win.galleryTheme.galleryShadow
+                        Accessible.ignored: true
                     }
 
                     MouseArea {
@@ -1072,6 +1080,9 @@ PanelWindow {
                     color: win.galleryTheme.galleryContainer
                     border.width: 1
                     border.color: win.galleryTheme.galleryOutline
+                    Accessible.role: Accessible.Dialog
+                    Accessible.name: "删除图片"
+                    Accessible.description: win.confirmText
 
                     MouseArea {
                         anchors.fill: parent
@@ -1143,6 +1154,9 @@ PanelWindow {
         height: 34
         radius: 8
         color: rowHit.containsMouse && enabledRow ? win.galleryTheme.galleryHover : "transparent"
+        Accessible.role: Accessible.MenuItem
+        Accessible.name: menuRow.label
+        Accessible.onPressAction: if (menuRow.enabledRow) menuRow.triggered()
         Behavior on color { ColorAnimation { duration: win.galleryTheme.galleryMotion } }
         Text {
             x: 12
@@ -1167,9 +1181,19 @@ PanelWindow {
         required property var modelData
         readonly property var item: modelData
         readonly property bool on: win.isSelected(item.path)
+        readonly property string timeText: String(item.time || "").slice(11, 16)
+        readonly property string sourceLabel: item.source || ""
 
         width: win.cardW
         height: win.cardH
+
+        Accessible.role: Accessible.ListItem
+        Accessible.selectable: true
+        Accessible.selected: thumb.on
+        Accessible.name: (thumb.timeText !== "" ? thumb.timeText : "图片")
+            + (thumb.sourceLabel !== "" ? "，" + thumb.sourceLabel : "")
+            + (thumb.item.favorite ? "，已收藏" : "")
+        Accessible.onPressAction: win.selectFromClick(thumb.item.path, 0)
 
         readonly property bool hover: cardMouse.containsMouse || starMouse.containsMouse
         property bool dragArmed: false
@@ -1269,6 +1293,7 @@ PanelWindow {
                     visible: opacity > 0
                     opacity: thumb.on ? 1 : 0
                     color: win.galleryTheme.galleryPrimary
+                    Accessible.ignored: true
                     Behavior on opacity { NumberAnimation { duration: win.galleryTheme.galleryMotion } }
                     Text {
                         anchors.centerIn: parent
@@ -1276,6 +1301,7 @@ PanelWindow {
                         color: win.galleryTheme.galleryOnPrimary
                         font.family: F.ui
                         font.pixelSize: 15
+                        Accessible.ignored: true
                     }
                 }
 
@@ -1286,6 +1312,11 @@ PanelWindow {
                     visible: thumb.item.favorite || thumb.hover
                     color: thumb.item.favorite ? win.galleryTheme.galleryPrimary
                         : starMouse.containsMouse ? win.galleryTheme.gallerySelected : win.galleryTheme.galleryFrame
+                    Accessible.role: Accessible.Button
+                    Accessible.checkable: true
+                    Accessible.checked: !!thumb.item.favorite
+                    Accessible.name: "收藏"
+                    Accessible.onPressAction: win.toggleOne(thumb.item.path)
                     Behavior on color { ColorAnimation { duration: win.galleryTheme.galleryMotion } }
 
                     Text {
@@ -1294,6 +1325,7 @@ PanelWindow {
                         color: thumb.item.favorite ? win.galleryTheme.galleryOnPrimary : win.galleryTheme.galleryFg
                         font.family: F.ui
                         font.pixelSize: 16
+                        Accessible.ignored: true
                     }
                     MouseArea {
                         id: starMouse
