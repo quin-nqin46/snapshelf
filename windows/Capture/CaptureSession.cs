@@ -216,14 +216,11 @@ internal static class CaptureSession
     {
         try
         {
-            ClipboardGuard.RunOwnWrite(() =>
-            {
-                var data = new System.Windows.DataObject();
-                var files = new StringCollection { path };
-                data.SetFileDropList(files);
-                data.SetImage(image);
-                System.Windows.Clipboard.SetDataObject(data, copy: true);
-            });
+            var data = new System.Windows.DataObject();
+            var files = new StringCollection { path };
+            data.SetFileDropList(files);
+            data.SetImage(image);
+            ClipboardGuard.RunOwnWrite(() => System.Windows.Clipboard.SetDataObject(data, copy: true));
             Log.Info("截图已复制");
         }
         catch (Exception ex)

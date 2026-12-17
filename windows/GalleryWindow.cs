@@ -657,13 +657,10 @@ internal sealed class GalleryWindow : Window
         if (path == null || !File.Exists(path)) return;
         try
         {
-            ClipboardGuard.RunOwnWrite(() =>
-            {
-                var data = new DataObject();
-                data.SetFileDropList(new StringCollection { path });
-                if (TryLoadBitmap(path, out var bitmap) && bitmap != null) data.SetImage(bitmap);
-                Clipboard.SetDataObject(data, copy: true);
-            });
+            var data = new DataObject();
+            data.SetFileDropList(new StringCollection { path });
+            if (TryLoadBitmap(path, out var bitmap) && bitmap != null) data.SetImage(bitmap);
+            ClipboardGuard.RunOwnWrite(() => Clipboard.SetDataObject(data, copy: true));
         }
         catch (Exception ex)
         {
