@@ -271,8 +271,8 @@ public class ThemeSpecTests
     [Theory]
     [InlineData("#101318", "#FFFFFF", "#E8E0D4")]
     [InlineData("#FFFFFF", "#161A1F", "#2B313B")]
-    [InlineData("#747474", "#767676", "#2B313B")]
-    [InlineData("#777777", "#787878", "#E8E0D4")]
+    [InlineData("#747474", "#757575", "#2B313B")]
+    [InlineData("#767676", "#787878", "#E8E0D4")]
     public void CustomGalleryAndCardContrastFollowTheirOwnSurfaces(string bg, string paper, string placeholder)
     {
         var json = $$"""
