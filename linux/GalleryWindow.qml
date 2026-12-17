@@ -63,6 +63,9 @@ PanelWindow {
     mask: Region { item: win.inputTight ? panel : scrim }
 
     property var items: []
+    property var filteredItems: []
+    property var filterCounts: ({ all: 0, capture: 0, clip: 0, drop: 0, file: 0, fav: 0 })
+    property var favByPath: ({})
     property var rows: []
     property var order: []
     property var selected: ({})
@@ -222,16 +225,7 @@ PanelWindow {
 
     function countOf(key) {
         scanRev;
-        var list = items;
-        if (key === "all") return list.length;
-        var n = 0;
-        var src = sourceOf(key);
-        for (var i = 0; i < list.length; i++) {
-            if (key === "fav") {
-                if (list[i].favorite) n++;
-            } else if (list[i].source === src) n++;
-        }
-        return n;
+        return filterCounts[key] || 0;
     }
 
     function filterIndex() {
@@ -267,33 +261,34 @@ PanelWindow {
         return out;
     }
 
-    // 一天一组，组里再按列切成行，ListView 只建看得见的行。payload 用字符串，避免嵌套数组过 QML 模型时丢字段。
+    // 一天一组，组里再按列切成行，ListView 只建看得见的行。rows 只存基础字段，避免嵌套数组过 QML 模型时丢字段。
     function rebuildRows(y) {
         var list = currentItems();
         var cols = Math.max(1, colCount);
         var out = [];
-        var bucket = [];
         var day = "";
-        function flush() {
-            var i = 0;
-            while (i < bucket.length) {
-                out.push({ kind: "cards", payload: JSON.stringify(bucket.slice(i, i + cols)) });
-                i += cols;
+        var dayStart = 0;
+        function flush(end) {
+            var offset = dayStart;
+            while (offset < end) {
+                var len = Math.min(cols, end - offset);
+                out.push({ kind: "cards", start: offset, count: len });
+                offset += len;
             }
-            bucket = [];
         }
         for (var j = 0; j < list.length; j++) {
             var d = String(list[j].time).slice(0, 10);
             if (d !== day) {
-                flush();
+                if (j > dayStart) flush(j);
                 day = d;
+                dayStart = j;
                 out.push({ kind: "header", text: dateTitle(d) });
             }
-            bucket.push(list[j]);
         }
-        flush();
+        if (list.length > dayStart) flush(list.length);
         var paths = [];
         for (var k = 0; k < list.length; k++) paths.push(list[k].path);
+        filteredItems = list;
         order = paths;
         rows = out;
         pruneSelection();
@@ -307,7 +302,23 @@ PanelWindow {
             shell.log("图库列表解析失败");
             return;
         }
-        items = doc.items || [];
+        var list = doc.items || [];
+        var counts = { all: list.length, capture: 0, clip: 0, drop: 0, file: 0, fav: 0 };
+        var favs = {};
+        for (var i = 0; i < list.length; i++) {
+            var it = list[i];
+            if (it.favorite) {
+                counts.fav++;
+                favs[it.path] = true;
+            }
+            if (it.source === "截图") counts.capture++;
+            else if (it.source === "剪贴板") counts.clip++;
+            else if (it.source === "拖入") counts.drop++;
+            else if (it.source === "文件") counts.file++;
+        }
+        items = list;
+        filterCounts = counts;
+        favByPath = favs;
         retention = doc.retention || retention;
         occupied = Math.max(0, Number(doc.occupied) || 0);
         capture = doc.capture || capture;
@@ -329,9 +340,8 @@ PanelWindow {
     }
 
     function isFav(path) {
-        for (var i = 0; i < items.length; i++)
-            if (items[i].path === path) return !!items[i].favorite;
-        return false;
+        scanRev;
+        return !!favByPath[path];
     }
 
     function selectedInOrder() {
@@ -933,8 +943,10 @@ PanelWindow {
                                 x: win.gridLeft
                                 spacing: win.gap
                                 Repeater {
-                                    model: galleryRow.modelData.kind === "cards" ? JSON.parse(galleryRow.modelData.payload) : []
-                                    delegate: Thumb {}
+                                    model: galleryRow.modelData.kind === "cards" ? galleryRow.modelData.count : 0
+                                    delegate: Thumb {
+                                        rowStart: galleryRow.modelData.kind === "cards" ? galleryRow.modelData.start : 0
+                                    }
                                 }
                             }
                         }
@@ -1178,8 +1190,9 @@ PanelWindow {
 
     component Thumb: Item {
         id: thumb
-        required property var modelData
-        readonly property var item: modelData
+        required property int index
+        required property int rowStart
+        readonly property var item: win.filteredItems[rowStart + index] || ({ path: "", time: "", source: "", favorite: false })
         readonly property bool on: win.isSelected(item.path)
         readonly property string timeText: String(item.time || "").slice(11, 16)
         readonly property string sourceLabel: item.source || ""
@@ -1233,7 +1246,7 @@ PanelWindow {
                     cache: true
                     smooth: true
                     sourceSize.width: 384
-                    source: win.fileUrl(thumb.item.path)
+                    source: thumb.item.path ? win.fileUrl(thumb.item.path) : ""
                     opacity: status === Image.Ready ? 1 : 0
                     onStatusChanged: {
                         if (status === Image.Error)

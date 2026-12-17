@@ -1,3 +1,4 @@
+import json
 import os
 from datetime import datetime
 from types import SimpleNamespace
@@ -6,7 +7,7 @@ import pytest
 
 
 @pytest.mark.parametrize("directory_link", [False, True])
-def test_symlink_escape_is_rejected(helper, library, tmp_path, monkeypatch, directory_link):
+def test_symlink_escape_is_rejected(helper, library, tmp_path, monkeypatch, capsys, directory_link):
     outside = tmp_path / "outside"
     outside.mkdir()
     image = outside / "文件_20000101_010203.png"
@@ -24,9 +25,41 @@ def test_symlink_escape_is_rejected(helper, library, tmp_path, monkeypatch, dire
     monkeypatch.setattr(helper.subprocess, "run", no_trash)
     assert not helper.is_owned(month / image.name)
     assert list(helper.owned_files(library)) == []
+    assert helper.cmd_scan() == 0
+    scan = json.loads(capsys.readouterr().out)
+    assert scan["items"] == []
+    assert scan["occupied"] == 0
     assert helper.cmd_trash(month / image.name) == 1
     assert helper.cmd_sweep([]) == 0
     assert image.read_bytes() == b"outside"
+
+
+def test_scan_rejects_symlinked_root_and_favorites(helper, tmp_path, capsys):
+    real_lib = tmp_path / "real-lib"
+    (real_lib / "2026-01").mkdir(parents=True)
+    (real_lib / "2026-01" / "截图_20260101_000000.png").write_bytes(b"real")
+    linked_root = tmp_path / "linked-lib"
+    linked_root.symlink_to(real_lib, target_is_directory=True)
+    helper.DATA.mkdir(parents=True, exist_ok=True)
+    helper.SETTINGS_FILE.write_text(json.dumps({"LibraryPath": str(linked_root)}), encoding="utf-8")
+
+    assert list(helper.owned_files(linked_root)) == []
+    assert helper.cmd_scan() == 0
+    scan = json.loads(capsys.readouterr().out)
+    assert scan["items"] == []
+    assert scan["occupied"] == 0
+
+    outside_fav = tmp_path / "outside-fav"
+    outside_fav.mkdir()
+    (outside_fav / "截图_20260102_000000.png").write_bytes(b"fav")
+    (real_lib / "收藏").symlink_to(outside_fav, target_is_directory=True)
+    helper.SETTINGS_FILE.write_text(json.dumps({"LibraryPath": str(real_lib)}), encoding="utf-8")
+
+    assert helper.cmd_scan() == 0
+    scan = json.loads(capsys.readouterr().out)
+    assert len(scan["items"]) == 1
+    assert scan["items"][0]["path"] == str((real_lib / "2026-01" / "截图_20260101_000000.png").resolve())
+    assert scan["occupied"] == len(b"real")
 
 
 @pytest.mark.parametrize("broken", ["{", "null", "[]", '"text"'])

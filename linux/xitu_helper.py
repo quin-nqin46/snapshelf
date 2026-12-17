@@ -77,7 +77,8 @@ if str(_HERE) not in sys.path:
 
 from xitu_lib import omarchy_palette, settings as _settings
 from xitu_lib.gallery import (FAVORITES, LABELS, MONTH_FOLDER, NAME_PATTERN,
-                              _is_owned, _stamp_of, unique_named, unique_path)
+                              _is_owned, _stamp_of, iter_owned_entries,
+                              unique_named, unique_path)
 from xitu_lib.settings import (COLLECT_OPTIONS, DEFAULT_CAPTURE_LABEL, RETENTION_OPTIONS,
                                _key_name, capture_label, retention_days, retention_label)
 from xitu_lib.themes import (_COLOR, _COLOR_TOKEN, THEME_FALLBACK, THEME_ID, _color, _num,
@@ -214,14 +215,8 @@ def library_root():
 
 
 def owned_files(root):
-    if root.is_symlink() or not root.is_dir():
-        return
-    for d in root.iterdir():
-        if d.is_symlink() or not d.is_dir() or not (d.name == FAVORITES or MONTH_FOLDER.match(d.name)):
-            continue
-        for f in d.glob("*.png"):
-            if _is_owned(f, root) and f.is_file():
-                yield f
+    for entry, _, _ in iter_owned_entries(root):
+        yield Path(entry.path)
 
 
 def sha256_bytes(data):
@@ -1119,22 +1114,22 @@ def cmd_scan():
     settings = load_settings()
     items = []
     total = 0
-    for path in owned_files(root):
-        parsed = _stamp_of(path.name)
-        if not parsed:
-            continue
-        when, label = parsed
+    for entry, is_fav, match in iter_owned_entries(root):
+        d = match.group(2)
+        t = match.group(3)
         try:
-            size = path.stat().st_size
+            datetime(int(d[0:4]), int(d[4:6]), int(d[6:8]), int(t[0:2]), int(t[2:4]), int(t[4:6]))
+        except ValueError:
+            continue
+        try:
+            total += entry.stat(follow_symlinks=False).st_size
         except OSError:
             continue
-        total += size
         items.append({
-            "path": str(path.resolve()),
-            "source": label,
-            "time": when.strftime("%Y-%m-%dT%H:%M:%S"),
-            "favorite": path.parent.name == FAVORITES,
-            "size": size,
+            "path": entry.path,
+            "source": match.group(1),
+            "time": f"{d[0:4]}-{d[4:6]}-{d[6:8]}T{t[0:2]}:{t[2:4]}:{t[4:6]}",
+            "favorite": is_fav,
         })
     items.sort(key=lambda it: it["time"], reverse=True)
     json.dump({
