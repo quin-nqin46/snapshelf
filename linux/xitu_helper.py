@@ -56,6 +56,8 @@ import io
 import json
 import os
 import re
+import selectors
+import struct
 import subprocess
 import sys
 import tempfile
@@ -63,6 +65,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -99,6 +102,9 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 FETCH_TIMEOUT = 15
 FETCH_MAX = 30 * 1024 * 1024
+MAX_IMAGE_PIXELS = 50_000_000
+MAX_IMAGE_DIM = 16_384
+_SUBPROCESS_RUN = subprocess.run
 
 
 def log(msg):
@@ -221,17 +227,52 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
+class ImageDecodeError(Exception):
+    """字节不是一张完整的图。调用方不进图库，退出码 1。"""
+
+
+def _load_pil_image():
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    return Image
+
+
+def _validate_image_dimensions(width, height):
+    if width <= 0 or height <= 0:
+        raise ImageDecodeError(f"图片尺寸无效：{width}x{height}")
+    if width > MAX_IMAGE_DIM or height > MAX_IMAGE_DIM:
+        raise ImageDecodeError(f"图片尺寸超过上限（{width}x{height}，单边上限 {MAX_IMAGE_DIM}）")
+    if width * height > MAX_IMAGE_PIXELS:
+        raise ImageDecodeError(f"图片像素数超过上限（{width}x{height}，上限 {MAX_IMAGE_PIXELS}）")
+
+
+def _validate_png_ihdr_dimensions(data):
+    if len(data) >= 24 and data.startswith(PNG_SIGNATURE + b"\x00\x00\x00\x0dIHDR"):
+        width, height = struct.unpack(">II", data[16:24])
+        _validate_image_dimensions(width, height)
+
+
 def pixel_hash(data):
     """忽略编码、压缩和元数据，只比较尺寸与 RGBA 像素。"""
     try:
-        from PIL import Image
+        Image = _load_pil_image()
     except ImportError:
+        _validate_png_ihdr_dimensions(data)
         return sha256_bytes(data)
-    with Image.open(io.BytesIO(data)) as image:
-        rgba = image.convert("RGBA")
-        digest = hashlib.sha256(f"{rgba.width}x{rgba.height}:".encode("ascii"))
-        digest.update(rgba.tobytes())
-        return digest.hexdigest()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data)) as image:
+                _validate_image_dimensions(*image.size)
+                rgba = image.convert("RGBA")
+                digest = hashlib.sha256(f"{rgba.width}x{rgba.height}:".encode("ascii"))
+                digest.update(rgba.tobytes())
+                return digest.hexdigest()
+    except ImageDecodeError:
+        raise
+    except Image.DecompressionBombError as e:
+        log(f"图片像素数超过上限，拒绝计算像素哈希：{e}")
+        raise ImageDecodeError(f"图片像素数超过上限：{e}") from e
 
 
 def recent_imports(now):
@@ -261,7 +302,7 @@ def find_recent_pixels(root, data, recent):
         try:
             if file_identity(path) in recent and pixel_hash(path.read_bytes()) == digest:
                 return path
-        except (OSError, ValueError):
+        except (OSError, ValueError, ImageDecodeError):
             continue
     return None
 
@@ -297,30 +338,39 @@ def find_by_hash(root, digest):
     return hit
 
 
-class ImageDecodeError(Exception):
-    """字节不是一张完整的图。调用方不进图库，退出码 1。"""
-
-
 def to_png(data):
-    """有 Pillow 时完整解码，无 Pillow 时只接受有完整首尾的原始 PNG。"""
+    """有 Pillow 时完整解码，无 Pillow 时只接受有完整首尾且尺寸合法的原始 PNG。"""
     try:
-        from PIL import Image
+        Image = _load_pil_image()
     except ImportError:
-        if (data.startswith(PNG_SIGNATURE + b"\x00\x00\x00\x0dIHDR")
+        if (len(data) >= 24
+                and data.startswith(PNG_SIGNATURE + b"\x00\x00\x00\x0dIHDR")
                 and data.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82")):
+            width, height = struct.unpack(">II", data[16:24])
+            _validate_image_dimensions(width, height)
             return data
         raise ImageDecodeError("需要 Pillow 解码图片") from None
     try:
-        with Image.open(io.BytesIO(data)) as im:
-            im.load()
-            if (im.format or "").upper() == "PNG":
-                return data
-            out = im
-            if out.mode not in ("1", "L", "LA", "RGB", "RGBA", "P"):
-                out = out.convert("RGBA")
-            buf = io.BytesIO()
-            out.save(buf, "PNG")
-            return buf.getvalue()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data)) as im:
+                _validate_image_dimensions(*im.size)
+                im.load()
+                if (im.format or "").upper() == "PNG":
+                    return data
+                out = im
+                if out.mode not in ("1", "L", "LA", "RGB", "RGBA", "P"):
+                    out = out.convert("RGBA")
+                buf = io.BytesIO()
+                out.save(buf, "PNG")
+                return buf.getvalue()
+    except ImageDecodeError as e:
+        log(f"图片解不开，不进图库：{e}")
+        raise
+    except Image.DecompressionBombError as e:
+        msg = f"图片像素数超过上限：{e}"
+        log(f"图片解不开，不进图库：{msg}")
+        raise ImageDecodeError(msg) from e
     except Exception as e:
         log(f"图片解不开，不进图库：{e}")
         raise ImageDecodeError(str(e)) from e
@@ -335,24 +385,31 @@ def import_bytes(data, label, when=None):
     return path
 
 
-def _import_bytes(data, label, when=None, *, from_clipboard=False):
+def _import_bytes_with_error(data, label, when=None, *, from_clipboard=False):
     """截图键会同时写文件夹和剪贴板，两路几乎同时进来；加锁，免得两边都以为图库里还没有而各存一份。
 
-    解不开时返回 None，不写文件。
+    解不开时返回 (None, False, error_message)，不写文件。
     """
     import fcntl
     DATA.mkdir(parents=True, exist_ok=True)
     with open(DATA / "import.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            return _import_locked(data, label, when, from_clipboard)
-        except ImageDecodeError:
-            return None, False
+            path, recent_match = _import_locked(data, label, when, from_clipboard)
+            return path, recent_match, None
+        except ImageDecodeError as e:
+            return None, False, str(e)
 
 
-def _emit_imported(path):
+def _import_bytes(data, label, when=None, *, from_clipboard=False):
+    path, recent_match, _ = _import_bytes_with_error(data, label, when, from_clipboard=from_clipboard)
+    return path, recent_match
+
+
+def _emit_imported(path, error=None):
     if path is None:
-        print("图片解不开，不进图库", file=sys.stderr)
+        msg = f"图片解不开，不进图库：{error}" if error else "图片解不开，不进图库"
+        print(msg, file=sys.stderr)
         return 1
     print(path)
     return 0
@@ -421,9 +478,44 @@ class _HttpOnlyRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _read_bounded(stream, max_bytes, chunk_size=64 * 1024):
+    chunks = []
+    got = 0
+    while True:
+        want = min(chunk_size, max_bytes - got + 1)
+        block = stream.read(want)
+        if not block:
+            break
+        got += len(block)
+        if got > max_bytes:
+            return None
+        chunks.append(block)
+    return b"".join(chunks)
+
+
+def _b64_read_limit(max_bytes=None):
+    limit = FETCH_MAX if max_bytes is None else max_bytes
+    encoded = ((limit + 2) // 3) * 4
+    return encoded + max(16, encoded // 32)
+
+
+def _read_file_bounded(path, max_bytes=None):
+    limit = FETCH_MAX if max_bytes is None else max_bytes
+    st = path.stat()
+    if st.st_size > limit:
+        return None, st
+    with open(path, "rb") as f:
+        data = _read_bounded(f, limit)
+    return data, st
+
+
 def cmd_import_b64(label):
     import base64
-    raw = sys.stdin.buffer.read()
+    raw = _read_bounded(sys.stdin.buffer, _b64_read_limit())
+    if raw is None:
+        print("图片超过 30 MB", file=sys.stderr)
+        log("import-b64 输入超过上限")
+        return 1
     try:
         data = base64.b64decode(raw.strip(), validate=False)
     except Exception as e:
@@ -435,7 +527,8 @@ def cmd_import_b64(label):
     if len(data) > FETCH_MAX:
         print("图片超过 30 MB", file=sys.stderr)
         return 1
-    return _emit_imported(import_bytes(data, label or "拖入"))
+    dest, _, err = _import_bytes_with_error(data, label or "拖入")
+    return _emit_imported(dest, err)
 
 
 def cmd_fetch(url):
@@ -521,18 +614,22 @@ def cmd_auto_import(path, created=False):
     if path.suffix.lower() != ".png" or not path.is_file():
         return 0
     try:
-        data = path.read_bytes()
-        when = datetime.fromtimestamp(path.stat().st_mtime)
+        data, st = _read_file_bounded(path)
     except OSError:
         return 0
+    if data is None:
+        log(f"太大 {path}")
+        print("图片超过 30 MB", file=sys.stderr)
+        return 1
+    when = datetime.fromtimestamp(st.st_mtime)
     if not _is_complete_png_bytes(data):
         return 0
     return _emit_auto_import(data, when)
 
 
 def _emit_auto_import(data, when):
-    path, recent_match = _import_bytes(data, "截图", when)
-    return 0 if recent_match else _emit_imported(path)
+    path, recent_match, err = _import_bytes_with_error(data, "截图", when)
+    return 0 if recent_match else _emit_imported(path, err)
 
 
 def cmd_import(path, label, *, auto=False):
@@ -543,9 +640,21 @@ def cmd_import(path, label, *, auto=False):
     if not wait_stable(path):
         log(f"读不到稳定的文件 {path}")
         return 1
-    when = datetime.fromtimestamp(path.stat().st_mtime)
-    data = path.read_bytes()
-    return _emit_auto_import(data, when) if auto else _emit_imported(import_bytes(data, label, when))
+    try:
+        data, st = _read_file_bounded(path)
+    except OSError as e:
+        log(f"读不到文件 {path}：{e}")
+        print(f"读不到文件：{e}", file=sys.stderr)
+        return 1
+    if data is None:
+        log(f"太大 {path}")
+        print("图片超过 30 MB", file=sys.stderr)
+        return 1
+    when = datetime.fromtimestamp(st.st_mtime)
+    if auto:
+        return _emit_auto_import(data, when)
+    dest, _, err = _import_bytes_with_error(data, label, when, from_clipboard=label == "剪贴板")
+    return _emit_imported(dest, err)
 
 
 def clip_types():
@@ -607,26 +716,106 @@ def clip_should_take(types, settings):
     return has_html and collect_mode(settings) == "all" and html_is_lone_image()
 
 
+def _terminate_proc(proc):
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _read_clipboard_image(image_type, max_bytes=None, timeout=5):
+    limit = FETCH_MAX if max_bytes is None else max_bytes
+    cmd = ["wl-paste", "--no-newline", "--type", image_type]
+    if subprocess.run is not _SUBPROCESS_RUN:
+        data = subprocess.run(cmd, capture_output=True, timeout=timeout).stdout
+        if len(data) > limit:
+            return "too_large", None
+        return "ok", data
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+    deadline = time.monotonic() + timeout
+    chunks = []
+    got = 0
+    sel = None
+    use_selector = False
+    try:
+        try:
+            proc.stdout.fileno()
+            sel = selectors.DefaultSelector()
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            use_selector = True
+        except (AttributeError, OSError, ValueError):
+            use_selector = False
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_proc(proc)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if use_selector:
+                events = sel.select(timeout=remaining)
+                if not events:
+                    _terminate_proc(proc)
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+            want = min(64 * 1024, limit - got + 1)
+            block = proc.stdout.read(want)
+            if not block:
+                break
+            got += len(block)
+            if got > limit:
+                _terminate_proc(proc)
+                return "too_large", None
+            chunks.append(block)
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _terminate_proc(proc)
+            raise
+        return "ok", b"".join(chunks)
+    finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except OSError:
+                pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+
 def cmd_clip():
     types = clip_types()
     if not clip_should_take(types, load_settings()):
         return 0
     image = next((t for t in types if t == "image/png"), None) or next(t for t in types if t.startswith("image/"))
-    # timeout 到了 subprocess.run 抛 TimeoutExpired，不会把半截 stdout 当成成功结果返回。
-    # 异常对象里仍可能带着已经读到的字节，这里不用，直接放弃。
+    # timeout 到了抛 TimeoutExpired，不会把半截 stdout 当成成功结果返回。
     # 复制刚发生时读取偶尔会超时，隔一秒再试一次。
+    status = "timeout"
     data = None
     for attempt in range(2):
         try:
-            data = subprocess.run(
-                ["wl-paste", "--no-newline", "--type", image],
-                capture_output=True, timeout=5,
-            ).stdout
+            status, data = _read_clipboard_image(image, timeout=5)
             break
         except subprocess.TimeoutExpired:
             if attempt == 0:
                 log("剪贴板读取超时，1 秒后重试")
                 time.sleep(1)
+    if status == "too_large":
+        log("剪贴板图片超过 30 MB")
+        print("图片超过 30 MB", file=sys.stderr)
+        return 1
     if data is None:
         log("剪贴板读取超时，放弃这次导入")
         print("剪贴板读取超时，放弃这次导入", file=sys.stderr)
@@ -638,7 +827,7 @@ def cmd_clip():
         if 0 <= time.time() - own.get("time", 0) < OWN_CLIP_SECONDS:
             if own.get("hash") == sha256_bytes(data) or (own.get("pixels") and own["pixels"] == pixel_hash(data)):
                 return 0
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, ImageDecodeError):
         pass
     # 截图键会同时写文件夹和剪贴板；剪贴板这路先到时，按截图记，免得来源标成「剪贴板」
     label = "剪贴板"
@@ -646,13 +835,14 @@ def cmd_clip():
     for shots, _ in screenshot_dirs():
         try:
             if any(f.suffix.lower() == ".png" and time.time() - f.stat().st_mtime < 5
+                   and f.stat().st_size == len(data)
                    and sha256_bytes(f.read_bytes()) == digest for f in shots.iterdir()):
                 label = "截图"
                 break
         except OSError:
             pass
-    path, recent_match = _import_bytes(data, label, from_clipboard=True)
-    return 0 if recent_match else _emit_imported(path)
+    path, recent_match, err = _import_bytes_with_error(data, label, from_clipboard=True)
+    return 0 if recent_match else _emit_imported(path, err)
 
 
 def cmd_copy(path):
@@ -661,7 +851,7 @@ def cmd_copy(path):
     own = {"hash": sha256_bytes(data), "time": time.time()}
     try:
         own["pixels"] = pixel_hash(data)
-    except (OSError, ValueError):
+    except (OSError, ValueError, ImageDecodeError):
         pass
     OWN_CLIP.write_text(json.dumps(own), encoding="utf-8")
     # wl-copy 会留在后台提供剪贴板内容，不等它
