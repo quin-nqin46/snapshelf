@@ -300,9 +300,6 @@ internal sealed class Line
         Removing?.Invoke(item);
     }
 
-    /// 单击复制：位图写入剪贴板之后调用，截图监听会跳过这一次更新。
-    public void NoteOwnClipboardWrite() => ClipboardGuard.IgnoreCurrentSequence();
-
     /// 编辑保存后刷新缩略图。
     public void ReloadThumbnail(string path)
     {
