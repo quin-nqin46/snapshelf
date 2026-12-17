@@ -31,19 +31,20 @@ PanelWindow {
     // 贴边样式在 Caelestia 边框（保留区）内侧，浮动卡片按屏幕边缘定位。
     exclusionMode: card ? ExclusionMode.Ignore : ExclusionMode.Normal
     color: "transparent"
-    focusable: false
+    focusable: keyboardActive
     surfaceFormat.opaque: false
     visible: revealed || (card ? stage.opacity > 0 : stage.y > -winH + 1)
 
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.namespace: "xitu-drawer"
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: keyboardActive ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
 
     readonly property string monitorName: modelData ? modelData.name : ""
     property alias stage: stage
     property alias panel: drawerPanel
     property bool revealed: false
     property bool pinned: false        // 快捷键打开：等鼠标进来再离开才收
+    property bool keyboardActive: false
     property bool everHovered: false
     property bool externalDrag: false  // 别的程序拖着东西悬在抽屉或顶边感应带上
     property bool dropHold: false      // 刚拖入，先别收，让新图入场动画播完
@@ -53,41 +54,48 @@ PanelWindow {
     function fullscreenHere() { return shell.desktop.fullscreenOn(win.modelData); }
 
     property bool pendingPin: false
+    property bool pendingKeyboard: false
     Timer {
         id: fullscreenCheck
         interval: 150
-        onTriggered: if (!win.fullscreenHere()) win.doReveal(win.pendingPin)
+        onTriggered: if (!win.fullscreenHere()) win.doReveal(win.pendingPin, win.pendingKeyboard)
     }
 
-    function reveal(pin) {
+    function reveal(pin, keyboard) {
         if (!revealed && shell.desktop.maybeFullscreen(win.modelData)) {
             pendingPin = !!pin;
+            pendingKeyboard = !!keyboard;
             shell.desktop.refresh();
             fullscreenCheck.restart();
             return;
         }
-        doReveal(pin);
+        doReveal(pin, keyboard);
     }
 
-    function doReveal(pin) {
+    function doReveal(pin, keyboard) {
         pinned = !!pin;
+        if (keyboard) keyboardActive = true;
+        else if (!revealed) keyboardActive = false;
         everHovered = false;
         retractTimer.stop();
+        if (keyboardActive) peekTimer.stop();
         if (!revealed) {
             revealed = true;
             if (shell.debugReveal) shell.log("展开抽屉 " + monitorName);
         }
+        if (keyboardActive) Qt.callLater(drawerPanel.focusFirst);
     }
 
     function retract() {
         if (revealed && shell.debugReveal) shell.log("收起抽屉 " + monitorName);
         revealed = false;
         pinned = false;
+        keyboardActive = false;
         peekTimer.stop();
         retractTimer.stop();
     }
 
-    function toggle() { if (revealed) retract(); else reveal(true); }
+    function toggle() { if (revealed) retract(); else reveal(true, true); }
 
     function peek() {
         if (revealed) return;
@@ -131,7 +139,7 @@ PanelWindow {
         id: peekTimer
         interval: L.DrawerPeekMs
         onTriggered: {
-            if (drawerPanel.menuOpen > 0) return;
+            if (drawerPanel.menuOpen > 0 || win.keyboardActive) return;
             win.dropHold = false;
             if (!panelHover.hovered && !win.externalDrag && !drawerPanel.ownDragging) win.retract();
         }
@@ -140,7 +148,7 @@ PanelWindow {
         id: retractTimer
         interval: L.DrawerRetractDelay
         onTriggered: {
-            if (drawerPanel.menuOpen > 0) return;
+            if (drawerPanel.menuOpen > 0 || win.keyboardActive) return;
             if (win.dropHold || win.externalDrag) return;
             if (!panelHover.hovered && !drawerPanel.ownDragging) win.retract();
         }
@@ -175,7 +183,7 @@ PanelWindow {
     }
 
     function maybeRetract() {
-        if (drawerPanel.menuOpen > 0) return;
+        if (drawerPanel.menuOpen > 0 || keyboardActive) return;
         if (dropHold || externalDrag || panelHover.hovered || drawerPanel.ownDragging) return;
         if (!revealed || (pinned && !everHovered)) return;
         retractTimer.restart();
@@ -297,7 +305,7 @@ PanelWindow {
                         win.everHovered = true;
                         retractTimer.stop();
                         peekTimer.stop();
-                    } else if (drawerPanel.menuOpen > 0) {
+                    } else if (drawerPanel.menuOpen > 0 || win.keyboardActive) {
                         return;
                     } else if (win.externalDrag) {
                         return;
@@ -315,6 +323,7 @@ PanelWindow {
                 variant: win.variant
                 dropHover: win.externalDrag && !ownDragging
                 onMenuOpenChanged: if (menuOpen === 0) win.maybeRetract()
+                onCloseRequested: win.retract()
             }
         }
     }
@@ -359,7 +368,7 @@ PanelWindow {
                         retractTimer.stop();
                     } else {
                         edgeTimer.stop();
-                        if (drawerPanel.menuOpen > 0) return;
+                        if (drawerPanel.menuOpen > 0 || win.keyboardActive) return;
                         if (win.externalDrag) return;
                         // 从顶边往抽屉移动要跨过一小段间隙；0.5 秒内没到就收起
                         if (win.revealed && !win.pinned && !panelHover.hovered) retractTimer.restart();

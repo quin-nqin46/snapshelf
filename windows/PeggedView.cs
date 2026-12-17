@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
@@ -15,6 +16,7 @@ internal sealed class PeggedView : Canvas
     private readonly RectangleGeometry _clip;
     private readonly Grid _card;
     private readonly Border _frame;
+    private readonly Border _focusRing;
     private readonly Border _cross;
     private readonly Border _copied;
     private readonly Border _starHost;
@@ -62,6 +64,8 @@ internal sealed class PeggedView : Canvas
     private Action? _onFell;
     private bool _retired;
     private bool _hover;
+    private bool _focused;
+    private bool _crossDismissed;
     private bool _pressed;
     private bool _dragging;
     private bool _lifted;
@@ -98,6 +102,17 @@ internal sealed class PeggedView : Canvas
             IsHitTestVisible = false,
         };
         _shadow = new SoftShadow(_frame.Width, _frame.Height, look.Frame.Radius, blur: 14, depth: 6, opacity: 0.35);
+
+        _focusRing = new Border
+        {
+            Margin = new Thickness(-3),
+            CornerRadius = new CornerRadius(look.Frame.Radius + 3),
+            BorderThickness = new Thickness(2.5),
+            BorderBrush = ThemeStore.Brush(look.Rope.Color),
+            Background = Brushes.Transparent,
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false,
+        };
 
         _cross = new Border
         {
@@ -179,10 +194,26 @@ internal sealed class PeggedView : Canvas
             Height = _frame.Height,
             // 子元素都不接鼠标，卡片要靠自己的透明底才能被命中；没有 Background 的 Grid 对鼠标是空的。
             Background = Brushes.Transparent,
+            Focusable = true,
+            FocusVisualStyle = null,
             ClipToBounds = false,
             RenderTransformOrigin = new Point(0.5, 0),
             RenderTransform = new TransformGroup { Children = { _scale, _lift } },
-            Children = { _shadow, _frame, _cross, _copied, _starHost },
+            Children = { _shadow, _frame, _focusRing, _cross, _copied, _starHost },
+        };
+        _card.GotKeyboardFocus += (_, _) =>
+        {
+            _focused = true;
+            _crossDismissed = false;
+            ApplyFocusRing();
+            ApplyCross();
+        };
+        _card.LostKeyboardFocus += (_, _) =>
+        {
+            _focused = false;
+            if (!_hover) _crossDismissed = false;
+            ApplyFocusRing();
+            ApplyCross();
         };
 
         _pin = new Clothespin { IsHitTestVisible = false };
@@ -207,6 +238,7 @@ internal sealed class PeggedView : Canvas
         _grab = new GrabSession(this, line);
         Swing.Track(this);
         RefreshFavorite(animate: false);
+        UpdateAutomationProperties();
         if (item.IsFlying)
         {
             _drop = 0;
@@ -250,6 +282,7 @@ internal sealed class PeggedView : Canvas
         _image.Source = Item.Thumb;
         Fit();
         RefreshFavorite(animate: false);
+        UpdateAutomationProperties();
     }
 
     /// 换了主题：夹子、相框颜色和尺寸都跟着变。
@@ -275,6 +308,8 @@ internal sealed class PeggedView : Canvas
         _frame.Padding = new Thickness(f.PadLeft, f.PadTop, f.PadRight, f.PadBottom);
         _frame.CornerRadius = new CornerRadius(f.Radius);
         _frame.Background = ThemeStore.Brush(f.Paper);
+        _focusRing.CornerRadius = new CornerRadius(f.Radius + 3);
+        _focusRing.BorderBrush = ThemeStore.Brush(look.Rope.Color);
         _shadow.Resize(_frame.Width, _frame.Height, f.Radius, 14);
         _card.Width = _frame.Width;
         _card.Height = _frame.Height;
@@ -294,6 +329,7 @@ internal sealed class PeggedView : Canvas
         }
         var was = _favorite;
         _favorite = fav;
+        UpdateAutomationProperties();
         if (fav)
         {
             _starHost.Visibility = Visibility.Visible;
@@ -377,11 +413,21 @@ internal sealed class PeggedView : Canvas
     public void SetHover(bool hover)
     {
         _hover = hover;
+        if (hover) _crossDismissed = false;
+        else if (!_focused) _crossDismissed = false;
         if (_lifted) return;
         if (!_pressed && !_dragging) AnimateScale(_hover ? Layout.HoverScale : 1, 180);
         Motion.Move(_lift, 0, hover && !_pressed && !_dragging ? -2 : 0, 180);
         ApplyShadow();
         ApplyCross();
+    }
+
+    public bool TryDismissCross()
+    {
+        if (!_crossOn) return false;
+        _crossDismissed = true;
+        ApplyCross();
+        return true;
     }
 
     public void SetPressed(bool pressed)
@@ -560,9 +606,25 @@ internal sealed class PeggedView : Canvas
         _shadow.To(deep ? 8 : 6, deep ? 0.45 : 0.35, 180);
     }
 
+    private void ApplyFocusRing()
+    {
+        _focusRing.Visibility = _focused && !_falling ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateAutomationProperties()
+    {
+        var name = System.IO.Path.GetFileName(Item.Path);
+        if (string.IsNullOrEmpty(name)) name = Item.Path;
+        AutomationProperties.SetName(_card, _favorite ? name + "，已收藏" : name);
+        AutomationProperties.SetHelpText(_card,
+            "Enter 或 Space 复制，Ctrl+O 打开，E 编辑，Ctrl+S 另存为，F 收藏，Delete 取下，Alt+左右方向键调整顺序，Shift+F10 打开菜单，Escape 关闭");
+        AutomationProperties.SetName(_cross, "取下 " + name);
+    }
+
     private void ApplyCross()
     {
-        var show = _hover && !_dragging && !_pressed && !_falling && !_lifted;
+        var show = ShelfFocusLogic.ShouldShowDiscardCross(
+            _hover, _focused, _crossDismissed, _dragging, _pressed, _falling, _lifted);
         _cross.IsHitTestVisible = show;
         if (show == _crossOn) return;
         _crossOn = show;

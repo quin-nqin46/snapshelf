@@ -56,7 +56,7 @@ internal sealed class ScreenHost : IDisposable
             Log.Info("菜单收起");
             return;
         }
-        ShowUnderCursor(pinned: true);
+        ShowUnderCursor(pinned: true, keyboard: true);
     }
 
     public void ToggleUnderCursor()
@@ -69,10 +69,10 @@ internal sealed class ScreenHost : IDisposable
             Log.Info("热键收起");
             return;
         }
-        ShowUnderCursor(pinned: true);
+        ShowUnderCursor(pinned: true, keyboard: true);
     }
 
-    private void ShowUnderCursor(bool pinned)
+    private void ShowUnderCursor(bool pinned, bool keyboard = false)
     {
         var window = WindowUnderCursor();
         if (window == null) return;
@@ -86,7 +86,7 @@ internal sealed class ScreenHost : IDisposable
             if (!ReferenceEquals(other, window) && other.IsRevealed) other.SetRevealed(false);
         }
         window.Pinned = pinned;
-        window.SetRevealed(true);
+        window.SetRevealed(true, keyboard: keyboard);
     }
 
     public void PeekUnderCursor()
@@ -270,13 +270,14 @@ internal sealed class ScreenHost : IDisposable
 
         _hotSinceUtc = null;
         var inside = revealed.InZone(pt.X, pt.Y);
-        if (inside && revealed.Pinned) revealed.Pinned = false;
+        var keyboardBusy = revealed.HasKeyboardFocus;
+        if (inside && revealed.Pinned && !keyboardBusy) revealed.Pinned = false;
         // 外部拖拽：按键是在绳子外（或绳子还没滑出时）按下的，带着东西进来，整条绳子都要能接住。
         var mouseDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VkLButton) & 0x8000) != 0;
         if (mouseDown && !_mouseWasDown) _pressStartedOnLine = inside;
         _mouseWasDown = mouseDown;
         var receiving = DropIn.IsHovering || (mouseDown && !holding && inside && !_pressStartedOnLine);
-        var busy = revealed.Pinned || now < revealed.PeekUntilUtc || holding || DropIn.IsHovering;
+        var busy = revealed.Pinned || keyboardBusy || now < revealed.PeekUntilUtc || holding || DropIn.IsHovering;
         if (inside || busy)
         {
             _awaySinceUtc = null;
@@ -291,8 +292,8 @@ internal sealed class ScreenHost : IDisposable
             }
         }
 
-        // 按下、拖动、右键菜单期间整条窗口都接收鼠标，避免移出照片后穿透把捕获弄丢。
-        var overPhoto = revealed.IsRevealed && (holding || receiving || revealed.HitPhoto(pt.X, pt.Y));
+        // 按下、拖动、右键菜单或键盘聚焦期间整条窗口都接收鼠标，避免移出照片后穿透把捕获弄丢。
+        var overPhoto = revealed.IsRevealed && (keyboardBusy || holding || receiving || revealed.HitPhoto(pt.X, pt.Y));
         foreach (var window in _windows)
             window.SetPassThrough(!(ReferenceEquals(window, revealed) && overPhoto));
     }

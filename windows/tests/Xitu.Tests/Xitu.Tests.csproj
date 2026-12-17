@@ -24,6 +24,7 @@
     <Compile Include="..\..\RecentShotImports.cs" Link="Linked\RecentShotImports.cs" />
     <Compile Include="..\..\TriggerZone.cs" Link="Linked\TriggerZone.cs" />
     <Compile Include="..\..\RetentionRule.cs" Link="Linked\RetentionRule.cs" />
+    <Compile Include="..\..\ShelfFocusLogic.cs" Link="Linked\ShelfFocusLogic.cs" />
     <Compile Include="..\..\ThemeSpec.cs" Link="Linked\ThemeSpec.cs" />
   </ItemGroup>
 

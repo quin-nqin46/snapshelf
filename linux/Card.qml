@@ -65,11 +65,121 @@ Item {
     readonly property var moveSpring: L.spring(L.PositionResponse, L.PositionDamping)
 
     // ---- 交互状态 ----
+    readonly property string fileName: {
+        var i = path.lastIndexOf("/");
+        return i >= 0 ? path.substring(i + 1) : path;
+    }
     property bool hover: hitArea.containsMouse || crossArea.containsMouse
+    property bool crossDismissed: false
     property bool pressed: false
     property bool lifted: false      // 沿绳子换位置
     property bool dragging: false    // 拖出一份给别的程序
     property bool copiedShown: false
+
+    focus: false
+    activeFocusOnTab: !gone && !falling
+    onHoverChanged: {
+        if (hover) crossDismissed = false;
+        else if (!activeFocus) crossDismissed = false;
+    }
+    onActiveFocusChanged: {
+        if (activeFocus) crossDismissed = false;
+        else if (!hover) crossDismissed = false;
+    }
+
+    Accessible.role: Accessible.Button
+    Accessible.name: fileName + (favorite ? "，已收藏" : "")
+    Accessible.description: "Enter 或空格复制，Ctrl+O 打开，E 编辑，Ctrl+S 另存为，F 收藏，Delete 取下，Alt+左右方向键换位置，Shift+F10 打开菜单"
+    Accessible.onPressAction: copyCard()
+
+    function copyCard() {
+        host.copyFile(path);
+        showCopied();
+    }
+
+    Keys.onPressed: event => {
+        if (gone || falling) return;
+        var mods = event.modifiers;
+        var ctrl = (mods & Qt.ControlModifier) !== 0;
+        var alt = (mods & Qt.AltModifier) !== 0;
+        var shift = (mods & Qt.ShiftModifier) !== 0;
+
+        if (event.key === Qt.Key_Escape) {
+            if (cross.shown) {
+                crossDismissed = true;
+                event.accepted = true;
+                return;
+            }
+            host.retract();
+            event.accepted = true;
+            return;
+        }
+        if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) && !ctrl && !alt) {
+            copyCard();
+            event.accepted = true;
+            return;
+        }
+        if (event.key === Qt.Key_O && ctrl && !alt) {
+            host.openFile(path);
+            event.accepted = true;
+            return;
+        }
+        if (event.key === Qt.Key_E && !ctrl && !alt) {
+            host.editFile(path);
+            event.accepted = true;
+            return;
+        }
+        if (event.key === Qt.Key_S && ctrl && !alt) {
+            host.saveAs(path);
+            event.accepted = true;
+            return;
+        }
+        if (event.key === Qt.Key_F && !ctrl && !alt) {
+            host.setFavorite(path, !favorite);
+            event.accepted = true;
+            return;
+        }
+        if ((event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) && !ctrl && !alt) {
+            host.discardFromKeyboard(entryId);
+            event.accepted = true;
+            return;
+        }
+        if (event.key === Qt.Key_Left && alt && !ctrl) {
+            host.moveCardBy(entryId, -1);
+            event.accepted = true;
+            return;
+        }
+        if (event.key === Qt.Key_Right && alt && !ctrl) {
+            host.moveCardBy(entryId, 1);
+            event.accepted = true;
+            return;
+        }
+        if (event.key === Qt.Key_Left && !ctrl && !alt) {
+            host.focusCardStep(entryId, -1);
+            event.accepted = true;
+            return;
+        }
+        if (event.key === Qt.Key_Right && !ctrl && !alt) {
+            host.focusCardStep(entryId, 1);
+            event.accepted = true;
+            return;
+        }
+        if (event.key === Qt.Key_Tab && !ctrl && !alt) {
+            host.focusCardStep(entryId, shift ? -1 : 1);
+            event.accepted = true;
+            return;
+        }
+        if (event.key === Qt.Key_Backtab && !ctrl && !alt) {
+            host.focusCardStep(entryId, -1);
+            event.accepted = true;
+            return;
+        }
+        if (event.key === Qt.Key_Menu || (event.key === Qt.Key_F10 && shift)) {
+            cardMenu.open(body);
+            event.accepted = true;
+            return;
+        }
+    }
 
     x: px
     y: py + drop + fallOffset
@@ -277,6 +387,17 @@ Item {
             border.color: card.theme.frameBorder
         }
 
+        // 键盘焦点环
+        Rectangle {
+            anchors.fill: frame
+            anchors.margins: -3
+            radius: card.theme.frameRadius + 3
+            color: "transparent"
+            border.width: 2
+            border.color: card.theme.ropeColor
+            visible: card.activeFocus
+        }
+
         ClippingRectangle {
             x: card.theme.padLeft
             y: card.theme.padTop
@@ -429,7 +550,7 @@ Item {
             }
         }
 
-        // 取下（悬停时左上角红叉）
+        // 取下（悬停或键盘聚焦时左上角红叉，按 Escape 先隐藏而不移走焦点）
         Rectangle {
             id: cross
             x: -8
@@ -438,10 +559,13 @@ Item {
             height: 22
             radius: 11
             color: L.Red
-            readonly property bool shown: card.hover && !card.dragging && !card.pressed && !card.falling && !card.lifted
+            readonly property bool shown: (card.hover || card.activeFocus) && !card.crossDismissed && !card.dragging && !card.pressed && !card.falling && !card.lifted
             opacity: shown ? 1 : 0
             scale: shown ? 1 : 0.6
             visible: opacity > 0
+            Accessible.role: Accessible.Button
+            Accessible.name: "取下 " + card.fileName
+            Accessible.onPressAction: card.host.discard(card.entryId)
             Behavior on opacity { NumberAnimation { duration: 120 } }
             Behavior on scale { NumberAnimation { duration: 120 } }
 

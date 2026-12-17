@@ -22,19 +22,20 @@ PanelWindow {
     exclusionMode: ExclusionMode.Normal
     exclusiveZone: 0
     color: "transparent"
-    focusable: false
+    focusable: keyboardActive
     surfaceFormat.opaque: false
     visible: revealed || stage.y > -L.PanelHeight - 19 || shell.fallingCount > 0
 
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.namespace: "xitu-rope"
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: keyboardActive ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
 
     readonly property string monitorName: modelData ? modelData.name : ""
     readonly property real ropeWidth: width
     property alias stage: stage
     property bool revealed: false
     property bool pinned: false        // 快捷键打开：等鼠标进来再离开才收
+    property bool keyboardActive: false
     property bool everHovered: false
     property bool externalDrag: false  // 别的程序拖着东西悬在绳子或顶边上
     property bool dropHold: false      // 刚拖入，先别收，让照片落下来
@@ -116,6 +117,77 @@ PanelWindow {
     }
     function setTheme(id) { shell.theme.setTheme(id); }
 
+    // ---- 键盘导航与排序 ----
+    function liveCardsInOrder() {
+        var list = [];
+        for (var i = 0; i < cards.count; i++) {
+            var c = cards.itemAt(i);
+            if (!c || c.gone || c.falling) continue;
+            list.push(c);
+        }
+        list.sort(function(a, b) { return a.slot - b.slot; });
+        return list;
+    }
+
+    function focusFirstCard() {
+        if (!revealed || !keyboardActive) return;
+        var list = liveCardsInOrder();
+        if (list.length > 0) list[0].forceActiveFocus();
+        else stage.forceActiveFocus();
+    }
+
+    function focusCardById(id) {
+        if (!revealed || !keyboardActive) return;
+        var list = liveCardsInOrder();
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].entryId === id) {
+                list[i].forceActiveFocus();
+                return;
+            }
+        }
+        focusFirstCard();
+    }
+
+    function focusCardStep(entryId, delta) {
+        var list = liveCardsInOrder();
+        if (list.length === 0) {
+            stage.forceActiveFocus();
+            return;
+        }
+        var idx = -1;
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].entryId === entryId) { idx = i; break; }
+        }
+        var next = idx < 0 ? 0 : (idx + delta + list.length) % list.length;
+        list[next].forceActiveFocus();
+    }
+
+    function discardFromKeyboard(entryId) {
+        var list = liveCardsInOrder();
+        var nextId = "";
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].entryId === entryId) {
+                if (i + 1 < list.length) nextId = list[i + 1].entryId;
+                else if (i > 0) nextId = list[i - 1].entryId;
+                break;
+            }
+        }
+        discard(entryId);
+        if (nextId !== "") Qt.callLater(focusCardById, nextId);
+        else Qt.callLater(function() { if (win.revealed && win.keyboardActive) stage.forceActiveFocus(); });
+    }
+
+    function moveCardBy(entryId, delta) {
+        var count = liveCount();
+        if (count < 2) return;
+        var cur = baseSlot(entryId);
+        if (cur < 0) return;
+        var target = Math.max(0, Math.min(count - 1, cur + delta));
+        if (target === cur) return;
+        shell.moveEntry(entryId, target);
+        Qt.callLater(focusCardById, entryId);
+    }
+
     // 四个内置主题写在菜单里。用户目录里多出来的主题再补到子菜单末尾。
     function syncThemes() {
         var old = themeItems;
@@ -153,7 +225,7 @@ PanelWindow {
 
     function menuHidden() {
         menuOpen = Math.max(0, menuOpen - 1);
-        if (menuOpen > 0 || !revealed) return;
+        if (menuOpen > 0 || !revealed || keyboardActive) return;
         if (hover.hovered) return;
         if (pinned && !everHovered) return;
         dropHold = false;
@@ -166,45 +238,52 @@ PanelWindow {
 
     // 可能有全屏时先让后端刷新（Hyprland 的窗口状态可能是旧的），150ms 后再确认
     property bool pendingPin: false
+    property bool pendingKeyboard: false
     Timer {
         id: fullscreenCheck
         interval: 150
         onTriggered: {
-            if (!win.fullscreenHere()) win.doReveal(win.pendingPin);
+            if (!win.fullscreenHere()) win.doReveal(win.pendingPin, win.pendingKeyboard);
             else if (win.shell.debugReveal) win.shell.log("全屏，不放下 " + win.monitorName);
         }
     }
 
-    function reveal(pin) {
+    function reveal(pin, keyboard) {
         if (!revealed && shell.desktop.maybeFullscreen(win.modelData)) {
             pendingPin = !!pin;
+            pendingKeyboard = !!keyboard;
             shell.desktop.refresh();
             fullscreenCheck.restart();
             return;
         }
-        doReveal(pin);
+        doReveal(pin, keyboard);
     }
 
-    function doReveal(pin) {
+    function doReveal(pin, keyboard) {
         pinned = !!pin;
+        if (keyboard) keyboardActive = true;
+        else if (!revealed) keyboardActive = false;
         everHovered = false;
         retractTimer.stop();
+        if (keyboardActive) peekTimer.stop();
         if (!revealed) {
             revealed = true;
             swayTimer.restart();
             if (shell.debugReveal) shell.log("放下 " + monitorName);
         }
+        if (keyboardActive) Qt.callLater(focusFirstCard);
     }
 
     function retract() {
         revealed = false;
         pinned = false;
+        keyboardActive = false;
         menuOpen = 0;
         peekTimer.stop();
         retractTimer.stop();
     }
 
-    function toggle() { if (revealed) retract(); else reveal(true); }
+    function toggle() { if (revealed) retract(); else reveal(true, true); }
 
     // ---- 截图飞上绳子（同 Windows CaptureFlight）：从框选处飞到新卡片的位置，落下后再挂上 ----
     // 全屏时不飞也不弹（同 Windows），返回 false 让 core 直接挂
@@ -252,7 +331,7 @@ PanelWindow {
         id: peekTimer
         interval: L.PeekDuration
         onTriggered: {
-            if (win.menuOpen > 0) return;
+            if (win.menuOpen > 0 || win.keyboardActive) return;
             win.dropHold = false;
             if (!hover.hovered && win.movingId === "" && !win.externalDrag && !win.anyDragging()) win.retract();
         }
@@ -261,7 +340,7 @@ PanelWindow {
         id: retractTimer
         interval: L.RetractDelay
         onTriggered: {
-            if (win.menuOpen > 0) return;
+            if (win.menuOpen > 0 || win.keyboardActive) return;
             if (win.dropHold || win.externalDrag) return;
             if (!hover.hovered && win.movingId === "" && !win.anyDragging()) win.retract();
         }
@@ -299,7 +378,7 @@ PanelWindow {
     }
 
     function maybeRetract() {
-        if (menuOpen > 0) return;
+        if (menuOpen > 0 || keyboardActive) return;
         if (dropHold || externalDrag || hover.hovered || movingId !== "" || anyDragging()) return;
         if (!revealed || (pinned && !everHovered)) return;
         retractTimer.restart();
@@ -463,7 +542,7 @@ PanelWindow {
                         retractTimer.stop();
                     } else {
                         edgeTimer.stop();
-                        if (win.menuOpen > 0) return;
+                        if (win.menuOpen > 0 || win.keyboardActive) return;
                         // 从顶边往下走到绳子要穿过顶栏；0.5 秒内没走到照片上就收起
                         if (win.revealed && !win.pinned && !hover.hovered) retractTimer.restart();
                     }
@@ -491,7 +570,14 @@ PanelWindow {
         id: stage
         width: win.width
         height: win.height
+        focus: true
         y: win.revealed ? 0 : -L.PanelHeight - 20
+        Keys.onEscapePressed: event => {
+            if (win.revealed) {
+                win.retract();
+                event.accepted = true;
+            }
+        }
         Behavior on y {
             NumberAnimation {
                 duration: win.revealed ? L.RevealMs : L.HideMs
@@ -508,7 +594,7 @@ PanelWindow {
                     win.everHovered = true;
                     retractTimer.stop();
                     peekTimer.stop();
-                } else if (win.menuOpen > 0) {
+                } else if (win.menuOpen > 0 || win.keyboardActive) {
                     return;
                 } else if (win.revealed && (!win.pinned || win.everHovered)) {
                     // 指针已经到过照片上，拖入后的停留到此为止，离开就按平时收起

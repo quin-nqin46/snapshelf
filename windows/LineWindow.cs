@@ -1,8 +1,10 @@
 using System.ComponentModel;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Threading;
 
 namespace Clothesline;
 
@@ -14,6 +16,8 @@ internal sealed class LineWindow : Window
     private readonly TranslateTransform _slide;
     private bool _passThrough = true;
     private bool _revealed;
+    private bool _keyboardActive;
+    private IntPtr _previousForeground;
     private int _placedLeft, _placedTop, _placedWidth, _placedHeight;
 
     public LineWindow(Line line, MonitorDesc monitor)
@@ -48,6 +52,8 @@ internal sealed class LineWindow : Window
     public IntPtr Handle => new WindowInteropHelper(this).Handle;
     public bool AllowClose { get; set; }
     public bool IsRevealed => _revealed;
+    public bool IsKeyboardActive => _keyboardActive;
+    public bool HasKeyboardFocus => _keyboardActive || IsKeyboardFocusWithin;
     public bool Pinned { get; set; }
     public DateTime PeekUntilUtc { get; set; } = DateTime.MinValue;
 
@@ -63,20 +69,52 @@ internal sealed class LineWindow : Window
 
     public void Detach() => _view.Detach();
 
-    public void SetRevealed(bool on)
+    public void SetRevealed(bool on, bool keyboard = false)
     {
-        if (_revealed == on) return;
+        if (_revealed == on)
+        {
+            if (on && keyboard && !_keyboardActive)
+                EnterKeyboardMode();
+            return;
+        }
         _revealed = on;
         if (on)
         {
+            if (keyboard)
+            {
+                CapturePreviousForeground();
+                _keyboardActive = true;
+                Focusable = true;
+            }
+            else
+            {
+                _keyboardActive = false;
+                Focusable = false;
+            }
             if (!IsVisible) Show();
             Place(Monitor);
+            if (_keyboardActive)
+            {
+                SetPassThrough(false);
+                Activate();
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (_revealed && _keyboardActive) _view.FocusFirst();
+                }, DispatcherPriority.Input);
+            }
         }
         else
         {
+            var restoreFocus = _keyboardActive || IsKeyboardFocusWithin;
+            var prev = _previousForeground;
+            _previousForeground = IntPtr.Zero;
+            _keyboardActive = false;
+            Focusable = false;
             Pinned = false;
             PeekUntilUtc = DateTime.MinValue;
+            if (IsKeyboardFocusWithin) Keyboard.ClearFocus();
             SetPassThrough(true);
+            if (restoreFocus) RestorePreviousForeground(prev);
         }
 
         var to = on ? 0 : -(Layout.PanelHeight + Layout.TuckGap);
@@ -107,12 +145,44 @@ internal sealed class LineWindow : Window
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == IntPtr.Zero) return;
         var current = NativeMethods.GetExStyle(hwnd).ToInt64();
-        var want = current | NativeMethods.WsExToolWindow | NativeMethods.WsExNoActivate;
-        if (pass) want |= NativeMethods.WsExTransparent;
-        else want &= ~NativeMethods.WsExTransparent;
+        var want = ShelfFocusLogic.ComputeExStyle(current, pass, _keyboardActive);
         // WPF 有时会改回扩展样式，所以和上次意图相同也要再写一次。
         if (want != current) NativeMethods.SetExStyle(hwnd, new IntPtr(want));
-        _passThrough = pass;
+        _passThrough = !_keyboardActive && pass;
+    }
+
+    private void EnterKeyboardMode()
+    {
+        CapturePreviousForeground();
+        _keyboardActive = true;
+        Focusable = true;
+        SetPassThrough(false);
+        Activate();
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_revealed && _keyboardActive) _view.FocusFirst();
+        }, DispatcherPriority.Input);
+    }
+
+    private void CapturePreviousForeground()
+    {
+        var fg = NativeMethods.GetForegroundWindow();
+        if (ShelfFocusLogic.CanRestoreForeground(fg, Handle))
+            _previousForeground = fg;
+    }
+
+    private void RestorePreviousForeground(IntPtr prev)
+    {
+        if (!ShelfFocusLogic.CanRestoreForeground(prev, Handle)) return;
+        try
+        {
+            if (NativeMethods.IsWindow(prev))
+                NativeMethods.SetForegroundWindow(prev);
+        }
+        catch
+        {
+            // 原前景窗口可能已关闭或运行在更高权限，静默降级。
+        }
     }
 
     public void Place(MonitorDesc monitor)
@@ -170,6 +240,16 @@ internal sealed class LineWindow : Window
         Place(Monitor);
     }
 
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (!e.Handled && e.Key == Key.Escape && _revealed)
+        {
+            SetRevealed(false);
+            e.Handled = true;
+        }
+    }
+
     protected override void OnClosing(CancelEventArgs e)
     {
         if (!AllowClose && !Dispatcher.HasShutdownStarted)
@@ -182,9 +262,7 @@ internal sealed class LineWindow : Window
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == IntPtr.Zero) return;
         var ex = NativeMethods.GetExStyle(hwnd).ToInt64();
-        ex |= NativeMethods.WsExToolWindow | NativeMethods.WsExNoActivate;
-        if (passThrough) ex |= NativeMethods.WsExTransparent;
-        else ex &= ~NativeMethods.WsExTransparent;
-        NativeMethods.SetExStyle(hwnd, new IntPtr(ex));
+        var want = ShelfFocusLogic.ComputeExStyle(ex, passThrough, _keyboardActive);
+        NativeMethods.SetExStyle(hwnd, new IntPtr(want));
     }
 }

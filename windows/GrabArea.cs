@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -76,6 +77,7 @@ internal sealed class GrabSession
         card.MouseLeftButtonDown += OnDown;
         card.MouseMove += OnMove;
         card.MouseLeftButtonUp += OnUp;
+        card.PreviewKeyDown += OnKeyDown;
         card.LostMouseCapture += (_, _) =>
         {
             if (_dragged) return;
@@ -133,6 +135,101 @@ internal sealed class GrabSession
         }
         EndHold();
         _view.Card.ContextMenu = null;
+    }
+
+    private void OnKeyDown(object sender, KeyEventArgs e)
+    {
+        if (_retired) return;
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var mods = Keyboard.Modifiers;
+        var ctrl = (mods & ModifierKeys.Control) != 0;
+        var alt = (mods & ModifierKeys.Alt) != 0;
+        var shift = (mods & ModifierKeys.Shift) != 0;
+
+        if (key == Key.Escape)
+        {
+            if (_view.TryDismissCross())
+                e.Handled = true;
+            return;
+        }
+        if ((key == Key.Enter || key == Key.Space) && !ctrl && !alt)
+        {
+            Copy();
+            e.Handled = true;
+            return;
+        }
+        if (key == Key.O && ctrl && !alt)
+        {
+            Open();
+            e.Handled = true;
+            return;
+        }
+        if (key == Key.E && !ctrl && !alt)
+        {
+            Edit();
+            e.Handled = true;
+            return;
+        }
+        if (key == Key.S && ctrl && !alt)
+        {
+            SaveAs();
+            e.Handled = true;
+            return;
+        }
+        if (key == Key.F && !ctrl && !alt)
+        {
+            ToggleFavorite();
+            e.Handled = true;
+            return;
+        }
+        if ((key == Key.Delete || key == Key.Back) && !ctrl && !alt)
+        {
+            (_view.Parent as LineView)?.FocusNeighbor(_view);
+            _line.Discard(_view.Item.Id);
+            e.Handled = true;
+            return;
+        }
+        if (key == Key.Left && alt && !ctrl)
+        {
+            (_view.Parent as LineView)?.MoveByKeyboard(_view, -1);
+            e.Handled = true;
+            return;
+        }
+        if (key == Key.Right && alt && !ctrl)
+        {
+            (_view.Parent as LineView)?.MoveByKeyboard(_view, 1);
+            e.Handled = true;
+            return;
+        }
+        if (key == Key.Left && !ctrl && !alt)
+        {
+            (_view.Parent as LineView)?.FocusStep(_view, -1);
+            e.Handled = true;
+            return;
+        }
+        if (key == Key.Right && !ctrl && !alt)
+        {
+            (_view.Parent as LineView)?.FocusStep(_view, 1);
+            e.Handled = true;
+            return;
+        }
+        if (key == Key.Tab && !ctrl && !alt)
+        {
+            (_view.Parent as LineView)?.FocusStep(_view, shift ? -1 : 1);
+            e.Handled = true;
+            return;
+        }
+        if (key == Key.Apps || (key == Key.F10 && shift))
+        {
+            var menu = _view.Card.ContextMenu;
+            if (menu != null)
+            {
+                menu.PlacementTarget = _view.Card;
+                menu.Placement = PlacementMode.Bottom;
+                menu.IsOpen = true;
+                e.Handled = true;
+            }
+        }
     }
 
     private void OnDown(object sender, MouseButtonEventArgs e)

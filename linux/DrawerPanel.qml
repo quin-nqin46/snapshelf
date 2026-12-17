@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Window
 import QtQuick.Shapes
 import QtQuick.Effects
@@ -24,6 +25,13 @@ Item {
     property string flashPath: ""     // 新图到达：大图位置的缩放+淡入
     property bool dropHover: false    // 外部拖着东西悬在抽屉上：描边 +「松手放进系图」
     property bool ownDragging: false  // 自己的格子正在往外拖，不当外部拖入
+    signal closeRequested()
+
+    focus: true
+    Keys.onEscapePressed: event => {
+        panel.closeRequested();
+        event.accepted = true;
+    }
     // 屏幕倍率：Wayland 分数缩放时 Screen 报的是取整后的输出倍率（1.25 屏报 2），略微超采样，缩小显示更清晰
     readonly property real pixelRatio: Math.max(1, Screen.devicePixelRatio || 1)
 
@@ -79,6 +87,80 @@ Item {
     }
     Component.onCompleted: panel.sync()
 
+    // ---- 键盘导航与排序 ----
+    function focusableChain() {
+        var list = [];
+        if (panel.card) {
+            list.push(captureBtn);
+            list.push(galleryBtn);
+        }
+        for (var i = 0; i < tiles.count; i++) {
+            var t = tiles.itemAt(i);
+            if (t) list.push(t);
+        }
+        return list;
+    }
+
+    function focusFirst() {
+        if (tiles.count > 0 && tiles.itemAt(0)) {
+            tiles.itemAt(0).forceActiveFocus();
+            return;
+        }
+        if (panel.card) {
+            captureBtn.forceActiveFocus();
+            return;
+        }
+        panel.forceActiveFocus();
+    }
+
+    function focusTileById(id) {
+        for (var i = 0; i < tiles.count; i++) {
+            var t = tiles.itemAt(i);
+            if (t && t.entryId === id) {
+                t.forceActiveFocus();
+                return;
+            }
+        }
+        focusFirst();
+    }
+
+    function focusStep(currentItem, delta) {
+        var chain = focusableChain();
+        if (chain.length === 0) {
+            panel.forceActiveFocus();
+            return;
+        }
+        var idx = chain.indexOf(currentItem);
+        var next = idx < 0 ? 0 : (idx + delta + chain.length) % chain.length;
+        chain[next].forceActiveFocus();
+    }
+
+    function discardTileFromKeyboard(entryId, idx) {
+        var nextId = "";
+        if (idx + 1 < tiles.count && tiles.itemAt(idx + 1)) nextId = tiles.itemAt(idx + 1).entryId;
+        else if (idx > 0 && tiles.itemAt(idx - 1)) nextId = tiles.itemAt(idx - 1).entryId;
+        panel.shell.discard(entryId);
+        if (nextId !== "") Qt.callLater(focusTileById, nextId);
+        else Qt.callLater(focusFirst);
+    }
+
+    function moveTileBy(entryId, delta) {
+        if (typeof panel.shell.moveEntry !== "function") return;
+        var liveIds = [];
+        for (var i = 0; i < panel.shell.line.count; i++) {
+            var e = panel.shell.line.get(i);
+            if (!e.gone) liveIds.push(e.entryId);
+        }
+        if (liveIds.length < 2) return;
+        var curSlot = liveIds.indexOf(entryId);
+        if (curSlot < 0) return;
+        // 抽屉按最新在前排（与 shell.line 顺序相反）
+        var target = Math.max(0, Math.min(liveIds.length - 1, curSlot - delta));
+        if (target === curSlot) return;
+        panel.shell.moveEntry(entryId, target);
+        Qt.callLater(focusTileById, entryId);
+    }
+
     Rectangle {
         visible: panel.card
         anchors.fill: parent
@@ -97,7 +179,8 @@ Item {
         }
     }
 
-    component HeaderButton: Rectangle {
+    component HeaderButton: Button {
+        id: control
         required property string label
         required property string glyph
         property var icons: []
@@ -105,40 +188,58 @@ Item {
 
         width: L.CardHeaderH
         height: L.CardHeaderH
-        radius: L.CardTileRadius
-        color: buttonMouse.containsMouse ? panel.theme.drawerSurfaceHigh : "transparent"
+        implicitWidth: L.CardHeaderH
+        implicitHeight: L.CardHeaderH
+        padding: 0
+        hoverEnabled: true
+        focusPolicy: Qt.StrongFocus
+        activeFocusOnTab: true
         Accessible.role: Accessible.Button
         Accessible.name: label
         Accessible.onPressAction: activated()
 
-        // 优先用系统图标主题里的图标（KDE 下是 Breeze），找不到再退回字符
-        IconImage {
-            id: themeIcon
-            anchors.centerIn: parent
-            implicitSize: 16
-            source: {
-                for (var i = 0; i < parent.icons.length; i++) {
-                    var p = Quickshell.iconPath(parent.icons[i], true);
-                    if (p) return p;
+        onClicked: activated()
+        Keys.onReturnPressed: event => { activated(); event.accepted = true; }
+        Keys.onEnterPressed: event => { activated(); event.accepted = true; }
+        Keys.onEscapePressed: event => { panel.closeRequested(); event.accepted = true; }
+        Keys.onLeftPressed: event => { panel.focusStep(control, -1); event.accepted = true; }
+        Keys.onRightPressed: event => { panel.focusStep(control, 1); event.accepted = true; }
+        Keys.onDownPressed: event => { panel.focusStep(control, 1); event.accepted = true; }
+        Keys.onTabPressed: event => { panel.focusStep(control, (event.modifiers & Qt.ShiftModifier) ? -1 : 1); event.accepted = true; }
+        Keys.onBacktabPressed: event => { panel.focusStep(control, -1); event.accepted = true; }
+
+        background: Rectangle {
+            radius: L.CardTileRadius
+            color: (control.hovered || control.down) ? panel.theme.drawerSurfaceHigh : "transparent"
+            border.width: control.visualFocus ? 2 : 0
+            border.color: panel.theme.drawerPrimary
+        }
+
+        contentItem: Item {
+            // 优先用系统图标主题里的图标（KDE 下是 Breeze），找不到再退回字符
+            IconImage {
+                id: themeIcon
+                anchors.centerIn: parent
+                implicitSize: 16
+                source: {
+                    for (var i = 0; i < control.icons.length; i++) {
+                        var p = Quickshell.iconPath(control.icons[i], true);
+                        if (p) return p;
+                    }
+                    return "";
                 }
-                return "";
+                visible: status === Image.Ready
             }
-            visible: status === Image.Ready
+            Text {
+                anchors.centerIn: parent
+                visible: !themeIcon.visible
+                text: control.glyph
+                color: panel.theme.drawerFg
+                font.pixelSize: 18
+            }
         }
-        Text {
-            anchors.centerIn: parent
-            visible: !themeIcon.visible
-            text: parent.glyph
-            color: panel.theme.drawerFg
-            font.pixelSize: 18
-        }
-        MouseArea {
-            id: buttonMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: parent.activated()
-        }
+
+        HoverHandler { cursorShape: Qt.PointingHandCursor }
     }
 
     Item {
@@ -176,16 +277,24 @@ Item {
             spacing: 4
 
             HeaderButton {
+                id: captureBtn
                 label: "截图"
                 glyph: "⛶"
                 icons: ["camera-photo-symbolic", "camera-photo"]
-                onActivated: panel.shell.capture()
+                onActivated: {
+                    panel.shell.capture();
+                    panel.closeRequested();
+                }
             }
             HeaderButton {
+                id: galleryBtn
                 label: "图库"
                 glyph: "▧"
                 icons: ["view-preview-symbolic", "folder-pictures-symbolic", "image-x-generic-symbolic", "folder-pictures"]
-                onActivated: panel.shell.openGallery()
+                onActivated: {
+                    panel.shell.openGallery();
+                    panel.closeRequested();
+                }
             }
         }
     }
@@ -301,6 +410,7 @@ Item {
 
     // ---- 条目 ----
     Repeater {
+        id: tiles
         model: items
 
         delegate: Item {
@@ -312,6 +422,10 @@ Item {
 
             readonly property bool big: index === 0
             readonly property var theme: panel.theme
+            readonly property string fileName: {
+                var i = path.lastIndexOf("/");
+                return i >= 0 ? path.substring(i + 1) : path;
+            }
             readonly property bool favorite: {
                 var parts = path.split("/");
                 return parts.length >= 2 && parts[parts.length - 2] === "收藏";
@@ -320,6 +434,98 @@ Item {
             readonly property bool flashing: panel.flashPath !== "" && panel.flashPath === path && big
 
             readonly property real corner: panel.card ? (big ? L.CardBigRadius : L.CardTileRadius) : (big ? 12 : 8)
+
+            focus: false
+            activeFocusOnTab: true
+            Accessible.role: Accessible.Button
+            Accessible.name: tile.fileName + (tile.favorite ? "，已收藏" : "")
+            Accessible.description: "Enter 或空格复制，Ctrl+O 打开，E 编辑，Ctrl+S 另存为，F 收藏，Delete 取下，Alt+左右方向键换位置，Shift+F10 打开菜单"
+            Accessible.onPressAction: tile.copyTile()
+
+            function copyTile() {
+                panel.shell.copyFile(tile.path);
+                if (panel.card) copiedTimer.restart();
+            }
+
+            Keys.onPressed: event => {
+                var mods = event.modifiers;
+                var ctrl = (mods & Qt.ControlModifier) !== 0;
+                var alt = (mods & Qt.AltModifier) !== 0;
+                var shift = (mods & Qt.ShiftModifier) !== 0;
+
+                if (event.key === Qt.Key_Escape) {
+                    panel.closeRequested();
+                    event.accepted = true;
+                    return;
+                }
+                if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) && !ctrl && !alt) {
+                    tile.copyTile();
+                    event.accepted = true;
+                    return;
+                }
+                if (event.key === Qt.Key_O && ctrl && !alt) {
+                    panel.shell.openFile(tile.path);
+                    event.accepted = true;
+                    return;
+                }
+                if (event.key === Qt.Key_E && !ctrl && !alt) {
+                    if (typeof panel.shell.editFile === "function") panel.shell.editFile(tile.path);
+                    event.accepted = true;
+                    return;
+                }
+                if (event.key === Qt.Key_S && ctrl && !alt) {
+                    if (typeof panel.shell.saveAs === "function") panel.shell.saveAs(tile.path);
+                    event.accepted = true;
+                    return;
+                }
+                if (event.key === Qt.Key_F && !ctrl && !alt) {
+                    panel.shell.setFavorite(tile.path, !tile.favorite);
+                    event.accepted = true;
+                    return;
+                }
+                if ((event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) && !ctrl && !alt) {
+                    panel.discardTileFromKeyboard(tile.entryId, tile.index);
+                    event.accepted = true;
+                    return;
+                }
+                if (event.key === Qt.Key_Left && alt && !ctrl) {
+                    panel.moveTileBy(tile.entryId, -1);
+                    event.accepted = true;
+                    return;
+                }
+                if (event.key === Qt.Key_Right && alt && !ctrl) {
+                    panel.moveTileBy(tile.entryId, 1);
+                    event.accepted = true;
+                    return;
+                }
+                if ((event.key === Qt.Key_Left || event.key === Qt.Key_Up) && !ctrl && !alt) {
+                    panel.focusStep(tile, -1);
+                    event.accepted = true;
+                    return;
+                }
+                if ((event.key === Qt.Key_Right || event.key === Qt.Key_Down) && !ctrl && !alt) {
+                    panel.focusStep(tile, 1);
+                    event.accepted = true;
+                    return;
+                }
+                if (event.key === Qt.Key_Tab && !ctrl && !alt) {
+                    panel.focusStep(tile, shift ? -1 : 1);
+                    event.accepted = true;
+                    return;
+                }
+                if (event.key === Qt.Key_Backtab && !ctrl && !alt) {
+                    panel.focusStep(tile, -1);
+                    event.accepted = true;
+                    return;
+                }
+                if (event.key === Qt.Key_Menu || (event.key === Qt.Key_F10 && shift)) {
+                    panel.menuShown();
+                    panel.pick(tile);
+                    tileMenu.open(tile);
+                    event.accepted = true;
+                    return;
+                }
+            }
 
             x: panel.card ? L.CardPad + (big ? 0 : (index - 1) % L.CardCols * (L.CardTileW + L.CardGap))
                : panel.conc + (big ? L.DrawerPad
@@ -370,12 +576,12 @@ Item {
                     mipmap: true
                 }
 
-                // 悬停描边
+                // 悬停或键盘聚焦描边
                 Rectangle {
                     anchors.fill: parent
                     radius: tile.corner
                     color: "transparent"
-                    border.width: hitArea.containsMouse ? 2 : 0
+                    border.width: (hitArea.containsMouse || tile.activeFocus) ? 2 : 0
                     border.color: panel.theme.drawerPrimary
                     Behavior on border.width { NumberAnimation { duration: 120 } }
                 }
@@ -578,7 +784,13 @@ Item {
         id: tileMenu
         onAboutToHide: panel.menuHidden()
 
-        Native.MenuItem { text: "打开图库"; onTriggered: panel.shell.openGallery() }
+        Native.MenuItem {
+            text: "打开图库"
+            onTriggered: {
+                panel.shell.openGallery();
+                panel.closeRequested();
+            }
+        }
         Native.MenuSeparator {}
         Native.MenuItem { text: "复制"; visible: !!panel.picked; onTriggered: panel.shell.copyFile(panel.picked.path) }
         Native.MenuItem {

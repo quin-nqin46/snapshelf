@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 
 namespace Clothesline;
@@ -19,6 +20,9 @@ internal sealed class LineView : Canvas
     {
         _line = line;
         Background = Brushes.Transparent;
+        Focusable = true;
+        FocusVisualStyle = null;
+        KeyboardNavigation.SetTabNavigation(this, KeyboardNavigationMode.Cycle);
         _hint = new Border
         {
             CornerRadius = new CornerRadius(14),
@@ -62,6 +66,60 @@ internal sealed class LineView : Canvas
         _pegs.Clear();
         _falling.Clear();
         Swing.HostReleased();
+    }
+
+    private List<PeggedView> OrderedPegs()
+    {
+        var list = new List<PeggedView>(_line.Items.Count);
+        foreach (var item in _line.Items)
+        {
+            var peg = _pegs.FirstOrDefault(p => p.Item.Id == item.Id && !p.IsFalling);
+            if (peg != null) list.Add(peg);
+        }
+        return list;
+    }
+
+    public void FocusFirst()
+    {
+        var list = OrderedPegs();
+        if (list.Count > 0) Keyboard.Focus(list[0].Card);
+        else Keyboard.Focus(this);
+    }
+
+    public void FocusStep(PeggedView current, int delta)
+    {
+        var list = OrderedPegs();
+        if (list.Count == 0)
+        {
+            Keyboard.Focus(this);
+            return;
+        }
+        var idx = list.IndexOf(current);
+        var next = ShelfFocusLogic.StepIndex(idx, delta, list.Count);
+        if (next >= 0) Keyboard.Focus(list[next].Card);
+    }
+
+    public void FocusNeighbor(PeggedView removing)
+    {
+        var list = OrderedPegs();
+        var idx = list.IndexOf(removing);
+        var next = ShelfFocusLogic.NeighborIndexAfterDiscard(idx, list.Count);
+        if (next >= 0) Keyboard.Focus(list[next].Card);
+        else Keyboard.Focus(this);
+    }
+
+    public void MoveByKeyboard(PeggedView current, int delta)
+    {
+        var items = _line.Items;
+        var idx = -1;
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (items[i].Id == current.Item.Id) { idx = i; break; }
+        }
+        var target = ShelfFocusLogic.ReorderIndex(idx, delta, items.Count);
+        if (target == idx || target < 0) return;
+        _line.Move(current.Item.Id, target);
+        Keyboard.Focus(current.Card);
     }
 
     private PeggedView? _moving;
