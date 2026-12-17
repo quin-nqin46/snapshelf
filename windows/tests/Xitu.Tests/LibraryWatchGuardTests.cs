@@ -13,126 +13,109 @@ public sealed class LibraryWatchGuardTests : IDisposable
 
     public void Dispose() => Directory.Delete(_sandbox, recursive: true);
 
-    [Fact]
-    public void ImportSelfWriteAndAtomicTempFileEventsAreSuppressed()
+    private string Month => Path.Combine(_sandbox, "2026-12");
+    private string Target => Path.Combine(Month, "截图_20261217_010203.png");
+    private string Temp => Path.Combine(Month, "ab12cd34.ef5");
+
+    private void Import(LibraryWatchGuard guard)
     {
-        var root = Path.Combine(_sandbox, "library");
-        var month = Path.Combine(root, "2026-12");
-        var temp = Path.Combine(month, "ab12cd34.ef5");
-        var target = Path.Combine(month, "截图_20261217_010203.png");
-        var guard = new LibraryWatchGuard(ttlMs: 1500);
-
-        guard.Record(month, now: 1000);
-        guard.Record(target, now: 1000);
-
-        // New month folder Created + AtomicFile.Write temp file lifecycle + final move & NTFS Changed events
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, month, root, now: 1010));
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, temp, root, now: 1020));
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, temp, root, now: 1025));
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, month, root, now: 1030));
-        Assert.Equal((null, null), guard.FilterRenamedEvent(temp, target, root, now: 1040));
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, target, root, now: 1050));
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, temp, root, now: 1060));
+        guard.EnsureDirectory(Month);
+        File.WriteAllText(Temp, "original");
+        guard.Move(Temp, Target, () => File.Move(Temp, Target));
     }
 
     [Fact]
-    public void SetFavoriteAndRecycleSelfWritesAreSuppressed()
+    public void ImportOnlySuppressesExpectedEchoes()
     {
-        var root = Path.Combine(_sandbox, "library");
-        var month = Path.Combine(root, "2026-12");
-        var fav = Path.Combine(root, LibraryPaths.FavoritesName);
-        var src = Path.Combine(month, "文件_20261217_010203.png");
-        var dest = Path.Combine(fav, "文件_20261217_010203.png");
-        var guard = new LibraryWatchGuard(ttlMs: 1500);
-
-        // SetFavorite: create FavoritesDir (if needed) + move src -> dest
-        guard.Record(fav, now: 2000);
-        guard.Record(src, now: 2000);
-        guard.Record(dest, now: 2000);
-
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, fav, root, now: 2010));
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, src, root, now: 2020));
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, dest, root, now: 2030));
-        Assert.Equal((null, null), guard.FilterRenamedEvent(src, dest, root, now: 2040));
-
-        // Recycle: delete dest
-        guard.Record(dest, now: 3000);
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, dest, root, now: 3050));
+        var guard = new LibraryWatchGuard();
+        Import(guard);
+        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, Month, _sandbox));
+        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, Month, _sandbox));
+        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, Temp, _sandbox));
+        Assert.Equal((null, null), guard.FilterRenamedEvent(Temp, Target, _sandbox));
+        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, Target, _sandbox));
+        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, Target, _sandbox));
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, Target, _sandbox));
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, Month, _sandbox));
     }
 
     [Fact]
-    public void ExpiredSelfWritesAndExternalEditsPassThrough()
+    public void ExternalOverwritePassesImmediately()
     {
-        var root = Path.Combine(_sandbox, "library");
-        var month = Path.Combine(root, "2026-12");
-        var selfFile = Path.Combine(month, "截图_20261217_010203.png");
-        var otherFile = Path.Combine(month, "截图_20261217_010204.png");
-        var guard = new LibraryWatchGuard(ttlMs: 1500);
+        var guard = new LibraryWatchGuard();
+        Directory.CreateDirectory(Month);
+        AtomicFile.Write(Target, stream => stream.WriteByte(1), false, guard);
+        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, Target, _sandbox));
+        File.WriteAllText(Target, "replacement");
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, Target, _sandbox));
+    }
 
-        guard.Record(selfFile, now: 1000);
+    [Fact]
+    public void FavoriteAndRecycleOnlySuppressTheirOwnDirection()
+    {
+        var guard = new LibraryWatchGuard();
+        Import(guard);
+        var fav = Path.Combine(_sandbox, LibraryPaths.FavoritesName);
+        guard.EnsureDirectory(fav);
+        var dest = Path.Combine(fav, Path.GetFileName(Target));
+        guard.Move(Target, dest, () => File.Move(Target, dest));
+        Assert.Equal((null, null), guard.FilterRenamedEvent(Target, dest, _sandbox));
+        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, Target, _sandbox));
+        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, dest, _sandbox));
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, Target, _sandbox));
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, dest, _sandbox));
+        guard.Delete(dest, () => File.Delete(dest));
+        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, dest, _sandbox));
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, dest, _sandbox));
+        guard.Delete(dest, () => File.Delete(dest));
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, dest, _sandbox));
+    }
 
-        // Different owned file during active window passes through
-        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, otherFile, root, now: 1100));
-        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, otherFile, root, now: 1100));
-        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, otherFile, root, now: 1100));
+    [Fact]
+    public void FailedOperationsCancelBothSides()
+    {
+        var guard = new LibraryWatchGuard();
+        Directory.CreateDirectory(Month);
+        var other = Path.Combine(Month, "截图_20261217_010204.png");
+        File.WriteAllText(Target, "data");
+        File.Copy(Target, other);
+        Assert.Throws<IOException>(() => guard.Move(Target, other, () => throw new IOException()));
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, Target, _sandbox));
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, other, _sandbox));
+        Assert.Throws<IOException>(() => guard.Delete(Target, () => throw new IOException()));
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, Target, _sandbox));
+        Assert.ThrowsAny<IOException>(() => AtomicFile.Write(Target, s => s.WriteByte(1), false, guard));
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, Target, _sandbox));
+    }
 
-        // Same path still suppressed just before TTL boundary
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, selfFile, root, now: 2499));
-
-        // Same path passes through at/after TTL expiry
-        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, selfFile, root, now: 2500));
-        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, selfFile, root, now: 2501));
-
-        // External folder deletion passes through
-        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, month, root, now: 1100));
+    [Fact]
+    public void ExpirationAndClearStopSuppression()
+    {
+        long now = 1000;
+        var guard = new LibraryWatchGuard(clock: () => now);
+        Import(guard);
+        now = 2499;
+        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, Target, _sandbox + Path.DirectorySeparatorChar));
+        now++;
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, Target, _sandbox));
+        guard.Delete(Target, () => File.Delete(Target));
+        guard.Clear();
+        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Deleted, Target, _sandbox));
     }
 
     [Fact]
     public void ExternalRenamesPreserveAllRelevantPaths()
     {
-        var root = Path.Combine(_sandbox, "library");
-        var month = Path.Combine(root, "2026-12");
-        var prevMonth = Path.Combine(root, "2026-11");
-        var foreign = Path.Combine(month, "holiday.png");
-        var foreign2 = Path.Combine(month, "vacation.png");
-        var selfFile = Path.Combine(month, "截图_20261217_010203.png");
-        var externalOwned = Path.Combine(month, "截图_20261217_010204.png");
-        var guard = new LibraryWatchGuard(ttlMs: 1500);
-
-        guard.Record(selfFile, now: 1000);
-
-        // Foreign -> foreign ignored
-        Assert.Equal((null, null), guard.FilterRenamedEvent(foreign, foreign2, root, now: 1100));
-
-        // Foreign -> external owned passes new path
-        Assert.Equal((null, externalOwned), guard.FilterRenamedEvent(foreign, externalOwned, root, now: 1100));
-
-        // External owned -> foreign passes old path so HashIndex forgets it
-        Assert.Equal((externalOwned, null), guard.FilterRenamedEvent(externalOwned, foreign, root, now: 1100));
-
-        // External rename of a recently self-written file to another owned name passes both paths
-        Assert.Equal((selfFile, externalOwned), guard.FilterRenamedEvent(selfFile, externalOwned, root, now: 1100));
-
-        // External library folder rename passes both folder paths
-        Assert.Equal((month, prevMonth), guard.FilterRenamedEvent(month, prevMonth, root, now: 1100));
-    }
-
-    [Fact]
-    public void NormalizationAndClearWorkAsExpected()
-    {
-        var root = Path.Combine(_sandbox, "library");
-        var month = Path.Combine(root, "2026-12");
-        var target = Path.Combine(month, "截图_20261217_010203.png");
-        var guard = new LibraryWatchGuard(ttlMs: 1500);
-
-        guard.Record(month + Path.DirectorySeparatorChar, now: 1000);
-        guard.Record(target.ToUpperInvariant(), now: 1000);
-
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Created, month, root + Path.DirectorySeparatorChar, now: 1050));
-        Assert.False(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, target, root + Path.DirectorySeparatorChar, now: 1050));
-
-        guard.Clear();
-        Assert.True(guard.ShouldProcessFileEvent(WatcherChangeTypes.Changed, target, root, now: 1060));
+        var guard = new LibraryWatchGuard();
+        var foreign = Path.Combine(Month, "holiday.png");
+        var other = Path.Combine(Month, "截图_20261217_010204.png");
+        Import(guard);
+        Assert.Equal((null, null), guard.FilterRenamedEvent(Temp, foreign, _sandbox));
+        Assert.Equal((Target, null), guard.FilterRenamedEvent(Target, foreign, _sandbox));
+        Assert.Equal((null, Target), guard.FilterRenamedEvent(foreign, Target, _sandbox));
+        Assert.Equal((Target, other), guard.FilterRenamedEvent(Target, other, _sandbox));
+        var prev = Path.Combine(_sandbox, "2026-11");
+        Assert.Equal((Month, prev), guard.FilterRenamedEvent(Month, prev, _sandbox));
     }
 
     [Fact]

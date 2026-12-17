@@ -2,32 +2,65 @@ using System.IO;
 
 namespace Clothesline;
 
-/// 短期抑制图库自身写入触发的 FileSystemWatcher 回声，并忽略非图库临时文件。
+/// 只过滤与本次操作方向和文件指纹相符的回声。
 internal sealed class LibraryWatchGuard
 {
-    public const long DefaultTtlMs = 1500;
+    private sealed record Echo(long At, WatcherChangeTypes Events, string? From = null,
+        (long Length, long LastWriteUtcTicks)? Stamp = null);
 
     private readonly object _gate = new();
+    private readonly Dictionary<string, Echo> _entries = new(StringComparer.OrdinalIgnoreCase);
     private readonly long _ttlMs;
-    private readonly Dictionary<string, long> _entries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<long> _clock;
+    private long _lastPrune;
 
-    public LibraryWatchGuard(long ttlMs = DefaultTtlMs)
+    public LibraryWatchGuard(long ttlMs = 1500, Func<long>? clock = null)
     {
         if (ttlMs <= 0) throw new ArgumentOutOfRangeException(nameof(ttlMs));
         _ttlMs = ttlMs;
+        _clock = clock ?? (() => Environment.TickCount64);
+        _lastPrune = _clock();
     }
 
-    public void Record(string? path) => Record(path, Environment.TickCount64);
-
-    public void Record(string? path, long now)
+    public void EnsureDirectory(string path)
     {
-        var key = NormalizeKey(path);
-        if (key == null) return;
+        if (Directory.Exists(path)) return;
+        Run(path, new Echo(_clock(), WatcherChangeTypes.Created), () => Directory.CreateDirectory(path));
+    }
+
+    public void Delete(string path, Action delete) =>
+        Run(path, new Echo(_clock(), WatcherChangeTypes.Deleted), delete);
+
+    public void Move(string source, string target, Action move)
+    {
+        // 原子导入和收藏均在同一卷移动，移动前取指纹，避免把随后的外部覆盖当作自写。
+        var stamp = LibraryHashIndex.TryReadStamp(source);
+        var echo = new Echo(_clock(), WatcherChangeTypes.Created | WatcherChangeTypes.Changed,
+            LibraryPaths.Normalize(source), stamp);
+        Delete(source, () => Run(target, echo, move));
+    }
+
+    private void Run(string path, Echo echo, Action action)
+    {
+        var key = LibraryPaths.Normalize(path);
         lock (_gate)
         {
-            PruneLocked(now);
-            _entries[key] = now;
+            PruneLocked(echo.At);
+            _entries[key] = echo;
         }
+        try { action(); }
+        catch
+        {
+            Remove(key, echo);
+            throw;
+        }
+    }
+
+    private void Remove(string key, Echo echo)
+    {
+        lock (_gate)
+            if (_entries.TryGetValue(key, out var current) && ReferenceEquals(current, echo))
+                _entries.Remove(key);
     }
 
     public void Clear()
@@ -35,87 +68,56 @@ internal sealed class LibraryWatchGuard
         lock (_gate) _entries.Clear();
     }
 
-    public bool ShouldProcessFileEvent(WatcherChangeTypes change, string? fullPath, string root) =>
-        ShouldProcessFileEvent(change, fullPath, root, Environment.TickCount64);
-
-    public bool ShouldProcessFileEvent(WatcherChangeTypes change, string? fullPath, string root, long now)
+    private Echo? Lookup(string key)
     {
-        if (string.IsNullOrWhiteSpace(fullPath) || !LibraryPaths.ShouldQueueEvent(change, fullPath))
-            return false;
-
-        var key = NormalizeKey(fullPath);
-        var normalizedRoot = NormalizeKey(root);
-        if (key == null || normalizedRoot == null || !IsRelevantPath(key, normalizedRoot))
-            return false;
-
         lock (_gate)
         {
+            var now = _clock();
             PruneLocked(now);
-            return !IsSuppressedLocked(key, now);
+            return _entries.TryGetValue(key, out var echo) && now - echo.At < _ttlMs ? echo : null;
         }
     }
 
-    public (string? OldPath, string? NewPath) FilterRenamedEvent(string? oldFullPath, string? newFullPath, string root) =>
-        FilterRenamedEvent(oldFullPath, newFullPath, root, Environment.TickCount64);
-
-    public (string? OldPath, string? NewPath) FilterRenamedEvent(string? oldFullPath, string? newFullPath, string root, long now)
+    public bool ShouldProcessFileEvent(WatcherChangeTypes change, string path, string root)
     {
-        var normalizedRoot = NormalizeKey(root);
-        if (normalizedRoot == null) return (null, null);
+        if (!LibraryPaths.ShouldQueueEvent(change, path) || !IsRelevant(path, root)) return false;
+        var echo = Lookup(path);
+        if (echo == null) return true;
+        var matches = (echo.Events & change) == change && MatchesStamp(path, echo);
+        if (!matches || echo.From == null) Remove(path, echo);
+        return !matches;
+    }
 
-        var oldKey = NormalizeKey(oldFullPath);
-        var newKey = NormalizeKey(newFullPath);
-        var oldRelevant = oldKey != null && IsRelevantPath(oldKey, normalizedRoot);
-        var newRelevant = newKey != null && IsRelevantPath(newKey, normalizedRoot);
+    public (string? OldPath, string? NewPath) FilterRenamedEvent(string oldPath, string newPath, string root)
+    {
+        var oldRelevant = IsRelevant(oldPath, root);
+        var newRelevant = IsRelevant(newPath, root);
         if (!oldRelevant && !newRelevant) return (null, null);
 
-        lock (_gate)
-        {
-            PruneLocked(now);
-            var oldActive = oldRelevant && !IsSuppressedLocked(oldKey!, now);
-            var newActive = newRelevant && !IsSuppressedLocked(newKey!, now);
-            if (!oldActive && !newActive) return (null, null);
-        }
+        var target = Lookup(newPath);
+        if (target?.From is { } from && LibraryPaths.Same(from, oldPath) && MatchesStamp(newPath, target))
+            return (null, null);
 
-        // 只要有一侧是外部改动，就把所有相关的旧/新路径都交给对账器，避免索引残留旧路径。
-        return (oldRelevant ? oldFullPath : null, newRelevant ? newFullPath : null);
+        if (target != null) Remove(newPath, target);
+        if (Lookup(oldPath) is { } source) Remove(oldPath, source);
+        return (oldRelevant ? oldPath : null, newRelevant ? newPath : null);
     }
 
-    private static bool IsRelevantPath(string normalizedPath, string normalizedRoot) =>
-        LibraryPaths.HasOwnedName(normalizedPath, normalizedRoot)
-        || LibraryPaths.IsLibraryFolderPath(normalizedPath, normalizedRoot);
+    private static bool MatchesStamp(string path, Echo echo) =>
+        echo.From == null || (echo.Stamp != null && LibraryHashIndex.TryReadStamp(path) == echo.Stamp);
 
-    private bool IsSuppressedLocked(string key, long now) =>
-        _entries.TryGetValue(key, out var recordedAt) && now - recordedAt < _ttlMs;
+    // FileSystemWatcher 提供绝对路径，根目录可能带末尾分隔符。
+    private static bool IsRelevant(string path, string root)
+    {
+        root = Path.TrimEndingDirectorySeparator(root);
+        return LibraryPaths.HasOwnedName(path, root) || LibraryPaths.IsLibraryFolderPath(path, root);
+    }
 
     private void PruneLocked(long now)
     {
-        if (_entries.Count == 0) return;
-        List<string>? expired = null;
-        foreach (var (key, recordedAt) in _entries)
-        {
-            if (now - recordedAt >= _ttlMs)
-                (expired ??= new List<string>()).Add(key);
-        }
-        if (expired == null) return;
-        for (var i = 0; i < expired.Count; i++)
-            _entries.Remove(expired[i]);
-    }
-
-    private static string? NormalizeKey(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path)) return null;
-        try
-        {
-            var full = Path.GetFullPath(path);
-            var root = Path.GetPathRoot(full) ?? "";
-            full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (full.Length < root.Length) full = root;
-            return full;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            return null;
-        }
+        if (now - _lastPrune < _ttlMs) return;
+        _lastPrune = now;
+        foreach (var (key, echo) in _entries)
+            if (now - echo.At >= _ttlMs) _entries.Remove(key);
     }
 }

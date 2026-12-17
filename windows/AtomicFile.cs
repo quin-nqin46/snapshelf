@@ -8,7 +8,7 @@ internal static class AtomicFile
     public static void WriteText(string path, string content) =>
         Write(path, file => file.Write(Encoding.UTF8.GetBytes(content)), overwrite: true);
 
-    public static void Write(string path, Action<Stream> write, bool overwrite)
+    public static void Write(string path, Action<Stream> write, bool overwrite, LibraryWatchGuard? guard = null)
     {
         var directory = Path.GetDirectoryName(path)!;
         Directory.CreateDirectory(directory);
@@ -21,7 +21,9 @@ internal static class AtomicFile
                 write(file);
                 file.Flush(flushToDisk: true);
             }
-            File.Move(temporary, path, overwrite);
+            void Commit() => File.Move(temporary, path, overwrite);
+            if (guard == null) Commit();
+            else guard.Move(temporary, path, Commit);
         }
         catch
         {

@@ -124,11 +124,9 @@ internal static class Library
             path = UniquePath(MonthDir(time), source, time);
             var directory = Path.GetDirectoryName(path)!;
             LibraryPaths.RequireDirectPath(directory);
-            if (!Directory.Exists(directory)) WatchGuard.Record(directory);
-            WatchGuard.Record(path);
-            Directory.CreateDirectory(directory);
+            WatchGuard.EnsureDirectory(directory);
             LibraryPaths.RequireDirectPath(directory);
-            AtomicFile.Write(path, file => file.Write(png), overwrite: false);
+            AtomicFile.Write(path, file => file.Write(png), overwrite: false, guard: WatchGuard);
             Remember(hash, path);
             if (digest != null) RecentShots.Remember(digest, clipboard, path, hash, now);
         }
@@ -266,16 +264,17 @@ internal static class Library
             destDir = MonthDir(item.Taken);
         }
         LibraryPaths.RequireDirectPath(destDir);
-        if (!Directory.Exists(destDir)) WatchGuard.Record(destDir);
-        Directory.CreateDirectory(destDir);
+        WatchGuard.EnsureDirectory(destDir);
         LibraryPaths.RequireDirectPath(destDir);
         var dest = Path.Combine(destDir, Path.GetFileName(full));
         if (LibraryPaths.TryAttributes(dest) != null)
             dest = UniquePath(destDir, item.Source, item.Taken);
-        WatchGuard.Record(full);
-        WatchGuard.Record(dest);
-        File.Move(full, dest);
-        RelocateHash(full, dest);
+        WatchGuard.Move(full, dest, () => File.Move(full, dest));
+        HashIndex.RelocateOrQueue(full, dest, pathToCheck =>
+        {
+            QueueWatchPath(pathToCheck);
+            ScheduleReconcile(_dispatcher);
+        });
         Log.Info((favorite ? "收藏 " : "取消收藏 ") + dest);
         RaiseChanged();
         return dest;
@@ -295,10 +294,12 @@ internal static class Library
         }
         try
         {
-            WatchGuard.Record(path);
-            RecycleFile(path);
-            if (LibraryPaths.TryAttributes(path) != null)
-                throw new IOException("回收站操作结束后文件仍在原处");
+            WatchGuard.Delete(path, () =>
+            {
+                RecycleFile(path);
+                if (LibraryPaths.TryAttributes(path) != null)
+                    throw new IOException("回收站操作结束后文件仍在原处");
+            });
             Forget(path);
             Log.Info("图库进回收站 " + path);
             PostToDispatcher(_dispatcher, RaiseChanged);
@@ -540,8 +541,6 @@ internal static class Library
     private static void Remember(string hash, string path) => HashIndex.Remember(hash, path);
 
     private static void Forget(string path) => HashIndex.Forget(path);
-
-    private static void RelocateHash(string oldPath, string newPath) => HashIndex.Relocate(oldPath, newPath);
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 

@@ -139,7 +139,7 @@ internal sealed class LibraryHashIndex
         }
     }
 
-    public void Relocate(string oldPath, string newPath)
+    public bool Relocate(string oldPath, string newPath)
     {
         var oldKey = CanonicalPath(oldPath);
         var newKey = CanonicalPath(newPath);
@@ -150,14 +150,21 @@ internal sealed class LibraryHashIndex
             if (_byPath.Remove(oldKey, out var existing))
             {
                 RemoveHashMappingLocked(existing.Hash, oldKey);
-                var updated = stamp is { } s
-                    ? new Entry(existing.Hash, s.Length, s.LastWriteUtcTicks)
-                    : existing;
-                UpsertLocked(newKey, updated);
-                MarkModifiedLocked(newKey);
                 _stateVersion++;
+                // 移动期间若文件被替换，不能把旧哈希与新指纹一起持久化。
+                if (stamp != (existing.Length, existing.LastWriteUtcTicks)) return false;
+                UpsertLocked(newKey, existing);
+                MarkModifiedLocked(newKey);
+                return true;
             }
+            return false;
         }
+    }
+
+    public void RelocateOrQueue(string oldPath, string newPath, Action<string> queue)
+    {
+        // 初扫可能已枚举旧目录，却尚未提交旧条目。
+        if (!Relocate(oldPath, newPath)) queue(newPath);
     }
 
     public void Reset()
@@ -694,7 +701,7 @@ internal sealed class LibraryHashIndex
         catch { return path; }
     }
 
-    private static (long Length, long LastWriteUtcTicks)? TryReadStamp(string path)
+    internal static (long Length, long LastWriteUtcTicks)? TryReadStamp(string path)
     {
         try
         {
