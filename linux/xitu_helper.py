@@ -60,6 +60,7 @@ import json
 import os
 import re
 import selectors
+from stat import S_ISREG
 import struct
 import subprocess
 import sys
@@ -282,58 +283,228 @@ def recent_imports(now):
             # Earlier releases stored just the timestamp.
             timestamp, source = (entry.get("time"), entry.get("source")) if isinstance(entry, dict) else (entry, None)
             if isinstance(timestamp, (int, float)) and 0 <= now - timestamp < CLIP_MATCH_SECONDS:
-                recent[key] = {"time": timestamp, "source": source}
+                item = {"time": timestamp, "source": source}
+                if isinstance(entry, dict):
+                    if isinstance(entry.get("path"), str) and entry["path"]:
+                        item["path"] = entry["path"]
+                    if isinstance(entry.get("pixel_hash"), str) and entry["pixel_hash"]:
+                        item["pixel_hash"] = entry["pixel_hash"]
+                        item["sig"] = entry.get("sig")
+                recent[key] = item
         return recent
     except (OSError, ValueError, AttributeError):
         return {}
 
 
+def _save_recent_imports(recent):
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = RECENT_IMPORTS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(recent, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(RECENT_IMPORTS)
+
+
 def file_identity(path):
-    stat = path.stat()
-    return f"{stat.st_dev}:{stat.st_ino}"
+    return _identity(path.stat())
 
 
-def find_recent_pixels(root, data, recent):
+def _identity(st):
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def _recent_pixels(path, st, entry):
+    if isinstance(entry, dict) and entry.get("sig") == _file_sig(st) and entry.get("pixel_hash"):
+        return entry["pixel_hash"]
+    return pixel_hash(path.read_bytes())
+
+
+def find_recent_pixels(root, data, recent, *, digest=None):
     if not recent:
         return None
-    digest = pixel_hash(data)
+    if digest is None:
+        digest = pixel_hash(data)
+    fallback = {}
+    for identity, entry in recent.items():
+        stored_path = entry.get("path") if isinstance(entry, dict) else None
+        if not stored_path:
+            fallback[identity] = entry
+            continue
+        path = Path(stored_path)
+        try:
+            if not _is_owned(path, root):
+                fallback[identity] = entry
+                continue
+            st = path.stat()
+            if not S_ISREG(st.st_mode) or _identity(st) != identity:
+                fallback[identity] = entry
+                continue
+        except OSError:
+            fallback[identity] = entry
+            continue
+        try:
+            if _recent_pixels(path, st, entry) == digest:
+                return path
+        except (OSError, ValueError, ImageDecodeError):
+            continue
+    if not fallback:
+        return None
     for path in owned_files(root):
         try:
-            if file_identity(path) in recent and pixel_hash(path.read_bytes()) == digest:
+            st = path.stat()
+            identity = _identity(st)
+            if identity in fallback and _recent_pixels(path, st, fallback[identity]) == digest:
                 return path
         except (OSError, ValueError, ImageDecodeError):
             continue
     return None
 
 
+def _file_sig(st):
+    return f"{_identity(st)}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
 def load_hash_cache():
     try:
-        return json.loads(HASH_CACHE.read_text(encoding="utf-8"))
+        data = json.loads(HASH_CACHE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
-def find_by_hash(root, digest):
-    """图库里有没有内容相同的。按 路径+大小+修改时间 缓存哈希，免得每次全量读。"""
-    cache = load_hash_cache()
-    fresh = {}
-    hit = None
-    for f in owned_files(root):
-        st = f.stat()
-        key = str(f)
-        sig = f"{st.st_size}:{st.st_mtime_ns}"
-        entry = cache.get(key)
-        if entry and entry.get("sig") == sig:
-            h = entry["hash"]
-        else:
-            h = sha256_bytes(f.read_bytes())
-        fresh[key] = {"sig": sig, "hash": h}
-        if h == digest and hit is None:
-            hit = f
+def _save_hash_cache(cache):
     DATA.mkdir(parents=True, exist_ok=True)
     tmp = HASH_CACHE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(fresh, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
     tmp.replace(HASH_CACHE)
+
+
+def _remember_hash_entry(path, digest):
+    try:
+        sig = _file_sig(path.stat())
+    except OSError:
+        return
+    cache = load_hash_cache()
+    key = str(path)
+    entry = {"sig": sig, "hash": digest}
+    if cache.get(key) == entry:
+        return
+    cache[key] = entry
+    _save_hash_cache(cache)
+
+
+def _flush_favorite_moves(moves):
+    """锁内按移动顺序更新，每种缓存最多写一次。"""
+    if not moves:
+        return
+    cache = load_hash_cache()
+    recent = recent_imports(time.time())
+    hashes_changed = recent_changed = False
+    for src, original, dest, before, after in moves:
+        entry = cache.pop(src, None)
+        alias = cache.pop(original, None)
+        stale = cache.pop(dest, None)
+        if entry is None:
+            entry = alias
+        if entry is not None or stale is not None:
+            hashes_changed = True
+        # rename 可改变 ctime。只迁移移动前签名可信、移动后身份和内容属性未变的条目。
+        unchanged = (after is not None and os.path.samestat(before, after)
+                     and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns)
+        if (unchanged and isinstance(entry, dict) and entry.get("sig") == _file_sig(before)
+                and isinstance(entry.get("hash"), str)):
+            cache[dest] = {"sig": _file_sig(after), "hash": entry["hash"]}
+        item = recent.get(_identity(before))
+        if item:
+            item["path"] = dest
+            if unchanged and item.get("sig") == _file_sig(before):
+                item["sig"] = _file_sig(after)
+            else:
+                item.pop("pixel_hash", None)
+                item.pop("sig", None)
+            recent_changed = True
+
+    for changed, save, data, path in (
+        (hashes_changed, _save_hash_cache, cache, HASH_CACHE),
+        (recent_changed, _save_recent_imports, recent, RECENT_IMPORTS),
+    ):
+        if changed:
+            try:
+                save(data)
+            except OSError as e:
+                try:
+                    log(f"收藏缓存写入失败 {path}：{e}")
+                except OSError:
+                    pass
+
+
+def find_by_hash(root, digest):
+    """图库里有没有内容相同的。按路径和文件签名缓存哈希，免得每次全量读。"""
+    cache = load_hash_cache()
+    dirty = False
+
+    for key, entry in list(cache.items()):
+        if not isinstance(entry, dict) or entry.get("hash") != digest:
+            continue
+        path = Path(key)
+        if not _is_owned(path, root):
+            continue
+        try:
+            st = path.stat()
+            if not S_ISREG(st.st_mode):
+                continue
+        except OSError:
+            cache.pop(key, None)
+            dirty = True
+            continue
+        sig = _file_sig(st)
+        if entry.get("sig") == sig:
+            if dirty:
+                _save_hash_cache(cache)
+            return path
+        try:
+            h = sha256_bytes(path.read_bytes())
+        except OSError:
+            cache.pop(key, None)
+            dirty = True
+            continue
+        cache[key] = {"sig": sig, "hash": h}
+        dirty = True
+        if h == digest:
+            _save_hash_cache(cache)
+            return path
+
+    seen = set()
+    hit = None
+    for f in owned_files(root):
+        key = str(f)
+        seen.add(key)
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        sig = _file_sig(st)
+        entry = cache.get(key)
+        if isinstance(entry, dict) and entry.get("sig") == sig and isinstance(entry.get("hash"), str):
+            h = entry["hash"]
+        else:
+            try:
+                h = sha256_bytes(f.read_bytes())
+            except OSError:
+                continue
+            cache[key] = {"sig": sig, "hash": h}
+            dirty = True
+        if h == digest:
+            hit = f
+            break
+
+    if hit is None:
+        stale = [k for k in cache if k not in seen]
+        if stale:
+            for k in stale:
+                del cache[k]
+            dirty = True
+
+    if dirty:
+        _save_hash_cache(cache)
     return hit
 
 
@@ -426,29 +597,36 @@ def _import_locked(data, label, when, from_clipboard):
         candidates = {key: entry for key, entry in recent.items() if entry["source"] == "clipboard"}
     else:
         candidates = {}
-    hit = find_recent_pixels(root, png, candidates)
-    if hit:
-        return hit, True
+    px_digest = pixel_hash(png) if candidates or from_clipboard or label == "截图" else None
+    if candidates:
+        hit = find_recent_pixels(root, png, candidates, digest=px_digest)
+        if hit:
+            return hit, True
     source = "clipboard" if from_clipboard else label
-    hit = find_by_hash(root, sha256_bytes(png))
+    digest = sha256_bytes(png)
+    hit = find_by_hash(root, digest)
     if hit:
-        _remember_recent_import(hit, recent, source)
+        _remember_recent_import(hit, recent, source, pixel_digest=px_digest)
         return hit, False
     p = unique_path(root, label, when or datetime.now())
     tmp = p.with_suffix(".tmp")
     tmp.write_bytes(png)
     tmp.replace(p)
-    _remember_recent_import(p, recent, source)
+    _remember_hash_entry(p, digest)
+    _remember_recent_import(p, recent, source, pixel_digest=px_digest)
     log(f"进图库 {p}")
     return p, False
 
 
-def _remember_recent_import(path, recent, source):
+def _remember_recent_import(path, recent, source, pixel_digest=None):
     # 用入库时间而非原图时间。按文件身份记，移到收藏目录后仍能匹配。
-    recent[file_identity(path)] = {"time": time.time(), "source": source}
-    tmp = RECENT_IMPORTS.with_suffix(".tmp")
-    tmp.write_text(json.dumps(recent), encoding="utf-8")
-    tmp.replace(RECENT_IMPORTS)
+    entry = {"time": time.time(), "source": source, "path": str(path)}
+    st = path.stat()
+    if pixel_digest:
+        entry["sig"] = _file_sig(st)
+        entry["pixel_hash"] = pixel_digest
+    recent[_identity(st)] = entry
+    _save_recent_imports(recent)
 
 
 def wait_stable(path, deadline=3.0):
@@ -1182,7 +1360,7 @@ def _with_import_lock(fn):
 TRASH_CHUNK_SIZE = 200
 
 
-def _favorite_one(path, want):
+def _favorite_one(path, want, moves):
     """移动单个归属图库的文件到「收藏」或对应月份文件夹。调用方须已持有 import.lock。"""
     if not isinstance(path, (str, os.PathLike)) or not path or not is_owned(path):
         return None, "不是图库自己的文件，拒绝收藏"
@@ -1210,13 +1388,22 @@ def _favorite_one(path, want):
             dest = dest_dir / src.name
             if dest.exists():
                 dest = unique_named(dest_dir, label, when)
+            before = src.stat()
             os.rename(src, dest.name, dst_dir_fd=fd)
+            try:
+                after = os.stat(dest.name, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                after = None
+            moves.append((str(src), str(path), str(dest), before, after))
         finally:
             os.close(fd)
         resolved = str(dest.resolve())
     except (OSError, RuntimeError) as e:
         return None, str(e)
-    log(("收藏 " if want else "取消收藏 ") + str(dest))
+    try:
+        log(("收藏 " if want else "取消收藏 ") + str(dest))
+    except OSError:
+        pass
     return resolved, ""
 
 
@@ -1226,10 +1413,12 @@ def cmd_favorite(path, flag):
         return 1
 
     def go():
-        dest, err = _favorite_one(path, flag == "1")
+        moves = []
+        dest, err = _favorite_one(path, flag == "1", moves)
         if err:
             print(err, file=sys.stderr)
             return 1
+        _flush_favorite_moves(moves)
         print(dest)
         return 0
 
@@ -1256,6 +1445,7 @@ def cmd_favorite_batch(raw_input=None):
 
     def go():
         results = []
+        moves = []
         for item in items:
             if not isinstance(item, dict):
                 err = "favorite-batch 项必须是对象"
@@ -1282,7 +1472,7 @@ def cmd_favorite_batch(raw_input=None):
                 results.append({"old": str(raw_path) if raw_path is not None else "", "new": "", "ok": False, "error": err})
                 continue
             try:
-                dest, err = _favorite_one(raw_path, want)
+                dest, err = _favorite_one(raw_path, want, moves)
             except OSError as e:
                 dest, err = None, str(e)
             if err:
@@ -1291,6 +1481,7 @@ def cmd_favorite_batch(raw_input=None):
                 results.append({"old": raw_path, "new": "", "ok": False, "error": err})
             else:
                 results.append({"old": raw_path, "new": dest, "ok": True, "error": ""})
+        _flush_favorite_moves(moves)
         return results
 
     results = _with_import_lock(go)
