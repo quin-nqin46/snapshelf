@@ -26,14 +26,6 @@
     <Using Remove="System.Drawing" />
   </ItemGroup>
 
-  <!-- 框架自带，不走 NuGet。C# 项目不会自动引用它，指向当前 targeting pack。 -->
-  <ItemGroup>
-    <Reference Include="Microsoft.VisualBasic">
-      <HintPath>$(NetCoreTargetingPackRoot)\Microsoft.NETCore.App.Ref\$(BundledNETCoreAppPackageVersion)\ref\net8.0\Microsoft.VisualBasic.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-  </ItemGroup>
-
   <!-- 测试脚手架和发布输出不进主程序。 -->
   <ItemGroup>
     <Compile Remove="_test/**;tests/**;publish/**;tools/**;dist/**" />
