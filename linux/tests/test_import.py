@@ -175,6 +175,16 @@ def test_cmd_import_b64(helper, library, sample_png, monkeypatch, capsys):
     assert os.path.basename(out).startswith("拖入_")
 
 
+def test_cmd_import_b64_wrapped_at_limit(helper, library, sample_png, monkeypatch):
+    assert helper._size_limit_message() == "图片超过 30 MB"
+    data = sample_png.ljust(3072, b"\0")
+    monkeypatch.setattr(helper, "FETCH_MAX", len(data))
+    encoded = base64.b64encode(data)
+    raw = b"\r\n".join(encoded[i:i + 64] for i in range(0, len(encoded), 64)) + b"\r\n\r\n"
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    assert helper.cmd_import_b64("拖入") == 0
+
+
 def test_cmd_import_b64_empty(helper, library, monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b"")))
     assert helper.cmd_import_b64("拖入") == 1
@@ -243,15 +253,27 @@ def test_fetch_refuses_redirect_to_file(helper, library, image_server, capsys):
 def test_fetch_rejects_oversized(helper, library, image_server, monkeypatch, capsys):
     monkeypatch.setattr(helper, "FETCH_MAX", 10)
     assert helper.cmd_fetch(image_server + "/a.png") == 1
-    assert "30 MB" in capsys.readouterr().err
+    assert "图片超过 10 字节" in capsys.readouterr().err
 
 
 # ---- 像素与输入大小上限 ----
 
+def test_tall_screenshot_and_limit_boundaries(helper, monkeypatch):
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", Image.MAX_IMAGE_PIXELS)
+    buf = io.BytesIO()
+    Image.new("1", (1920, 20000)).save(buf, "PNG")
+    png = buf.getvalue()
+    assert helper.to_png(png) == png
+    assert Image.MAX_IMAGE_PIXELS == 100_000_000
+    helper._validate_image_dimensions(1, 32_768)
+    helper._validate_image_dimensions(10_000, 10_000)
+    monkeypatch.setitem(__import__("sys").modules, "PIL", None)
+    assert helper.to_png(png) == png
+
+
 def test_to_png_rejects_oversized_dimension_before_load(helper, monkeypatch):
     monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", Image.MAX_IMAGE_PIXELS)
-    monkeypatch.setattr(helper, "MAX_IMAGE_DIM", 16)
-    wide = make_image("PNG", size=(20, 4))
+    wide = make_image("PNG", size=(32_769, 4))
     load_called = False
 
     def fail_load(self):
@@ -260,15 +282,17 @@ def test_to_png_rejects_oversized_dimension_before_load(helper, monkeypatch):
         raise AssertionError("im.load() should not be called for oversized dimensions")
 
     monkeypatch.setattr(Image.Image, "load", fail_load)
-    with pytest.raises(helper.ImageDecodeError, match="尺寸超过上限"):
+    with pytest.raises(helper.ImageDecodeError, match="尺寸超过上限.*32768"):
         helper.to_png(wide)
     assert not load_called
 
 
 def test_to_png_rejects_oversized_pixel_count_before_load(helper, monkeypatch):
     monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", Image.MAX_IMAGE_PIXELS)
-    monkeypatch.setattr(helper, "MAX_IMAGE_PIXELS", 100)
-    img = make_image("PNG", size=(12, 12))  # 144 px (between 100 and 200)
+    # A one-bit PNG keeps the 100 MP boundary test small.
+    buf = io.BytesIO()
+    Image.new("1", (10_001, 10_000)).save(buf, "PNG")
+    img = buf.getvalue()
     load_called = False
 
     def fail_load(self):
@@ -277,7 +301,7 @@ def test_to_png_rejects_oversized_pixel_count_before_load(helper, monkeypatch):
         raise AssertionError("im.load() should not be called for oversized pixel count")
 
     monkeypatch.setattr(Image.Image, "load", fail_load)
-    with pytest.raises(helper.ImageDecodeError, match="像素数超过上限"):
+    with pytest.raises(helper.ImageDecodeError, match="像素数超过上限.*100000000"):
         helper.to_png(img)
     assert not load_called
 
@@ -357,7 +381,7 @@ def test_cmd_import_b64_stops_reading_early_when_oversized(helper, library, monk
     )
 
     assert helper.cmd_import_b64("拖入") == 1
-    assert "30 MB" in capsys.readouterr().err
+    assert "图片超过 64 字节" in capsys.readouterr().err
     assert stream.bytes_read <= helper._b64_read_limit() + 1
     assert stream.bytes_read < 10_000
     assert list(library.rglob("*.png")) == []
@@ -378,7 +402,7 @@ def test_cmd_import_rejects_oversized_file_without_reading(helper, library, tmp_
 
     monkeypatch.setattr("builtins.open", guard_open)
     assert helper.cmd_import(str(src), "文件") == 1
-    assert "30 MB" in capsys.readouterr().err
+    assert "图片超过 64 字节" in capsys.readouterr().err
     assert list(library.rglob("*.png")) == []
 
 
@@ -392,8 +416,20 @@ def test_cmd_auto_import_rejects_oversized_file(helper, library, monkeypatch, ca
     monkeypatch.setattr(helper, "wait_stable", lambda _: True)
 
     assert helper.cmd_auto_import(str(shot), created=created) == 1
-    assert "30 MB" in capsys.readouterr().err
+    assert "图片超过 64 字节" in capsys.readouterr().err
     assert list(library.rglob("*.png")) == []
+
+
+def test_clipboard_read_error_closes_pipe_before_reaping(helper, monkeypatch):
+    from unittest.mock import Mock
+
+    proc = Mock()
+    proc.stdout.fileno.side_effect = ValueError
+    proc.stdout.read.side_effect = RuntimeError("read failed")
+    monkeypatch.setattr(helper.subprocess, "Popen", lambda *a, **kw: proc)
+    with pytest.raises(RuntimeError, match="read failed"):
+        helper._read_clipboard_image("image/png")
+    assert [call[0] for call in proc.mock_calls[-3:]] == ["stdout.close", "terminate", "wait"]
 
 
 def test_cmd_clip_rejects_oversized_stream_and_terminates_process(helper, library, monkeypatch, capsys):
@@ -435,7 +471,7 @@ def test_cmd_clip_rejects_oversized_stream_and_terminates_process(helper, librar
     monkeypatch.setattr(helper.subprocess, "Popen", lambda *a, **kw: proc)
 
     assert helper.cmd_clip() == 1
-    assert "30 MB" in capsys.readouterr().err
+    assert "图片超过 64 字节" in capsys.readouterr().err
     assert proc.terminated
     assert proc.stdout.closed
     assert proc.stdout.bytes_read <= 65

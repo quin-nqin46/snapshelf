@@ -66,6 +66,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -102,8 +103,8 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 FETCH_TIMEOUT = 15
 FETCH_MAX = 30 * 1024 * 1024
-MAX_IMAGE_PIXELS = 50_000_000
-MAX_IMAGE_DIM = 16_384
+MAX_IMAGE_PIXELS = 100_000_000
+MAX_IMAGE_DIM = 32_768
 _SUBPROCESS_RUN = subprocess.run
 
 
@@ -272,7 +273,7 @@ def pixel_hash(data):
         raise
     except Image.DecompressionBombError as e:
         log(f"图片像素数超过上限，拒绝计算像素哈希：{e}")
-        raise ImageDecodeError(f"图片像素数超过上限：{e}") from e
+        raise ImageDecodeError(f"图片像素数超过上限（上限 {MAX_IMAGE_PIXELS}）") from e
 
 
 def recent_imports(now):
@@ -368,7 +369,7 @@ def to_png(data):
         log(f"图片解不开，不进图库：{e}")
         raise
     except Image.DecompressionBombError as e:
-        msg = f"图片像素数超过上限：{e}"
+        msg = f"图片像素数超过上限（上限 {MAX_IMAGE_PIXELS}）"
         log(f"图片解不开，不进图库：{msg}")
         raise ImageDecodeError(msg) from e
     except Exception as e:
@@ -493,10 +494,16 @@ def _read_bounded(stream, max_bytes, chunk_size=64 * 1024):
     return b"".join(chunks)
 
 
+def _size_limit_message():
+    if FETCH_MAX % (1024 * 1024):
+        return f"图片超过 {FETCH_MAX} 字节"
+    return f"图片超过 {FETCH_MAX // (1024 * 1024)} MB"
+
+
 def _b64_read_limit(max_bytes=None):
     limit = FETCH_MAX if max_bytes is None else max_bytes
     encoded = ((limit + 2) // 3) * 4
-    return encoded + max(16, encoded // 32)
+    return encoded + encoded // 16 + 64
 
 
 def _read_file_bounded(path, max_bytes=None):
@@ -513,7 +520,7 @@ def cmd_import_b64(label):
     import base64
     raw = _read_bounded(sys.stdin.buffer, _b64_read_limit())
     if raw is None:
-        print("图片超过 30 MB", file=sys.stderr)
+        print(_size_limit_message(), file=sys.stderr)
         log("import-b64 输入超过上限")
         return 1
     try:
@@ -525,7 +532,7 @@ def cmd_import_b64(label):
         print("图像数据是空的", file=sys.stderr)
         return 1
     if len(data) > FETCH_MAX:
-        print("图片超过 30 MB", file=sys.stderr)
+        print(_size_limit_message(), file=sys.stderr)
         return 1
     dest, _, err = _import_bytes_with_error(data, label or "拖入")
     return _emit_imported(dest, err)
@@ -562,7 +569,7 @@ def cmd_fetch(url):
             if declared:
                 try:
                     if int(declared) > FETCH_MAX:
-                        print("图片超过 30 MB", file=sys.stderr)
+                        print(_size_limit_message(), file=sys.stderr)
                         log(f"太大 {url} Content-Length={declared}")
                         return 1
                 except ValueError:
@@ -575,7 +582,7 @@ def cmd_fetch(url):
                     break
                 got += len(block)
                 if got > FETCH_MAX:
-                    print("图片超过 30 MB", file=sys.stderr)
+                    print(_size_limit_message(), file=sys.stderr)
                     log(f"太大 {url} 已读 {got}")
                     return 1
                 chunks.append(block)
@@ -619,7 +626,7 @@ def cmd_auto_import(path, created=False):
         return 0
     if data is None:
         log(f"太大 {path}")
-        print("图片超过 30 MB", file=sys.stderr)
+        print(_size_limit_message(), file=sys.stderr)
         return 1
     when = datetime.fromtimestamp(st.st_mtime)
     if not _is_complete_png_bytes(data):
@@ -648,7 +655,7 @@ def cmd_import(path, label, *, auto=False):
         return 1
     if data is None:
         log(f"太大 {path}")
-        print("图片超过 30 MB", file=sys.stderr)
+        print(_size_limit_message(), file=sys.stderr)
         return 1
     when = datetime.fromtimestamp(st.st_mtime)
     if auto:
@@ -728,10 +735,7 @@ def _terminate_proc(proc):
             proc.kill()
         except OSError:
             pass
-        try:
-            proc.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            pass
+        proc.wait()
 
 
 def _read_clipboard_image(image_type, max_bytes=None, timeout=5):
@@ -743,56 +747,34 @@ def _read_clipboard_image(image_type, max_bytes=None, timeout=5):
             return "too_large", None
         return "ok", data
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
-    deadline = time.monotonic() + timeout
-    chunks = []
-    got = 0
-    sel = None
-    use_selector = False
+    reaped = False
     try:
-        try:
-            proc.stdout.fileno()
-            sel = selectors.DefaultSelector()
-            sel.register(proc.stdout, selectors.EVENT_READ)
-            use_selector = True
-        except (AttributeError, OSError, ValueError):
-            use_selector = False
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                _terminate_proc(proc)
-                raise subprocess.TimeoutExpired(cmd, timeout)
-            if use_selector:
-                events = sel.select(timeout=remaining)
-                if not events:
-                    _terminate_proc(proc)
+        with closing(proc.stdout) as stdout, selectors.DefaultSelector() as sel:
+            deadline = time.monotonic() + timeout
+            chunks = []
+            got = 0
+            try:
+                sel.register(stdout, selectors.EVENT_READ)
+                use_selector = True
+            except (AttributeError, OSError, ValueError):
+                use_selector = False
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or (use_selector and not sel.select(timeout=remaining)):
                     raise subprocess.TimeoutExpired(cmd, timeout)
-            want = min(64 * 1024, limit - got + 1)
-            block = proc.stdout.read(want)
-            if not block:
-                break
-            got += len(block)
-            if got > limit:
-                _terminate_proc(proc)
-                return "too_large", None
-            chunks.append(block)
-        remaining = max(0.0, deadline - time.monotonic())
-        try:
-            proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            _terminate_proc(proc)
-            raise
+                block = stdout.read(min(64 * 1024, limit - got + 1))
+                if not block:
+                    break
+                got += len(block)
+                if got > limit:
+                    return "too_large", None
+                chunks.append(block)
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        reaped = True
         return "ok", b"".join(chunks)
     finally:
-        if sel is not None:
-            try:
-                sel.close()
-            except OSError:
-                pass
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
+        if not reaped:
+            _terminate_proc(proc)
 
 
 def cmd_clip():
@@ -813,8 +795,8 @@ def cmd_clip():
                 log("剪贴板读取超时，1 秒后重试")
                 time.sleep(1)
     if status == "too_large":
-        log("剪贴板图片超过 30 MB")
-        print("图片超过 30 MB", file=sys.stderr)
+        log("剪贴板" + _size_limit_message())
+        print(_size_limit_message(), file=sys.stderr)
         return 1
     if data is None:
         log("剪贴板读取超时，放弃这次导入")
