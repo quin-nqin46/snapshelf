@@ -153,6 +153,10 @@ def read_palette(home):
     }
 
 
+POLL_MIN = 0.5
+POLL_MAX = 15.0
+
+
 def watch(home, emit):
     """Monitor state and override paths, including files or directories replaced atomically."""
     if tomllib is None:
@@ -163,11 +167,13 @@ def watch(home, emit):
     observed = None
     last_palette = None
     retries = 0
+    delay = POLL_MIN
     while True:
         snapshot = _snapshot(watched)
         if snapshot != observed:
             observed = snapshot
             retries = 4
+            delay = POLL_MIN
         if retries:
             palette = read_palette(home)
             if palette is None:
@@ -177,4 +183,6 @@ def watch(home, emit):
                 if palette != last_palette:
                     emit(palette)
                     last_palette = palette
-        time.sleep(0.5)
+        time.sleep(delay)
+        if not retries:
+            delay = min(delay * 2, POLL_MAX)

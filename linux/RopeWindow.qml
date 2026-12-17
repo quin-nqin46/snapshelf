@@ -34,6 +34,8 @@ PanelWindow {
     readonly property real ropeWidth: width
     property alias stage: stage
     property bool revealed: false
+    onRevealedChanged: shell.noteShelfVisible(revealed)
+    Component.onDestruction: if (revealed) shell.noteShelfVisible(false)
     property bool pinned: false        // 快捷键打开：等鼠标进来再离开才收
     property bool everHovered: false
     property bool externalDrag: false  // 别的程序拖着东西悬在绳子或顶边上

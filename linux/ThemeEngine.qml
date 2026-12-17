@@ -549,7 +549,7 @@ Item {
     FileView {
         id: accentQml
         path: engine.accentQmlPath
-        blockLoading: true
+        blockLoading: false
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
@@ -559,7 +559,7 @@ Item {
     FileView {
         id: accentState
         path: engine.accentStatePath
-        blockLoading: true
+        blockLoading: false
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
@@ -569,7 +569,7 @@ Item {
     FileView {
         id: schemeFile
         path: engine.stateDir + "/caelestia/scheme.json"
-        blockLoading: true
+        blockLoading: false
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
@@ -594,16 +594,29 @@ Item {
         stdout: SplitParser {
             onRead: name => { if (name === "kdeglobals") kdeGlobals.reload(); }
         }
+        onExited: if (engine.followKde) restartKdeWatch.start()
     }
 
+    onFollowKdeChanged: if (!followKde) restartKdeWatch.stop()
+
+    // 启动时目录尚未创建或父目录的符号链接被替换时，文件监听可能漏报。
     Timer {
-        interval: 5000
+        id: themeFallback
+        interval: 60000
         running: true
         repeat: true
         onTriggered: {
             engine.reloadAccent();
             schemeFile.reload();
-            if (engine.followKde && !kdeWatch.running) {
+        }
+    }
+
+    Timer {
+        id: restartKdeWatch
+        interval: 5000
+        repeat: false
+        onTriggered: {
+            if (engine.followKde) {
                 kdeWatch.running = true;
                 kdeGlobals.reload();
             }

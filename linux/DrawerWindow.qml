@@ -43,6 +43,8 @@ PanelWindow {
     property alias stage: stage
     property alias panel: drawerPanel
     property bool revealed: false
+    onRevealedChanged: shell.noteShelfVisible(revealed)
+    Component.onDestruction: if (revealed) shell.noteShelfVisible(false)
     property bool pinned: false        // 快捷键打开：等鼠标进来再离开才收
     property bool everHovered: false
     property bool externalDrag: false  // 别的程序拖着东西悬在抽屉或顶边感应带上
