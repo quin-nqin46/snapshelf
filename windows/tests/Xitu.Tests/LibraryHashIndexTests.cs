@@ -177,6 +177,110 @@ public sealed class LibraryHashIndexTests : IDisposable
     }
 
     [Fact]
+    public void FolderTimestampChangesAreIgnoredButDeletionReconcilesTheLibrary()
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        var index = new LibraryHashIndex();
+        Assert.True(index.EnsureScan(root));
+        var changed = WriteOwnedPng(month, "截图_20261201_000001.png", "changed");
+        var unrelated = WriteOwnedPng(month, "截图_20261201_000002.png", "unrelated");
+
+        var batch = new[] { month, changed }
+            .Where(path => LibraryPaths.ShouldQueueEvent(WatcherChangeTypes.Changed, path));
+        Assert.True(index.ReconcilePaths(root, batch));
+        Assert.True(index.TryGetEntry(changed, out _));
+        Assert.False(index.TryGetEntry(unrelated, out _));
+
+        Directory.Delete(month, recursive: true);
+        Assert.True(LibraryPaths.ShouldQueueEvent(WatcherChangeTypes.Deleted, month));
+        Assert.True(index.ReconcilePaths(root, new[] { month }));
+        Assert.Equal(0, index.PathCount);
+    }
+
+    [Fact]
+    public async Task RememberDuringIncrementalHashPreservesBothWrites()
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var index = new LibraryHashIndex(hashFile: path =>
+        {
+            entered.Set();
+            Assert.True(release.Wait(TimeSpan.FromSeconds(5)));
+            return LibraryHashIndex.ComputeFileHash(path);
+        });
+        Assert.True(index.EnsureScan(root));
+        var external = WriteOwnedPng(month, "文件_20261201_000001.png", "external");
+        var task = Task.Run(() => index.ReconcilePaths(root, new[] { external }));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        var self = WriteOwnedPng(month, "截图_20261201_000002.png", "self");
+        index.Remember(Sha256("self"), self);
+        release.Set();
+
+        Assert.True(await task);
+        Assert.True(index.TryGetPath(Sha256("external"), out var externalPath));
+        Assert.Equal(external, externalPath);
+        Assert.True(index.TryGetPath(Sha256("self"), out var selfPath));
+        Assert.Equal(self, selfPath);
+    }
+
+    [Fact]
+    public void ForgetDuringHashSkipsOnlyTheConflictingPath()
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        Action<string>? duringHash = null;
+        var index = new LibraryHashIndex(hashFile: path =>
+        {
+            duringHash?.Invoke(path);
+            return LibraryHashIndex.ComputeFileHash(path);
+        });
+        Assert.True(index.EnsureScan(root));
+        var forgotten = WriteOwnedPng(month, "文件_20261201_000001.png", "forgotten");
+        var kept = WriteOwnedPng(month, "文件_20261201_000002.png", "kept");
+        duringHash = path =>
+        {
+            if (LibraryPaths.Same(path, forgotten)) index.Forget(path);
+        };
+
+        Assert.True(index.ReconcilePaths(root, new[] { forgotten, kept }));
+        Assert.False(index.TryGetEntry(forgotten, out _));
+        Assert.True(index.TryGetEntry(kept, out _));
+    }
+
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 1)]
+    [InlineData(true, 2)]
+    [InlineData(false, 2)]
+    public void HashRequiresStableMetadataAndRetriesOnlyOnce(bool initialScan, int mutations)
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        var calls = 0;
+        var index = new LibraryHashIndex(hashFile: path =>
+        {
+            var hash = LibraryHashIndex.ComputeFileHash(path);
+            if (++calls <= mutations) File.AppendAllText(path, "x");
+            return hash;
+        });
+        if (!initialScan) Assert.True(index.EnsureScan(root));
+        var file = WriteOwnedPng(month, "文件_20261201_000001.png", "original");
+
+        Assert.True(initialScan ? index.EnsureScan(root) : index.ReconcilePaths(root, new[] { file }));
+        Assert.Equal(2, calls);
+        Assert.False(index.TryGetPath(Sha256("original"), out _));
+        if (mutations == 2) Assert.False(index.TryGetEntry(file, out _));
+
+        Assert.True(index.ReconcilePaths(root, new[] { file }));
+        Assert.Equal(mutations + 1, calls);
+        Assert.True(index.TryGetEntry(file, out var entry));
+        Assert.Equal(LibraryHashIndex.ComputeFileHash(file), entry.Hash);
+    }
+
+    [Fact]
     public void TransientIoExceptionDuringHashingIsIgnoredSafely()
     {
         var root = CreateLibraryRoot();
@@ -205,7 +309,7 @@ public sealed class LibraryHashIndexTests : IDisposable
     }
 
     [Fact]
-    public void ScanRunsOutsideGateAndDoesNotOverwriteConcurrentForgetOrReset()
+    public async Task ScanMergesConcurrentRememberAndForgetButRejectsReset()
     {
         var root = CreateLibraryRoot();
         var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
@@ -245,15 +349,20 @@ public sealed class LibraryHashIndexTests : IDisposable
             if (acquired) Monitor.Exit(gate);
         }
 
-        // Concurrent Forget while scan is in flight
+        var self = WriteOwnedPng(month, "截图_20261201_000003.png", "self");
+        index.Remember(Sha256("self"), self);
         index.Forget(fileA);
         releaseHash.Set();
 
-        Assert.False(scanTask.GetAwaiter().GetResult());
-        Assert.False(index.IsScanned);
+        Assert.True(await scanTask);
+        Assert.True(index.IsScanned);
+        Assert.True(index.TryGetEntry(fileB, out _));
+        Assert.True(index.TryGetPath(Sha256("self"), out var remembered));
+        Assert.Equal(self, remembered);
         Assert.False(index.TryGetEntry(fileA, out _));
 
         // Now verify stale scan does not overwrite Reset() (ChangeRoot)
+        index.Reset();
         enteredHash.Reset();
         releaseHash.Reset();
         pauseNextHash = true;
@@ -263,7 +372,7 @@ public sealed class LibraryHashIndexTests : IDisposable
         index.Reset();
         releaseHash.Set();
 
-        Assert.False(scanTask2.GetAwaiter().GetResult());
+        Assert.False(await scanTask2);
         Assert.False(index.IsScanned);
         Assert.Equal(0, index.Count);
         Assert.False(index.TryGetEntry(fileB, out _));

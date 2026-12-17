@@ -10,10 +10,40 @@ internal sealed class LibraryHashIndex
 
     private readonly object _gate;
     private readonly Func<string, string> _hashFile;
-    private readonly Dictionary<string, Entry> _byPath = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, Entry> _byPath = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _hashToPath = new(StringComparer.OrdinalIgnoreCase);
     private bool _scanned;
-    private long _generation;
+    private long _rootEpoch;
+    private readonly List<PendingRead> _pendingReads = new();
+
+    // Track even deletions of not-yet-indexed files, only for the lifetime of overlapping reads.
+    private sealed class PendingRead : IDisposable
+    {
+        private readonly LibraryHashIndex _owner;
+        public readonly long Epoch;
+        public readonly HashSet<string> Modified = new(StringComparer.OrdinalIgnoreCase);
+
+        public PendingRead(LibraryHashIndex owner)
+        {
+            _owner = owner;
+            lock (owner._gate)
+            {
+                Epoch = owner._rootEpoch;
+                owner._pendingReads.Add(this);
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_owner._gate) _owner._pendingReads.Remove(this);
+        }
+    }
+
+    private void MarkModifiedLocked(string path)
+    {
+        foreach (var read in _pendingReads)
+            read.Modified.Add(path);
+    }
 
     public LibraryHashIndex(object? gate = null, Func<string, string>? hashFile = null)
     {
@@ -34,11 +64,6 @@ internal sealed class LibraryHashIndex
     public int PathCount
     {
         get { lock (_gate) return _byPath.Count; }
-    }
-
-    public long Generation
-    {
-        get { lock (_gate) return _generation; }
     }
 
     public bool TryGetPath(string hash, out string path)
@@ -66,7 +91,7 @@ internal sealed class LibraryHashIndex
         lock (_gate)
         {
             UpsertLocked(key, entry);
-            _generation++;
+            MarkModifiedLocked(key);
         }
     }
 
@@ -75,8 +100,8 @@ internal sealed class LibraryHashIndex
         var key = CanonicalPath(path);
         lock (_gate)
         {
-            if (ForgetLocked(key))
-                _generation++;
+            ForgetLocked(key);
+            MarkModifiedLocked(key);
         }
     }
 
@@ -87,6 +112,7 @@ internal sealed class LibraryHashIndex
         var stamp = TryReadStamp(newKey);
         lock (_gate)
         {
+            MarkModifiedLocked(oldKey);
             if (_byPath.Remove(oldKey, out var existing))
             {
                 RemoveHashMappingLocked(existing.Hash, oldKey);
@@ -94,7 +120,7 @@ internal sealed class LibraryHashIndex
                     ? new Entry(existing.Hash, s.Length, s.LastWriteUtcTicks)
                     : existing;
                 UpsertLocked(newKey, updated);
-                _generation++;
+                MarkModifiedLocked(newKey);
             }
         }
     }
@@ -106,7 +132,8 @@ internal sealed class LibraryHashIndex
             _byPath.Clear();
             _hashToPath.Clear();
             _scanned = false;
-            _generation++;
+            _rootEpoch++;
+            _pendingReads.Clear();
         }
     }
 
@@ -116,12 +143,16 @@ internal sealed class LibraryHashIndex
 
     public bool ReconcileFull(string root) => ScanInternal(() => root, force: true);
 
-    public bool ReconcilePaths(string root, IEnumerable<string> paths, bool fullReconcile = false)
+    public bool ReconcilePaths(string root, IEnumerable<string> paths, bool fullReconcile = false) =>
+        ReconcilePaths(() => root, paths, fullReconcile);
+
+    public bool ReconcilePaths(Func<string> getRoot, IEnumerable<string> paths, bool fullReconcile = false)
     {
-        if (fullReconcile) return ReconcileFull(root);
+        using var read = new PendingRead(this);
+        if (fullReconcile) return ScanInternal(getRoot, true, read);
 
         string normalizedRoot;
-        try { normalizedRoot = LibraryPaths.Normalize(root); }
+        try { normalizedRoot = LibraryPaths.Normalize(getRoot()); }
         catch { return false; }
 
         var uniquePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -140,21 +171,18 @@ internal sealed class LibraryHashIndex
             uniquePaths.Add(full);
         }
 
-        if (needFull) return ReconcileFull(normalizedRoot);
+        if (needFull) return ScanInternal(() => normalizedRoot, true, read);
         if (uniquePaths.Count == 0) return true;
 
-        long gen;
         var snapshot = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
         lock (_gate)
         {
             if (!_scanned)
             {
                 needFull = true;
-                gen = 0;
             }
             else
             {
-                gen = _generation;
                 foreach (var path in uniquePaths)
                 {
                     if (_byPath.TryGetValue(path, out var entry))
@@ -163,7 +191,7 @@ internal sealed class LibraryHashIndex
             }
         }
 
-        if (needFull) return ReconcileFull(normalizedRoot);
+        if (needFull) return ScanInternal(() => normalizedRoot, true, read);
 
         var toForget = new List<string>();
         var toUpsert = new List<(string Path, Entry Entry)>();
@@ -192,30 +220,52 @@ internal sealed class LibraryHashIndex
                 continue;
             }
 
+            if (TryHashStable(path, stamp.Value, normalizedRoot) is { } entry)
+                toUpsert.Add((path, entry));
+            else if (snapshot.ContainsKey(path))
+                toForget.Add(path);
+        }
+
+        lock (_gate)
+        {
+            if (_rootEpoch != read.Epoch) return false;
+            _pendingReads.Remove(read);
+            foreach (var path in toForget)
+            {
+                if (read.Modified.Contains(path)) continue;
+                ForgetLocked(path);
+                MarkModifiedLocked(path);
+            }
+            foreach (var (path, entry) in toUpsert)
+            {
+                if (read.Modified.Contains(path)) continue;
+                UpsertLocked(path, entry);
+                MarkModifiedLocked(path);
+            }
+            return true;
+        }
+    }
+
+    private Entry? TryHashStable(string path, (long Length, long LastWriteUtcTicks) stamp, string root)
+    {
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            if (attempt != 0)
+            {
+                if (!LibraryPaths.IsOwned(path, root) || TryReadStamp(path) is not { } fresh)
+                    return null;
+                stamp = fresh;
+            }
             string hash;
             try { hash = _hashFile(path); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                continue;
+                return null;
             }
-
-            var postStamp = TryReadStamp(path) ?? stamp.Value;
-            toUpsert.Add((path, new Entry(hash, postStamp.Length, postStamp.LastWriteUtcTicks)));
+            if (TryReadStamp(path) is { } after && after == stamp)
+                return new Entry(hash, stamp.Length, stamp.LastWriteUtcTicks);
         }
-
-        if (toForget.Count == 0 && toUpsert.Count == 0)
-            return true;
-
-        lock (_gate)
-        {
-            if (_generation != gen) return false;
-            foreach (var path in toForget)
-                ForgetLocked(path);
-            foreach (var (path, entry) in toUpsert)
-                UpsertLocked(path, entry);
-            _generation++;
-            return true;
-        }
+        return null;
     }
 
     internal static string ComputeFileHash(string path)
@@ -226,19 +276,22 @@ internal sealed class LibraryHashIndex
 
     private bool ScanInternal(Func<string> getRoot, bool force)
     {
+        using var read = new PendingRead(this);
+        return ScanInternal(getRoot, force, read);
+    }
+
+    private bool ScanInternal(Func<string> getRoot, bool force, PendingRead read)
+    {
         string root;
-        long gen;
         Dictionary<string, Entry> snapshot;
         lock (_gate)
         {
-            if (!force && _scanned) return false;
+            if (_rootEpoch != read.Epoch || (!force && _scanned)) return false;
             root = getRoot();
-            gen = _generation;
             snapshot = new Dictionary<string, Entry>(_byPath, StringComparer.OrdinalIgnoreCase);
         }
 
         var scannedByPath = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
-        var scannedHashToPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         if (Directory.Exists(root))
         {
@@ -248,43 +301,42 @@ internal sealed class LibraryHashIndex
                 var stamp = TryReadStamp(key);
                 if (stamp == null) continue;
 
-                Entry entry;
                 if (snapshot.TryGetValue(key, out var cached)
                     && cached.Length == stamp.Value.Length
                     && cached.LastWriteUtcTicks == stamp.Value.LastWriteUtcTicks)
-                {
-                    entry = cached;
-                }
-                else
-                {
-                    try
-                    {
-                        var hash = _hashFile(key);
-                        var postStamp = TryReadStamp(key) ?? stamp.Value;
-                        entry = new Entry(hash, postStamp.Length, postStamp.LastWriteUtcTicks);
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                    {
-                        continue;
-                    }
-                }
-
-                scannedByPath[key] = entry;
-                scannedHashToPath[entry.Hash] = key;
+                    scannedByPath[key] = cached;
+                else if (TryHashStable(key, stamp.Value, root) is { } entry)
+                    scannedByPath[key] = entry;
             }
         }
 
         lock (_gate)
         {
-            if (_generation != gen) return false;
-            _byPath.Clear();
+            if (_rootEpoch != read.Epoch) return false;
+            _pendingReads.Remove(read);
+            foreach (var path in read.Modified)
+            {
+                if (_byPath.TryGetValue(path, out var current))
+                    scannedByPath[path] = current;
+                else
+                    scannedByPath.Remove(path);
+            }
+
+            // Protect this scan's changes from other reads still in flight.
+            if (_pendingReads.Count > 0)
+            {
+                foreach (var path in _byPath.Keys)
+                    if (!scannedByPath.ContainsKey(path)) MarkModifiedLocked(path);
+            }
             _hashToPath.Clear();
             foreach (var (path, entry) in scannedByPath)
-                _byPath[path] = entry;
-            foreach (var (hash, path) in scannedHashToPath)
-                _hashToPath[hash] = path;
+            {
+                if (_pendingReads.Count > 0 && (!_byPath.TryGetValue(path, out var old) || old != entry))
+                    MarkModifiedLocked(path);
+                _hashToPath[entry.Hash] = path;
+            }
+            _byPath = scannedByPath;
             _scanned = true;
-            _generation++;
             return true;
         }
     }

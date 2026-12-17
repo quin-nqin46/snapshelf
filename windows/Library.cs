@@ -270,7 +270,7 @@ internal static class Library
                 throw new IOException("回收站操作结束后文件仍在原处");
             Forget(path);
             Log.Info("图库进回收站 " + path);
-            _dispatcher?.BeginInvoke(RaiseChanged);
+            PostToDispatcher(_dispatcher, RaiseChanged);
             return true;
         }
         catch (Exception ex)
@@ -580,6 +580,7 @@ internal static class Library
             }
             FileSystemEventHandler onFileEvent = (_, e) =>
             {
+                if (!LibraryPaths.ShouldQueueEvent(e.ChangeType, e.FullPath)) return;
                 QueueWatchPath(e.FullPath);
                 PokeDebounce(dispatcher);
             };
@@ -605,9 +606,15 @@ internal static class Library
         }
     }
 
+    private static void PostToDispatcher(Dispatcher? dispatcher, Action action)
+    {
+        if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
+            dispatcher.BeginInvoke(action);
+    }
+
     private static void PokeDebounce(Dispatcher dispatcher)
     {
-        dispatcher.BeginInvoke(() =>
+        PostToDispatcher(dispatcher, () =>
         {
             if (_debounce == null) return;
             _debounce.Stop();
@@ -675,8 +682,8 @@ internal static class Library
                     PendingWatchPaths.Clear();
                 }
 
-                HashIndex.ReconcilePaths(Root, batch, full);
-                dispatcher?.BeginInvoke(RaiseChanged);
+                HashIndex.ReconcilePaths(() => Root, batch, full);
+                PostToDispatcher(dispatcher, RaiseChanged);
             }
         }
         catch
