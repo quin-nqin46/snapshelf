@@ -599,6 +599,18 @@ Item {
 
     onFollowKdeChanged: if (!followKde) restartKdeWatch.stop()
 
+    // 启动时目录尚未创建或父目录的符号链接被替换时，文件监听可能漏报。
+    Timer {
+        id: themeFallback
+        interval: 60000
+        running: true
+        repeat: true
+        onTriggered: {
+            engine.reloadAccent();
+            schemeFile.reload();
+        }
+    }
+
     Timer {
         id: restartKdeWatch
         interval: 5000

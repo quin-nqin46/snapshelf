@@ -52,6 +52,10 @@ Scope {
     property bool pruneReady: false
     property bool prunePending: false
     property bool pruneQueued: false
+    property int pruneVersion: -1
+    property int pruneDelay: 1000
+    // 同一路径可能有多个并行收藏任务，每次退出只移除一项。
+    property var movingPaths: []
 
     onToggleRequested: checkMissing()
     onPeekRequested: checkMissing()
@@ -68,7 +72,7 @@ Scope {
 
     function checkMissing() {
         if (!restored) return;
-        var paths = livePaths();
+        var paths = livePaths().filter(path => movingPaths.indexOf(path) < 0);
         if (paths.length === 0) return;
         if (!pruneProc.running) {
             pruneQueued = true;
@@ -79,7 +83,9 @@ Scope {
             pruneQueued = true;
             return;
         }
+        pruneVersion = version;
         prunePending = true;
+        pruneTimeout.restart();
         pruneProc.write(JSON.stringify(paths) + "\n");
     }
 
@@ -330,8 +336,8 @@ Scope {
 
     function setFavorites(pairs) {
         if (!pairs || pairs.length === 0) return;
-        checkMissing();
         var first = pairs[0];
+        movingPaths.push(first.path);
         favJob.createObject(root, {
             file: first.path,
             flag: first.want ? "1" : "0",
@@ -731,20 +737,37 @@ Scope {
         command: [root.pythonBin, root.helper, "run", root.pythonBin, root.helper, "missing-daemon"]
         stdout: SplitParser {
             onRead: line => {
+                if (!root.prunePending) return;
+                pruneTimeout.stop();
                 root.prunePending = false;
                 var gone;
                 try {
                     gone = JSON.parse(line);
                 } catch (e) {
-                    gone = [];
+                    gone = null;
                 }
-                if (Array.isArray(gone) && gone.length > 0) {
+                if (!Array.isArray(gone)) {
+                    root.log("缺失检查响应无效，重启助手");
+                    root.pruneReady = false;
+                    root.pruneQueued = true;
+                    pruneProc.signal(9);
+                    return;
+                }
+                root.pruneDelay = 1000;
+                if (root.pruneVersion !== root.version) {
+                    root.pruneQueued = true;
+                } else {
+                    var removed = false;
                     for (var i = 0; i < gone.length; i++) {
+                        if (root.movingPaths.indexOf(gone[i]) >= 0) continue;
                         root.log("文件不见了，取下 " + gone[i]);
                         root.takeOffPath(gone[i]);
+                        removed = true;
                     }
-                    root.version++;
-                    root.save();
+                    if (removed) {
+                        root.version++;
+                        root.save();
+                    }
                 }
                 if (root.pruneQueued) {
                     root.pruneQueued = false;
@@ -760,15 +783,33 @@ Scope {
                 root.checkMissing();
             }
         }
-        onExited: {
+        onExited: (exitCode, exitStatus) => {
+            pruneTimeout.stop();
             root.pruneReady = false;
+            if (root.prunePending) root.pruneQueued = true;
             root.prunePending = false;
-            if (root.restored) restartPrune.start();
+            if (!root.restored) return;
+            root.log("缺失检查助手退出 (" + exitCode + "/" + exitStatus + ")，" + root.pruneDelay + " ms 后重试");
+            restartPrune.interval = root.pruneDelay;
+            restartPrune.restart();
+            root.pruneDelay = Math.min(60000, root.pruneDelay * 2);
+        }
+    }
+    Timer {
+        id: pruneTimeout
+        interval: 15000
+        repeat: false
+        onTriggered: {
+            if (!root.prunePending) return;
+            root.log("缺失检查超时，重启助手");
+            root.pruneReady = false;
+            root.pruneQueued = true;
+            root.prunePending = false;
+            pruneProc.signal(9);
         }
     }
     Timer {
         id: restartPrune
-        interval: 5000
         repeat: false
         onTriggered: if (root.restored) pruneProc.running = true
     }
@@ -863,16 +904,11 @@ Scope {
                 onStreamFinished: if (text.trim() !== "") root.log(text.trim());
             }
             onExited: {
-                var more = favProc.rest;
-                if (more && more.length > 0) {
-                    favJob.createObject(root, {
-                        file: more[0].path,
-                        flag: more[0].want ? "1" : "0",
-                        rest: more.slice(1),
-                    });
-                } else {
+                root.movingPaths.splice(root.movingPaths.indexOf(favProc.file), 1);
+                if (favProc.rest.length > 0)
+                    root.setFavorites(favProc.rest);
+                else
                     root.libraryTick++;
-                }
                 destroy();
             }
         }
