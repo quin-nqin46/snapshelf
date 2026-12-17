@@ -36,10 +36,12 @@ internal static class Library
     public static bool RecoveryRequired { get; private set; }
 
     private static readonly object Gate = new();
-    private static readonly Dictionary<string, string> HashToPath = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly Dictionary<string, string> PathToHash = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly LibraryHashIndex HashIndex = new(Gate);
     private static readonly RecentShotImports RecentShots = new();
-    private static bool _scanned;
+    private static readonly object WatchGate = new();
+    private static readonly HashSet<string> PendingWatchPaths = new(StringComparer.OrdinalIgnoreCase);
+    private static bool _pendingFullReconcile;
+    private static bool _reconciling;
     private static FileSystemWatcher? _watch;
     private static DispatcherTimer? _debounce;
     private static Dispatcher? _dispatcher;
@@ -106,7 +108,7 @@ internal static class Library
                 Log.Info("复用另一收集来源的同像素截图 " + recent.Path);
                 return recent.Path;
             }
-            if (HashToPath.TryGetValue(hash, out var existing) && MatchesBytes(existing, hash))
+            if (HashIndex.TryGetPath(hash, out var existing) && MatchesBytes(existing, hash))
             {
                 if (digest != null) RecentShots.Remember(digest, clipboard, existing, hash, now);
                 Log.Info("图库已有相同内容，复用 " + existing);
@@ -261,31 +263,7 @@ internal static class Library
     }
 
     /// 仅处理图库根下 yyyy-MM 或「收藏」中按系图命名的普通文件。
-    public static IEnumerable<string> OwnedFiles(string root)
-    {
-        if (!Directory.Exists(root)) yield break;
-        IEnumerable<string> dirs;
-        try
-        {
-            root = LibraryPaths.Normalize(root);
-            if (LibraryPaths.HasReparsePoint(root)) yield break;
-            dirs = Directory.GetDirectories(root);
-        }
-        catch { yield break; }
-        foreach (var dir in dirs)
-        {
-            if (!LibraryPaths.IsLibraryFolder(Path.GetFileName(dir))) continue;
-            IEnumerable<string> files;
-            try
-            {
-                if (LibraryPaths.HasReparsePoint(dir)) continue;
-                files = Directory.GetFiles(dir, "*.png");
-            }
-            catch { continue; }
-            foreach (var file in files)
-                if (LibraryPaths.IsOwned(file, root)) yield return file;
-        }
-    }
+    public static IEnumerable<string> OwnedFiles(string root) => LibraryPaths.OwnedFiles(root);
 
     public static bool IsOwned(string path) => LibraryPaths.IsOwned(path, Root);
 
@@ -303,7 +281,7 @@ internal static class Library
                 throw new IOException("回收站操作结束后文件仍在原处");
             Forget(path);
             Log.Info("图库进回收站 " + path);
-            _dispatcher?.BeginInvoke(RaiseChanged);
+            PostToDispatcher(_dispatcher, RaiseChanged);
             return true;
         }
         catch (Exception ex)
@@ -371,12 +349,8 @@ internal static class Library
         }
         else if (!AppSettings.Current.SetLibraryPath(dest)) throw new IOException("无法保存图库设置");
 
-        lock (Gate)
-        {
-            HashToPath.Clear();
-            PathToHash.Clear();
-            _scanned = false;
-        }
+        HashIndex.Reset();
+        ClearPendingWatch();
         Watch(_dispatcher);
         EnsureScan();
         RaiseChanged();
@@ -539,59 +513,15 @@ internal static class Library
 
     private static void EnsureScan()
     {
-        if (_scanned) return;
-        lock (Gate)
-        {
-            if (_scanned) return;
-            HashToPath.Clear();
-            PathToHash.Clear();
-            if (Directory.Exists(Root))
-            {
-                foreach (var file in OwnedFiles(Root))
-                {
-                    try
-                    {
-                        var hash = Hash(File.ReadAllBytes(file));
-                        HashToPath[hash] = file;
-                        PathToHash[file] = hash;
-                    }
-                    catch { }
-                }
-            }
-            _scanned = true;
-            Log.Info("图库哈希 " + HashToPath.Count + " 张");
-        }
+        if (HashIndex.EnsureScan(() => Root))
+            Log.Info("图库哈希 " + HashIndex.Count + " 张");
     }
 
-    private static void Remember(string hash, string path)
-    {
-        lock (Gate)
-        {
-            HashToPath[hash] = path;
-            PathToHash[path] = hash;
-        }
-    }
+    private static void Remember(string hash, string path) => HashIndex.Remember(hash, path);
 
-    private static void Forget(string path)
-    {
-        lock (Gate)
-        {
-            if (PathToHash.Remove(path, out var hash))
-                HashToPath.Remove(hash);
-        }
-    }
+    private static void Forget(string path) => HashIndex.Forget(path);
 
-    private static void RelocateHash(string oldPath, string newPath)
-    {
-        lock (Gate)
-        {
-            if (PathToHash.Remove(oldPath, out var hash))
-            {
-                PathToHash[newPath] = hash;
-                HashToPath[hash] = newPath;
-            }
-        }
-    }
+    private static void RelocateHash(string oldPath, string newPath) => HashIndex.Relocate(oldPath, newPath);
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
@@ -689,32 +619,120 @@ internal static class Library
                 _debounce.Tick += (_, _) =>
                 {
                     _debounce.Stop();
-                    lock (Gate) _scanned = false;
-                    Task.Run(() =>
-                    {
-                        EnsureScan();
-                        dispatcher.BeginInvoke(RaiseChanged);
-                    });
+                    ScheduleReconcile(_dispatcher ?? dispatcher);
                 };
             }
-            FileSystemEventHandler ping = (_, _) =>
+            FileSystemEventHandler onFileEvent = (_, e) =>
             {
-                dispatcher.BeginInvoke(() =>
-                {
-                    _debounce.Stop();
-                    _debounce.Start();
-                });
+                if (!LibraryPaths.ShouldQueueEvent(e.ChangeType, e.FullPath)) return;
+                QueueWatchPath(e.FullPath);
+                PokeDebounce(dispatcher);
             };
-            watcher.Created += ping;
-            watcher.Deleted += ping;
-            watcher.Renamed += (_, _) => ping(null!, null!);
-            watcher.Changed += ping;
+            watcher.Created += onFileEvent;
+            watcher.Deleted += onFileEvent;
+            watcher.Changed += onFileEvent;
+            watcher.Renamed += (_, e) =>
+            {
+                QueueWatchPaths(e.OldFullPath, e.FullPath);
+                PokeDebounce(dispatcher);
+            };
+            watcher.Error += (_, _) =>
+            {
+                QueueFullReconcile();
+                PokeDebounce(dispatcher);
+            };
             watcher.EnableRaisingEvents = true;
             _watch = watcher;
         }
         catch (Exception ex)
         {
             Log.Error("监听图库失败: " + ex.Message);
+        }
+    }
+
+    private static void PostToDispatcher(Dispatcher? dispatcher, Action action)
+    {
+        if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
+            dispatcher.BeginInvoke(action);
+    }
+
+    private static void PokeDebounce(Dispatcher dispatcher)
+    {
+        PostToDispatcher(dispatcher, () =>
+        {
+            if (_debounce == null) return;
+            _debounce.Stop();
+            _debounce.Start();
+        });
+    }
+
+    private static void QueueWatchPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        lock (WatchGate) PendingWatchPaths.Add(path);
+    }
+
+    private static void QueueWatchPaths(string? oldPath, string? newPath)
+    {
+        lock (WatchGate)
+        {
+            if (!string.IsNullOrWhiteSpace(oldPath)) PendingWatchPaths.Add(oldPath);
+            if (!string.IsNullOrWhiteSpace(newPath)) PendingWatchPaths.Add(newPath);
+        }
+    }
+
+    private static void QueueFullReconcile()
+    {
+        lock (WatchGate) _pendingFullReconcile = true;
+    }
+
+    private static void ClearPendingWatch()
+    {
+        lock (WatchGate)
+        {
+            PendingWatchPaths.Clear();
+            _pendingFullReconcile = false;
+        }
+    }
+
+    private static void ScheduleReconcile(Dispatcher? dispatcher)
+    {
+        lock (WatchGate)
+        {
+            if (_reconciling) return;
+            _reconciling = true;
+        }
+        Task.Run(() => DrainWatcherQueue(dispatcher));
+    }
+
+    private static void DrainWatcherQueue(Dispatcher? dispatcher)
+    {
+        try
+        {
+            while (true)
+            {
+                string[] batch;
+                bool full;
+                lock (WatchGate)
+                {
+                    if (!_pendingFullReconcile && PendingWatchPaths.Count == 0)
+                    {
+                        _reconciling = false;
+                        return;
+                    }
+                    full = _pendingFullReconcile;
+                    _pendingFullReconcile = false;
+                    batch = PendingWatchPaths.Count > 0 ? PendingWatchPaths.ToArray() : Array.Empty<string>();
+                    PendingWatchPaths.Clear();
+                }
+
+                HashIndex.ReconcilePaths(() => Root, batch, full);
+                PostToDispatcher(dispatcher, RaiseChanged);
+            }
+        }
+        catch
+        {
+            lock (WatchGate) _reconciling = false;
         }
     }
 
