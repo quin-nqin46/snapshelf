@@ -12,6 +12,7 @@
   <ItemGroup>
     <Compile Include="..\..\AppPaths.cs" Link="Linked\AppPaths.cs" />
     <Compile Include="..\..\AtomicFile.cs" Link="Linked\AtomicFile.cs" />
+    <Compile Include="..\..\LibraryHashIndex.cs" Link="Linked\LibraryHashIndex.cs" />
     <Compile Include="..\..\LibraryMigration.cs" Link="Linked\LibraryMigration.cs" />
     <Compile Include="..\..\LibraryPaths.cs" Link="Linked\LibraryPaths.cs" />
     <Compile Include="..\..\Log.cs" Link="Linked\Log.cs" />
