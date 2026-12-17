@@ -239,20 +239,37 @@ internal sealed class ScreenshotWatcher : IDisposable
                     _inflight.Remove(path);
                     return;
                 }
-                var bytes = File.ReadAllBytes(path);
-                if (bytes.LongLength == stamp.Length && ReadStamp(path) == stamp)
+                if (stamp.Length > ImageLimits.MaxEncodedBytes)
                 {
-                    if (AppSettings.Current.Collect != CollectMode.Own)
-                    {
-                        var digest = Library.PixelDigest(Library.Decode(bytes));
-                        var lib = Library.ImportShot(bytes, LibrarySource.Screenshot, stamp.ModifiedUtc.ToLocalTime(), digest);
-                        CancelPendingClip(digest);
-                        if (_line.Hang(lib)) _peek();
-                    }
+                    Log.Info($"跳过过大的截图文件 {path}（{stamp.Length} 字节）");
                     _seen[path] = stamp;
                     _inflight.Remove(path);
                     return;
                 }
+                if (stamp.Length > 0)
+                {
+                    var bytes = ImageLimits.ReadBoundedFile(path);
+                    if (bytes.LongLength == stamp.Length && ReadStamp(path) == stamp)
+                    {
+                        if (AppSettings.Current.Collect != CollectMode.Own)
+                        {
+                            var digest = Library.PixelDigest(Library.Decode(bytes));
+                            var lib = Library.ImportShot(bytes, LibrarySource.Screenshot, stamp.ModifiedUtc.ToLocalTime(), digest);
+                            CancelPendingClip(digest);
+                            if (_line.Hang(lib)) _peek();
+                        }
+                        _seen[path] = stamp;
+                        _inflight.Remove(path);
+                        return;
+                    }
+                }
+            }
+            catch (InvalidDataException ex)
+            {
+                Log.Info($"跳过超限或无效的截图文件 {path}: {ex.Message}");
+                _seen[path] = stamp;
+                _inflight.Remove(path);
+                return;
             }
             catch (Exception ex)
             {
@@ -328,6 +345,11 @@ internal sealed class ScreenshotWatcher : IDisposable
             return;
         }
         if (image == null || image.PixelWidth <= 0 || image.PixelHeight <= 0) return;
+        if (!ImageLimits.IsValidDimensions(image.PixelWidth, image.PixelHeight))
+        {
+            Log.Info($"跳过尺寸超限的剪贴板图片（{image.PixelWidth}x{image.PixelHeight}）");
+            return;
+        }
 
         try
         {

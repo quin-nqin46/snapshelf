@@ -76,9 +76,17 @@ internal static class Library
 
     public static string ImportBytes(byte[] png, LibrarySource source, DateTime? when = null)
     {
-        var digest = source is LibrarySource.Screenshot or LibrarySource.Clipboard
-            ? PixelDigest(Decode(png))
-            : null;
+        ImageLimits.EnsureValidByteCount(png.Length);
+        string? digest;
+        if (source is LibrarySource.Screenshot or LibrarySource.Clipboard)
+        {
+            digest = PixelDigest(Decode(png));
+        }
+        else
+        {
+            ValidateImageHeader(png);
+            digest = null;
+        }
         return ImportPng(png, source, when, digest);
     }
 
@@ -128,8 +136,11 @@ internal static class Library
         catch (UnauthorizedAccessException) { return false; }
     }
 
-    internal static string ImportShot(byte[] bytes, LibrarySource source, DateTime when, string digest) =>
-        ImportPng(LooksPng(bytes) ? bytes : EncodePng(Decode(bytes)), source, when, digest);
+    internal static string ImportShot(byte[] bytes, LibrarySource source, DateTime when, string digest)
+    {
+        ImageLimits.EnsureValidByteCount(bytes.Length);
+        return ImportPng(LooksPng(bytes) ? bytes : EncodePng(Decode(bytes)), source, when, digest);
+    }
 
     public static string ImportFile(string file, LibrarySource source)
     {
@@ -137,7 +148,7 @@ internal static class Library
         var full = Path.GetFullPath(file);
         if (IsOwned(full)) return full;
         byte[] bytes;
-        try { bytes = File.ReadAllBytes(full); }
+        try { bytes = ImageLimits.ReadBoundedFile(full); }
         catch (Exception ex)
         {
             Log.Error("读原文件失败: " + ex.Message);
@@ -587,12 +598,41 @@ internal static class Library
     private static bool LooksPng(byte[] bytes) =>
         bytes.Length > 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47;
 
+    private static void ValidateImageHeader(byte[] bytes)
+    {
+        ImageLimits.EnsureValidByteCount(bytes.Length);
+        if (ImageLimits.TryReadPngDimensions(bytes, out var pngWidth, out var pngHeight))
+            ImageLimits.EnsureValidDimensions(pngWidth, pngHeight);
+        using var stream = new MemoryStream(bytes, writable: false);
+        var probe = BitmapDecoder.Create(
+            stream,
+            BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,
+            BitmapCacheOption.None);
+        if (probe.Frames.Count == 0) throw new InvalidDataException("不是图片");
+        var meta = probe.Frames[0];
+        ImageLimits.EnsureValidDimensions(meta.PixelWidth, meta.PixelHeight);
+    }
+
     internal static BitmapSource Decode(byte[] bytes)
     {
+        ImageLimits.EnsureValidByteCount(bytes.Length);
+        if (ImageLimits.TryReadPngDimensions(bytes, out var pngWidth, out var pngHeight))
+            ImageLimits.EnsureValidDimensions(pngWidth, pngHeight);
         using var stream = new MemoryStream(bytes, writable: false);
+        var probe = BitmapDecoder.Create(
+            stream,
+            BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,
+            BitmapCacheOption.None);
+        if (probe.Frames.Count == 0) throw new InvalidDataException("不是图片");
+        var meta = probe.Frames[0];
+        ImageLimits.EnsureValidDimensions(meta.PixelWidth, meta.PixelHeight);
+
+        stream.Position = 0;
         var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad);
         if (decoder.Frames.Count == 0) throw new InvalidDataException("不是图片");
-        return decoder.Frames[0];
+        var frame = decoder.Frames[0];
+        ImageLimits.EnsureValidDimensions(frame.PixelWidth, frame.PixelHeight);
+        return frame;
     }
 
     private static BitmapSource Normalize(BitmapSource source) => source.Format == PixelFormats.Bgra32
@@ -601,7 +641,9 @@ internal static class Library
 
     internal static string PixelDigest(BitmapSource source)
     {
+        ImageLimits.EnsureValidDimensions(source.PixelWidth, source.PixelHeight);
         var normalized = Normalize(source);
+        ImageLimits.EnsureValidDimensions(normalized.PixelWidth, normalized.PixelHeight);
         var stride = checked(normalized.PixelWidth * 4);
         var pixels = new byte[checked(stride * normalized.PixelHeight)];
         normalized.CopyPixels(pixels, stride, 0);
@@ -613,10 +655,12 @@ internal static class Library
 
     internal static byte[] EncodePng(BitmapSource source)
     {
+        ImageLimits.EnsureValidDimensions(source.PixelWidth, source.PixelHeight);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(Normalize(source)));
         using var output = new MemoryStream();
         encoder.Save(output);
+        ImageLimits.EnsureValidByteCount(output.Length);
         return output.ToArray();
     }
 
