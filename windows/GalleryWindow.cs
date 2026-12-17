@@ -8,7 +8,6 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
@@ -25,6 +24,9 @@ internal sealed class GalleryWindow : Window
     private readonly Border _filterHi;
     private readonly TranslateTransform _filterHiT = new();
     private readonly TextBlock _foot;
+    private readonly TextBlock _settingsLink;
+    private readonly DockPanel _side;
+    private readonly Border _rule;
     private readonly ScrollViewer _scroll;
     private readonly Canvas _canvas;
     private readonly Grid _right;
@@ -61,17 +63,14 @@ internal sealed class GalleryWindow : Window
         Height = AppSettings.Current.GalleryHeight > 200 ? AppSettings.Current.GalleryHeight : 680;
         MinWidth = 720;
         MinHeight = 480;
-        Background = ThemeStore.Brush(ThemeStore.Current.GalleryBg);
         FontFamily = new FontFamily("Microsoft YaHei UI");
         FontSize = 13;
-        Foreground = Theme.InkBrush;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         if (!double.IsNaN(AppSettings.Current.GalleryLeft)) Left = AppSettings.Current.GalleryLeft;
         if (!double.IsNaN(AppSettings.Current.GalleryTop)) Top = AppSettings.Current.GalleryTop;
 
         _filterHi = new Border
         {
-            Background = Theme.MenuHoverBrush,
             CornerRadius = new CornerRadius(8),
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Top,
@@ -95,22 +94,20 @@ internal sealed class GalleryWindow : Window
 
         _foot = new TextBlock
         {
-            Foreground = Theme.MuteBrush,
             FontSize = 11,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(16, 0, 16, 4),
         };
-        var settingsLink = new TextBlock
+        _settingsLink = new TextBlock
         {
             Text = "设置…",
-            Foreground = Theme.RedBrush,
             FontSize = 12,
             Margin = new Thickness(16, 0, 16, 16),
             Cursor = Cursors.Hand,
         };
-        settingsLink.MouseLeftButtonUp += (_, _) => SettingsWindow.ShowPage(SettingsPage.Library);
+        _settingsLink.MouseLeftButtonUp += (_, _) => SettingsWindow.ShowPage(SettingsPage.Library);
 
-        var side = new DockPanel { Width = 180, Background = ThemeStore.Brush(ThemeStore.Current.GalleryBg) };
+        _side = new DockPanel { Width = 180 };
         var title = new TextBlock
         {
             Text = "图库",
@@ -119,12 +116,12 @@ internal sealed class GalleryWindow : Window
             Margin = new Thickness(16, 16, 16, 8),
         };
         DockPanel.SetDock(title, Dock.Top);
-        DockPanel.SetDock(settingsLink, Dock.Bottom);
+        DockPanel.SetDock(_settingsLink, Dock.Bottom);
         DockPanel.SetDock(_foot, Dock.Bottom);
-        side.Children.Add(title);
-        side.Children.Add(settingsLink);
-        side.Children.Add(_foot);
-        side.Children.Add(_filterHost);
+        _side.Children.Add(title);
+        _side.Children.Add(_settingsLink);
+        _side.Children.Add(_foot);
+        _side.Children.Add(_filterHost);
 
         _thumbs = new GalleryThumbLoader<BitmapSource>(DecodeThumb);
         _viewToken = _thumbs.CurrentToken;
@@ -139,7 +136,6 @@ internal sealed class GalleryWindow : Window
         {
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Foreground = Theme.MuteBrush,
             FontSize = 14,
             TextWrapping = TextWrapping.Wrap,
             TextAlignment = TextAlignment.Center,
@@ -153,8 +149,11 @@ internal sealed class GalleryWindow : Window
             Padding = new Thickness(0),
             Background = Brushes.Transparent,
         };
-        _scroll.ScrollChanged += (_, _) => SyncViewport();
-        _scroll.SizeChanged += (_, _) => OnViewportSizeChanged();
+        _scroll.ScrollChanged += (_, e) =>
+        {
+            if (e.ViewportWidthChange != 0) OnViewportSizeChanged();
+            else SyncViewport();
+        };
         _right = new Grid();
         _right.Children.Add(_scroll);
         _right.Children.Add(_empty);
@@ -163,26 +162,31 @@ internal sealed class GalleryWindow : Window
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(180) });
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1) });
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        var rule = new Border { Background = new SolidColorBrush(Color.FromRgb(0xE3, 0xDA, 0xC8)) };
-        Grid.SetColumn(rule, 1);
+        _rule = new Border();
+        Grid.SetColumn(_rule, 1);
         Grid.SetColumn(_right, 2);
-        root.Children.Add(side);
-        root.Children.Add(rule);
+        root.Children.Add(_side);
+        root.Children.Add(_rule);
         root.Children.Add(_right);
         Content = root;
+
+        ApplyTheme();
 
         PreviewKeyDown += OnKey;
         Closing += (_, _) => { if (_screens != null) PersistBounds(); };
         Closed += (_, _) =>
         {
+            _ready = false;
             _closed = true;
             Library.Changed -= OnLibraryChanged;
+            ThemeStore.Changed -= OnThemeChanged;
             _thumbs.Dispose();
             ClearRealized();
             if (ReferenceEquals(_open, this)) _open = null;
             Memory.ReleaseSoon();
         };
         Library.Changed += OnLibraryChanged;
+        ThemeStore.Changed += OnThemeChanged;
         _ready = true;
         RebuildImmediate();
         SlideHighlight(snap: true);
@@ -227,9 +231,10 @@ internal sealed class GalleryWindow : Window
     {
         if (id == "fav") { _favoritesOnly = true; _filter = null; }
         else { _favoritesOnly = false; _filter = source; }
-        SlideHighlight(snap: false);
         var fadeSeq = ++_filterFadeSeq;
+        // 淡出期间暂停旧视图的增量更新和解码，重建时再取得新令牌。
         _thumbs.CancelAll();
+        SlideHighlight(snap: false);
         void Apply()
         {
             if (_closed || _filterFadeSeq != fadeSeq) return;
@@ -244,12 +249,39 @@ internal sealed class GalleryWindow : Window
         Motion.Fade(_right, 0, 100, Apply);
     }
 
-    private void OnLibraryChanged()
+    private void ApplyTheme()
     {
-        if (!_ready || _closed) return;
+        var g = ThemeStore.Current.Gallery;
+        var bg = ThemeStore.Brush(g.Bg);
+        var muted = ThemeStore.Brush(g.Muted);
+        Background = bg;
+        Foreground = ThemeStore.Brush(g.Fg);
+        _side.Background = bg;
+        _settingsLink.Foreground = ThemeStore.Brush(g.Link);
+        _foot.Foreground = muted;
+        _empty.Foreground = muted;
+        _filterHi.Background = ThemeStore.Brush(g.SelectedBg);
+        _rule.Background = ThemeStore.Brush(g.Rule);
+        foreach (var row in _filterRows.Values) row.ApplyTheme(g);
+        foreach (var card in _cards.Values) card.ApplyTheme();
+    }
+
+    private void OnThemeChanged()
+    {
+        if (!_ready || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
         Dispatcher.BeginInvoke(() =>
         {
-            if (_closed) return;
+            if (!_ready) return;
+            ApplyTheme();
+        });
+    }
+
+    private void OnLibraryChanged()
+    {
+        if (!_ready || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_ready || _viewToken.IsCancellationRequested) return;
             var offset = _scroll.VerticalOffset;
             Incremental();
             _scroll.ScrollToVerticalOffset(offset);
@@ -296,7 +328,6 @@ internal sealed class GalleryWindow : Window
         _selected.RemoveWhere(p => !_itemByPath.ContainsKey(p));
         if (_anchor != null && !_itemByPath.ContainsKey(_anchor)) _anchor = null;
 
-        _scroll.ScrollToTop();
         SyncViewport(scrollOffsetOverride: 0);
         PaintSelection();
         SlideHighlight(snap: true);
@@ -367,7 +398,7 @@ internal sealed class GalleryWindow : Window
 
     private void OnViewportSizeChanged()
     {
-        if (_closed || _busyLeave) return;
+        if (_closed || _busyLeave || _syncingViewport || _viewToken.IsCancellationRequested) return;
         if (_groupSpecs.Count == 0)
         {
             SyncViewport();
@@ -388,9 +419,6 @@ internal sealed class GalleryWindow : Window
                 anchorIndex,
                 availableWidth,
                 cardSlotHeight: _cardSlotHeight);
-            _lastAvailableWidth = availableWidth;
-            _lastColumns = newColumns;
-            _scroll.ScrollToVerticalOffset(newTop);
             SyncViewport(scrollOffsetOverride: newTop);
             return;
         }
@@ -400,7 +428,7 @@ internal sealed class GalleryWindow : Window
 
     private void SyncViewport(HashSet<string>? animateNew = null, double? scrollOffsetOverride = null)
     {
-        if (_closed || _busyLeave || _syncingViewport) return;
+        if (_closed || _busyLeave || _syncingViewport || _viewToken.IsCancellationRequested) return;
         _syncingViewport = true;
         try
         {
@@ -418,6 +446,12 @@ internal sealed class GalleryWindow : Window
             _lastAvailableWidth = availableWidth;
             _lastColumns = plan.Columns;
             _canvas.Height = plan.TotalHeight;
+            if (scrollOffsetOverride is double target)
+            {
+                // 缩窄后锚点可能超过原滚动范围，先让滚动容器取得新高度。
+                if (target > _scroll.ScrollableHeight) _scroll.UpdateLayout();
+                _scroll.ScrollToVerticalOffset(target);
+            }
 
             var wantedDays = new HashSet<DateTime>();
             for (var i = 0; i < plan.VisibleGroups.Count; i++)
@@ -548,6 +582,7 @@ internal sealed class GalleryWindow : Window
                 _cards.Remove(old);
                 _cards[hit.Path] = card;
                 card.Bind(hit);
+                if (!card.HasThumb) QueueThumb(card, hit);
             }
             if (_selected.Remove(old)) _selected.Add(hit.Path);
             if (string.Equals(_anchor, old, StringComparison.OrdinalIgnoreCase)) _anchor = hit.Path;
@@ -566,6 +601,7 @@ internal sealed class GalleryWindow : Window
         {
             var snap = Snapshot();
             _busyLeave = true;
+            var generation = _thumbs.Generation;
             var pending = leavingRealized.Count;
             foreach (var path in leavingRealized)
             {
@@ -576,6 +612,7 @@ internal sealed class GalleryWindow : Window
                 }
                 card.PlayLeave(() =>
                 {
+                    if (!_ready || generation != _thumbs.Generation) return;
                     DetachCard(path);
                     pending--;
                     if (pending > 0) return;
@@ -892,7 +929,7 @@ internal sealed class GalleryWindow : Window
         {
             if (t.IsCanceled || t.IsFaulted || token.IsCancellationRequested) return;
             var bmp = t.Result;
-            if (bmp == null) return;
+            if (bmp == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
             dispatcher.BeginInvoke(() =>
             {
                 if (_closed || token.IsCancellationRequested || _thumbs.Generation != generation) return;
@@ -973,7 +1010,6 @@ internal sealed class GalleryWindow : Window
             Margin = new Thickness(8, 1, 8, 1);
             _hover = new Border
             {
-                Background = Motion.WashBrush,
                 CornerRadius = new CornerRadius(8),
                 Opacity = 0,
                 IsHitTestVisible = false,
@@ -982,7 +1018,7 @@ internal sealed class GalleryWindow : Window
             grid.ColumnDefinitions.Add(new ColumnDefinition());
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
-            _count = new TextBlock { Foreground = Theme.MuteBrush, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+            _count = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
             Grid.SetColumn(_count, 1);
             grid.Children.Add(_count);
             var content = new Border
@@ -993,21 +1029,30 @@ internal sealed class GalleryWindow : Window
             };
             Children.Add(_hover);
             Children.Add(content);
+            ApplyTheme(ThemeStore.Current.Gallery);
             MouseEnter += (_, _) => Motion.Fade(_hover, 1, 120);
             MouseLeave += (_, _) => Motion.Fade(_hover, 0, 120);
             MouseLeftButtonUp += (_, _) => click();
         }
 
         public void SetCount(int n) => _count.Text = n.ToString();
+
+        public void ApplyTheme(GalleryLook gallery)
+        {
+            _hover.Background = ThemeStore.Brush(gallery.HoverBg);
+            _count.Foreground = ThemeStore.Brush(gallery.Muted);
+        }
     }
 }
 
 internal sealed class GalleryCard : Border
 {
     public LibraryItem Item { get; private set; }
+    public bool HasThumb => _image.Source != null;
     public event Action<GalleryCard>? StarClicked;
 
     private readonly Image _image;
+    private readonly Border _paper;
     private readonly Border _place;
     private readonly Border _stroke;
     private readonly Border _starHit;
@@ -1035,7 +1080,7 @@ internal sealed class GalleryCard : Border
         ClipToBounds = false;
         RenderTransformOrigin = new Point(0.5, 0.5);
         RenderTransform = new TransformGroup { Children = { _scale, _hoverT, _flipT } };
-        // 白卡底画在内层，外层先垫预渲染投影（见 SoftShadow）；卡高要排版后才知道，先延迟创建，尺寸到位后再画一次
+        // 等卡片完成布局后再按实际尺寸绘制投影。
         _shadow = new SoftShadow(depth: 6, opacity: 0.18);
         SizeChanged += (_, e) => _shadow.Resize(e.NewSize.Width, e.NewSize.Height, 10, 14);
 
@@ -1049,14 +1094,12 @@ internal sealed class GalleryCard : Border
         _place = new Border
         {
             Height = 120,
-            Background = Theme.PlaceBrush,
             CornerRadius = new CornerRadius(6),
             Child = _image,
         };
         _time = new TextBlock
         {
             Text = item.Taken.ToString("HH:mm", CultureInfo.InvariantCulture),
-            Foreground = Theme.MuteBrush,
             FontSize = 11,
             Margin = new Thickness(0, 6, 0, 0),
         };
@@ -1087,7 +1130,6 @@ internal sealed class GalleryCard : Border
             Width = 26,
             Height = 26,
             CornerRadius = new CornerRadius(13),
-            Background = Motion.StarDisk,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             Opacity = 0,
@@ -1115,17 +1157,28 @@ internal sealed class GalleryCard : Border
         root.Children.Add(body);
         root.Children.Add(_stroke);
         root.Children.Add(_starHit);
-        var card = new Border
+        _paper = new Border
         {
             CornerRadius = new CornerRadius(10),
-            Background = Theme.CardBrush,
             Child = root,
         };
-        Child = new Grid { Children = { _shadow, card } };
+        Child = new Grid { Children = { _shadow, _paper } };
 
         MouseEnter += (_, _) => SetHover(true);
         MouseLeave += (_, _) => SetHover(false);
+        ApplyTheme();
         ApplyStar(animate: false);
+    }
+
+    public void ApplyTheme()
+    {
+        var g = ThemeStore.Current.Gallery;
+        _paper.Background = ThemeStore.Brush(g.CardBg);
+        if (_image.Source is null) _place.Background = ThemeStore.Brush(g.CardPlaceBg);
+        _time.Foreground = ThemeStore.Brush(g.CardMuted);
+        _starDisk.Background = g.CardBg == new Argb(255, 255, 255, 255)
+            ? Motion.StarDisk : _paper.Background;
+        if (!_fav) _star.Stroke = _time.Foreground;
     }
 
     public void Bind(LibraryItem item)
@@ -1243,7 +1296,7 @@ internal sealed class GalleryCard : Border
         void Rest()
         {
             _star.Fill = Brushes.Transparent;
-            _star.Stroke = Theme.MuteBrush;
+            _star.Stroke = _time.Foreground;
             _star.StrokeThickness = 1.4;
             Motion.Clear(_starScale, ScaleTransform.ScaleXProperty, 1);
             Motion.Clear(_starScale, ScaleTransform.ScaleYProperty, 1);
