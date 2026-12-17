@@ -15,6 +15,47 @@ public sealed class LibraryHashIndexTests : IDisposable
     public void Dispose() => Directory.Delete(_sandbox, recursive: true);
 
     [Fact]
+    public void ReplacementDuringMoveDoesNotReuseOldHashWithNewStamp()
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        var fav = Directory.CreateDirectory(Path.Combine(root, LibraryPaths.FavoritesName)).FullName;
+        var old = WriteOwnedPng(month, "截图_20261201_000001.png", "old");
+        var dest = Path.Combine(fav, Path.GetFileName(old));
+        var index = new LibraryHashIndex();
+        Assert.True(index.EnsureScan(root));
+        File.Move(old, dest);
+        File.AppendAllText(dest, "-replacement");
+        var queued = new List<string>();
+        index.RelocateOrQueue(old, dest, queued.Add);
+        Assert.Equal(dest, Assert.Single(queued));
+        Assert.True(index.ReconcilePaths(root, queued));
+        Assert.True(index.TryGetPath(Sha256("old-replacement"), out var mapped));
+        Assert.Equal(dest, mapped);
+    }
+
+    [Fact]
+    public void FavoriteBeforeInitialIndexCommitQueuesDestinationEvenWithoutWatcher()
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        var fav = Directory.CreateDirectory(Path.Combine(root, LibraryPaths.FavoritesName)).FullName;
+        var old = WriteOwnedPng(month, "截图_20261201_000001.png", "data");
+        var dest = Path.Combine(fav, Path.GetFileName(old));
+        var queued = new List<string>();
+        var index = new LibraryHashIndex();
+        var guard = new LibraryWatchGuard();
+        guard.Move(old, dest, () => File.Move(old, dest));
+        index.RelocateOrQueue(old, dest, queued.Add);
+        Assert.Equal((null, null), guard.FilterRenamedEvent(old, dest, root));
+        Assert.Equal(dest, Assert.Single(queued));
+        Assert.True(index.ReconcilePaths(root, queued));
+        Assert.False(index.TryGetEntry(old, out _));
+        Assert.True(index.TryGetPath(Sha256("data"), out var mapped));
+        Assert.Equal(dest, mapped);
+    }
+
+    [Fact]
     public void SelfWritesAreNoOpsDuringWatcherReconciliation()
     {
         var root = CreateLibraryRoot();
@@ -48,7 +89,7 @@ public sealed class LibraryHashIndexTests : IDisposable
         hashes = 0;
         var moved = Path.Combine(fav, Path.GetFileName(imported));
         File.Move(imported, moved);
-        index.Relocate(imported, moved);
+        Assert.True(index.Relocate(imported, moved));
 
         Assert.True(index.ReconcilePaths(root, new[] { imported, moved }));
         Assert.Equal(0, hashes);
