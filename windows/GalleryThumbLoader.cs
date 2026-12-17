@@ -100,15 +100,42 @@ internal sealed class LruCache<TKey, TValue> where TKey : notnull
 /// 不依赖 WPF，可直接链接到 Xitu.Tests 跨平台单测。
 internal sealed class GalleryThumbLoader<TImage> : IDisposable where TImage : class
 {
+    private sealed class InFlightLoad
+    {
+        public CancellationTokenSource Cts { get; } = new();
+        public Task<TImage?> Task { get; set; } = null!;
+        // The decode owns one reference. Pin under _inFlightLock before
+        // canceling outside the lock, since callbacks may complete the decode.
+        private int _owners = 1;
+
+        public void PinCancellation() => Interlocked.Increment(ref _owners);
+
+        public void CancelAndRelease()
+        {
+            try { Cts.Cancel(); }
+            finally { Release(); }
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _owners) == 0) Cts.Dispose();
+        }
+
+        public int Waiters;
+        public bool Completed;
+    }
+
     private readonly Func<string, CancellationToken, TImage?> _decode;
     private readonly SemaphoreSlim _gate;
     private readonly LruCache<ThumbCacheKey, TImage> _cache;
     private readonly object _genLock = new();
+    private readonly object _inFlightLock = new();
+    private readonly Dictionary<ThumbCacheKey, InFlightLoad> _inFlight = new();
     private CancellationTokenSource _generationCts = new();
     private int _generation;
     private int _activeDecodes;
     private int _peakConcurrentDecodes;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public GalleryThumbLoader(
         Func<string, CancellationToken, TImage?> decode,
@@ -196,7 +223,118 @@ internal sealed class GalleryThumbLoader<TImage> : IDisposable where TImage : cl
         if (_cache.TryGet(key, out var cached))
             return Task.FromResult<TImage?>(cached);
 
-        return Task.Run(() => DecodeWithGateAsync(key, token), CancellationToken.None);
+        InFlightLoad entry;
+        lock (_inFlightLock)
+        {
+            if (_disposed || token.IsCancellationRequested)
+                return Task.FromResult<TImage?>(null);
+
+            if (_cache.TryGet(key, out cached))
+                return Task.FromResult<TImage?>(cached);
+
+            if (_inFlight.TryGetValue(key, out var existing) && existing.Waiters > 0 && !existing.Completed)
+            {
+                entry = existing;
+                entry.Waiters++;
+            }
+            else
+            {
+                entry = new InFlightLoad { Waiters = 1 };
+                _inFlight[key] = entry;
+                entry.Task = Task.Run(() => DecodeInFlightAsync(key, entry), CancellationToken.None);
+            }
+        }
+
+        return AwaitInFlightAsync(key, entry, token);
+    }
+
+    private async Task<TImage?> AwaitInFlightAsync(ThumbCacheKey key, InFlightLoad entry, CancellationToken token)
+    {
+        if (!token.CanBeCanceled)
+        {
+            try
+            {
+                var result = await entry.Task.ConfigureAwait(false);
+                return _disposed ? null : result;
+            }
+            finally
+            {
+                ReleaseWaiter(key, entry, allowCancel: false);
+            }
+        }
+
+        var cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiterReleased = 0;
+        CancellationTokenRegistration registration = default;
+        try
+        {
+            try
+            {
+                registration = token.Register(() =>
+                {
+                    if (Interlocked.Exchange(ref waiterReleased, 1) == 0)
+                        ReleaseWaiter(key, entry, allowCancel: true);
+                    cancelTcs.TrySetResult(true);
+                });
+            }
+            catch (ObjectDisposedException)
+            {
+                if (Interlocked.Exchange(ref waiterReleased, 1) == 0)
+                    ReleaseWaiter(key, entry, allowCancel: true);
+                return null;
+            }
+
+            var completed = await Task.WhenAny(entry.Task, cancelTcs.Task).ConfigureAwait(false);
+            if (ReferenceEquals(completed, cancelTcs.Task) || _disposed || token.IsCancellationRequested)
+                return null;
+
+            return await entry.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            registration.Dispose();
+            if (Interlocked.Exchange(ref waiterReleased, 1) == 0)
+                ReleaseWaiter(key, entry, allowCancel: false);
+        }
+    }
+
+    private void ReleaseWaiter(ThumbCacheKey key, InFlightLoad entry, bool allowCancel)
+    {
+        var shouldCancel = false;
+        lock (_inFlightLock)
+        {
+            if (entry.Waiters > 0)
+                entry.Waiters--;
+
+            if (allowCancel && entry.Waiters == 0 && !entry.Completed)
+            {
+                if (_inFlight.TryGetValue(key, out var current) && ReferenceEquals(current, entry))
+                    _inFlight.Remove(key);
+                entry.PinCancellation();
+                shouldCancel = true;
+            }
+        }
+
+        if (shouldCancel)
+            entry.CancelAndRelease();
+    }
+
+    private async Task<TImage?> DecodeInFlightAsync(ThumbCacheKey key, InFlightLoad entry)
+    {
+        try
+        {
+            return await DecodeWithGateAsync(key, entry.Cts.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_inFlightLock)
+            {
+                entry.Completed = true;
+                if (_inFlight.TryGetValue(key, out var current) && ReferenceEquals(current, entry))
+                    _inFlight.Remove(key);
+            }
+            entry.Release();
+        }
     }
 
     private async Task<TImage?> DecodeWithGateAsync(ThumbCacheKey key, CancellationToken token)
@@ -271,6 +409,17 @@ internal sealed class GalleryThumbLoader<TImage> : IDisposable where TImage : cl
             old = _generationCts;
             Interlocked.Increment(ref _generation);
         }
+
+        List<InFlightLoad> activeLoads;
+        lock (_inFlightLock)
+        {
+            activeLoads = new List<InFlightLoad>(_inFlight.Values);
+            foreach (var entry in activeLoads) entry.PinCancellation();
+            _inFlight.Clear();
+        }
+        foreach (var entry in activeLoads)
+            entry.CancelAndRelease();
+
         CancelAndDispose(old);
         _cache.Clear();
         _gate.Dispose();

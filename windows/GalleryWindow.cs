@@ -42,6 +42,8 @@ internal sealed class GalleryWindow : Window
     private readonly Dictionary<string, LibraryItem> _itemByPath = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<GalleryGroupSpec> _groupSpecs = new();
     private readonly GalleryThumbLoader<BitmapSource> _thumbs;
+    private readonly object _cardThumbTokenLock = new();
+    private readonly Dictionary<GalleryCard, CancellationTokenSource> _cardThumbTokens = new();
     private CancellationToken _viewToken;
     private LibrarySource? _filter;
     private string? _anchor;
@@ -338,6 +340,7 @@ internal sealed class GalleryWindow : Window
 
     private void ClearRealized()
     {
+        CancelAllCardThumbs();
         foreach (var card in _cards.Values)
             card.ClearThumb();
         _canvas.Children.Clear();
@@ -494,6 +497,7 @@ internal sealed class GalleryWindow : Window
             {
                 if (wantedPaths.Contains(path)) continue;
                 var card = _cards[path];
+                CancelCardThumb(card);
                 card.ClearThumb();
                 _canvas.Children.Remove(card);
                 _cards.Remove(path);
@@ -584,6 +588,7 @@ internal sealed class GalleryWindow : Window
             if (hit == null) continue;
             if (_cards.TryGetValue(old, out var card))
             {
+                CancelCardThumb(card);
                 _cards.Remove(old);
                 _cards[hit.Path] = card;
                 card.Bind(hit);
@@ -652,6 +657,7 @@ internal sealed class GalleryWindow : Window
     private void DetachCard(string path)
     {
         if (!_cards.TryGetValue(path, out var card)) return;
+        CancelCardThumb(card);
         card.ClearThumb();
         _canvas.Children.Remove(card);
         _cards.Remove(path);
@@ -925,26 +931,112 @@ internal sealed class GalleryWindow : Window
         var version = item.LastWriteUtcTicks;
         if (_thumbs.TryGetCached(path, version, out var cached) && cached != null)
         {
+            CancelCardThumb(card);
             card.SetThumb(cached, instant: true);
             return;
         }
 
-        var token = _viewToken;
+        var viewToken = _viewToken;
+        if (viewToken.IsCancellationRequested) return;
+
+        CancellationTokenSource cts;
+        try
+        {
+            cts = CancellationTokenSource.CreateLinkedTokenSource(viewToken);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        CancellationTokenSource? previous;
+        lock (_cardThumbTokenLock)
+        {
+            _cardThumbTokens.TryGetValue(card, out previous);
+            _cardThumbTokens[card] = cts;
+        }
+        CancelAndDispose(previous);
+
+        CancellationToken token;
+        try
+        {
+            token = cts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            ReleaseCardThumb(card, cts);
+            return;
+        }
+
         var generation = _thumbs.Generation;
         var dispatcher = Dispatcher;
-        _ = _thumbs.LoadAsync(path, version, token).ContinueWith(t =>
+        _ = ApplyThumbAsync();
+
+        async Task ApplyThumbAsync()
         {
-            if (t.IsCanceled || t.IsFaulted || token.IsCancellationRequested) return;
-            var bmp = t.Result;
-            if (bmp == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
-            dispatcher.BeginInvoke(() =>
+            try
             {
-                if (_closed || token.IsCancellationRequested || _thumbs.Generation != generation) return;
-                if (!_cards.TryGetValue(path, out var current) || !ReferenceEquals(current, card)) return;
-                if (!string.Equals(card.Item.Path, path, StringComparison.OrdinalIgnoreCase)) return;
-                card.SetThumb(bmp);
-            });
-        }, TaskScheduler.Default);
+                var bmp = await _thumbs.LoadAsync(path, version, token).ConfigureAwait(false);
+                if (bmp == null || token.IsCancellationRequested || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
+                await dispatcher.InvokeAsync(() =>
+                {
+                    if (_closed || token.IsCancellationRequested || _thumbs.Generation != generation) return;
+                    if (!_cards.TryGetValue(path, out var current) || !ReferenceEquals(current, card)) return;
+                    if (!string.Equals(card.Item.Path, path, StringComparison.OrdinalIgnoreCase)) return;
+                    if (card.Item.LastWriteUtcTicks != version) return;
+                    card.SetThumb(bmp);
+                }).Task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Log.Info($"缩略图加载失败：{ex.Message}");
+            }
+            finally
+            {
+                ReleaseCardThumb(card, cts);
+            }
+        }
+    }
+
+    private void CancelCardThumb(GalleryCard card)
+    {
+        CancellationTokenSource? cts;
+        lock (_cardThumbTokenLock)
+        {
+            if (!_cardThumbTokens.Remove(card, out cts)) return;
+        }
+        CancelAndDispose(cts);
+    }
+
+    private void ReleaseCardThumb(GalleryCard card, CancellationTokenSource cts)
+    {
+        lock (_cardThumbTokenLock)
+        {
+            if (!_cardThumbTokens.TryGetValue(card, out var current) || !ReferenceEquals(current, cts)) return;
+            _cardThumbTokens.Remove(card);
+        }
+        try { cts.Dispose(); } catch (ObjectDisposedException) { }
+    }
+
+    private void CancelAllCardThumbs()
+    {
+        List<CancellationTokenSource> toCancel;
+        lock (_cardThumbTokenLock)
+        {
+            if (_cardThumbTokens.Count == 0) return;
+            toCancel = new List<CancellationTokenSource>(_cardThumbTokens.Values);
+            _cardThumbTokens.Clear();
+        }
+        foreach (var cts in toCancel)
+            CancelAndDispose(cts);
+    }
+
+    private static void CancelAndDispose(CancellationTokenSource? cts)
+    {
+        if (cts == null) return;
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        try { cts.Dispose(); } catch (ObjectDisposedException) { }
     }
 
     private static BitmapSource? DecodeThumb(string path, CancellationToken token)
