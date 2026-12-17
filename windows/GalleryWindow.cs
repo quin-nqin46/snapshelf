@@ -8,7 +8,6 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
@@ -29,20 +28,31 @@ internal sealed class GalleryWindow : Window
     private readonly DockPanel _side;
     private readonly Border _rule;
     private readonly ScrollViewer _scroll;
-    private readonly StackPanel _stack;
+    private readonly Canvas _canvas;
     private readonly Grid _right;
     private readonly TextBlock _empty;
     private readonly Dictionary<string, FilterRow> _filterRows = new();
     private readonly Dictionary<string, GalleryCard> _cards = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<DateTime, WrapPanel> _groups = new();
     private readonly Dictionary<DateTime, TextBlock> _headers = new();
     private readonly HashSet<string> _selected = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _order = new();
+    private readonly List<LibraryItem> _items = new();
+    private readonly Dictionary<string, LibraryItem> _itemByPath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<GalleryGroupSpec> _groupSpecs = new();
+    private readonly GalleryThumbLoader<BitmapSource> _thumbs;
+    private CancellationToken _viewToken;
     private LibrarySource? _filter;
     private string? _anchor;
+    private double _cardSlotHeight = GalleryViewportPlanner.DefaultCardSlotHeight;
+    private double _lastAvailableWidth;
+    private int _lastColumns;
+    private int _filterFadeSeq;
     private bool _ready;
     private bool _favoritesOnly;
     private bool _busyLeave;
+    private bool _pendingIncremental;
+    private bool _syncingViewport;
+    private bool _closed;
 
     private GalleryWindow(Line line, ScreenHost? screens)
     {
@@ -113,7 +123,15 @@ internal sealed class GalleryWindow : Window
         _side.Children.Add(_foot);
         _side.Children.Add(_filterHost);
 
-        _stack = new StackPanel { Margin = new Thickness(8, 12, 16, 24) };
+        _thumbs = new GalleryThumbLoader<BitmapSource>(DecodeThumb);
+        _viewToken = _thumbs.CurrentToken;
+
+        _canvas = new Canvas
+        {
+            Margin = new Thickness(8, 12, 16, 24),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Top,
+        };
         _empty = new TextBlock
         {
             HorizontalAlignment = HorizontalAlignment.Center,
@@ -125,11 +143,16 @@ internal sealed class GalleryWindow : Window
         };
         _scroll = new ScrollViewer
         {
-            Content = _stack,
+            Content = _canvas,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             Padding = new Thickness(0),
             Background = Brushes.Transparent,
+        };
+        _scroll.ScrollChanged += (_, e) =>
+        {
+            if (e.ViewportWidthChange != 0) OnViewportSizeChanged();
+            else SyncViewport();
         };
         _right = new Grid();
         _right.Children.Add(_scroll);
@@ -154,8 +177,11 @@ internal sealed class GalleryWindow : Window
         Closed += (_, _) =>
         {
             _ready = false;
+            _closed = true;
             Library.Changed -= OnLibraryChanged;
             ThemeStore.Changed -= OnThemeChanged;
+            _thumbs.Dispose();
+            ClearRealized();
             if (ReferenceEquals(_open, this)) _open = null;
             Memory.ReleaseSoon();
         };
@@ -205,9 +231,13 @@ internal sealed class GalleryWindow : Window
     {
         if (id == "fav") { _favoritesOnly = true; _filter = null; }
         else { _favoritesOnly = false; _filter = source; }
+        var fadeSeq = ++_filterFadeSeq;
+        // 淡出期间暂停旧视图的增量更新和解码，重建时再取得新令牌。
+        _thumbs.CancelAll();
         SlideHighlight(snap: false);
         void Apply()
         {
+            if (_closed || _filterFadeSeq != fadeSeq) return;
             RebuildImmediate();
             Motion.Fade(_right, 1, 150);
         }
@@ -238,7 +268,7 @@ internal sealed class GalleryWindow : Window
 
     private void OnThemeChanged()
     {
-        if (!_ready) return;
+        if (!_ready || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
         Dispatcher.BeginInvoke(() =>
         {
             if (!_ready) return;
@@ -248,9 +278,10 @@ internal sealed class GalleryWindow : Window
 
     private void OnLibraryChanged()
     {
-        if (!_ready) return;
+        if (!_ready || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
         Dispatcher.BeginInvoke(() =>
         {
+            if (!_ready || _viewToken.IsCancellationRequested) return;
             var offset = _scroll.VerticalOffset;
             Incremental();
             _scroll.ScrollToVerticalOffset(offset);
@@ -283,62 +314,227 @@ internal sealed class GalleryWindow : Window
 
     private void RebuildImmediate()
     {
+        if (_closed) return;
+        _viewToken = _thumbs.NextGeneration();
+        _busyLeave = false;
+        _pendingIncremental = false;
         RefreshCounts();
         var list = CurrentList();
         _empty.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         _scroll.Visibility = list.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
 
-        _stack.Children.Clear();
-        _cards.Clear();
-        _order.Clear();
-        _groups.Clear();
-        _headers.Clear();
-        foreach (var group in list.GroupBy(i => i.Taken.Date))
-        {
-            var wrap = EnsureGroup(group.Key);
-            foreach (var item in group)
-            {
-                var card = MakeCard(item);
-                wrap.Children.Add(card);
-                _cards[item.Path] = card;
-                _order.Add(item.Path);
-                QueueThumb(card, item.Path);
-            }
-        }
-        _selected.RemoveWhere(p => !_cards.ContainsKey(p));
+        ClearRealized();
+        UpdateCatalog(list);
+        _selected.RemoveWhere(p => !_itemByPath.ContainsKey(p));
+        if (_anchor != null && !_itemByPath.ContainsKey(_anchor)) _anchor = null;
+
+        SyncViewport(scrollOffsetOverride: 0);
         PaintSelection();
         SlideHighlight(snap: true);
     }
 
-    private WrapPanel EnsureGroup(DateTime day)
+    private void ClearRealized()
     {
-        if (_groups.TryGetValue(day, out var wrap)) return wrap;
-        var header = new TextBlock
+        foreach (var card in _cards.Values)
+            card.ClearThumb();
+        _canvas.Children.Clear();
+        _cards.Clear();
+        _headers.Clear();
+    }
+
+    private void UpdateCatalog(List<LibraryItem> list)
+    {
+        _items.Clear();
+        _itemByPath.Clear();
+        _order.Clear();
+        _groupSpecs.Clear();
+
+        DateTime? currentDay = null;
+        var groupStart = 0;
+        var groupCount = 0;
+
+        for (var i = 0; i < list.Count; i++)
         {
-            Text = DateTitle(day),
-            FontSize = 14,
-            FontWeight = FontWeights.SemiBold,
-            Margin = new Thickness(8, 10, 8, 8),
-        };
-        wrap = new WrapPanel();
-        _headers[day] = header;
-        _groups[day] = wrap;
-        if (day == DateTime.Today)
-        {
-            _stack.Children.Insert(0, header);
-            _stack.Children.Insert(1, wrap);
+            var item = list[i];
+            if (_itemByPath.ContainsKey(item.Path)) continue;
+            var idx = _items.Count;
+            _items.Add(item);
+            _itemByPath[item.Path] = item;
+            _order.Add(item.Path);
+
+            var day = item.Taken.Date;
+            if (currentDay == null)
+            {
+                currentDay = day;
+                groupStart = idx;
+                groupCount = 1;
+            }
+            else if (day == currentDay.Value)
+            {
+                groupCount++;
+            }
+            else
+            {
+                _groupSpecs.Add(new GalleryGroupSpec(currentDay.Value, groupStart, groupCount));
+                currentDay = day;
+                groupStart = idx;
+                groupCount = 1;
+            }
         }
-        else
+
+        if (currentDay != null && groupCount > 0)
+            _groupSpecs.Add(new GalleryGroupSpec(currentDay.Value, groupStart, groupCount));
+    }
+
+    private double CurrentAvailableWidth()
+        => _scroll.ViewportWidth > 0
+            ? Math.Max(0, _scroll.ViewportWidth - 24)
+            : Math.Max(0, Width - 181 - 24);
+
+    private double CurrentViewportHeight()
+        => _scroll.ViewportHeight > 0
+            ? _scroll.ViewportHeight
+            : Math.Max(0, Height - 36);
+
+    private void OnViewportSizeChanged()
+    {
+        if (_closed || _busyLeave || _syncingViewport || _viewToken.IsCancellationRequested) return;
+        if (_groupSpecs.Count == 0)
         {
-            _stack.Children.Add(header);
-            _stack.Children.Add(wrap);
+            SyncViewport();
+            return;
         }
-        return wrap;
+
+        var availableWidth = CurrentAvailableWidth();
+        var newColumns = GalleryViewportPlanner.ComputeColumns(availableWidth);
+        if (_lastColumns > 0 && newColumns != _lastColumns && _scroll.VerticalOffset > 0 && _lastAvailableWidth > 0)
+        {
+            var anchorIndex = GalleryViewportPlanner.FindFirstVisibleItemIndex(
+                _groupSpecs,
+                _lastAvailableWidth,
+                _scroll.VerticalOffset,
+                cardSlotHeight: _cardSlotHeight);
+            var newTop = GalleryViewportPlanner.GetItemTop(
+                _groupSpecs,
+                anchorIndex,
+                availableWidth,
+                cardSlotHeight: _cardSlotHeight);
+            SyncViewport(scrollOffsetOverride: newTop);
+            return;
+        }
+
+        SyncViewport();
+    }
+
+    private void SyncViewport(HashSet<string>? animateNew = null, double? scrollOffsetOverride = null)
+    {
+        if (_closed || _busyLeave || _syncingViewport || _viewToken.IsCancellationRequested) return;
+        _syncingViewport = true;
+        try
+        {
+            var availableWidth = CurrentAvailableWidth();
+            var viewportHeight = CurrentViewportHeight();
+            var scrollOffset = scrollOffsetOverride ?? _scroll.VerticalOffset;
+            var plan = GalleryViewportPlanner.Plan(
+                _groupSpecs,
+                availableWidth,
+                scrollOffset,
+                viewportHeight,
+                GalleryViewportPlanner.DefaultCardSlotWidth,
+                _cardSlotHeight);
+
+            _lastAvailableWidth = availableWidth;
+            _lastColumns = plan.Columns;
+            _canvas.Height = plan.TotalHeight;
+            if (scrollOffsetOverride is double target)
+            {
+                // 缩窄后锚点可能超过原滚动范围，先让滚动容器取得新高度。
+                if (target > _scroll.ScrollableHeight) _scroll.UpdateLayout();
+                _scroll.ScrollToVerticalOffset(target);
+            }
+
+            var wantedDays = new HashSet<DateTime>();
+            for (var i = 0; i < plan.VisibleGroups.Count; i++)
+                wantedDays.Add(plan.VisibleGroups[i].Day);
+
+            foreach (var day in _headers.Keys.ToList())
+            {
+                if (wantedDays.Contains(day)) continue;
+                _canvas.Children.Remove(_headers[day]);
+                _headers.Remove(day);
+            }
+
+            for (var i = 0; i < plan.VisibleGroups.Count; i++)
+            {
+                var group = plan.VisibleGroups[i];
+                if (!_headers.TryGetValue(group.Day, out var header))
+                {
+                    header = new TextBlock
+                    {
+                        Text = DateTitle(group.Day),
+                        FontSize = 14,
+                        FontWeight = FontWeights.SemiBold,
+                    };
+                    _headers[group.Day] = header;
+                    _canvas.Children.Add(header);
+                }
+                Canvas.SetLeft(header, 8);
+                Canvas.SetTop(header, group.Top + 10);
+            }
+
+            var wantedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < plan.VisibleSlots.Count; i++)
+                wantedPaths.Add(_items[plan.VisibleSlots[i].ItemIndex].Path);
+
+            foreach (var path in _cards.Keys.ToList())
+            {
+                if (wantedPaths.Contains(path)) continue;
+                var card = _cards[path];
+                card.ClearThumb();
+                _canvas.Children.Remove(card);
+                _cards.Remove(path);
+            }
+
+            for (var i = 0; i < plan.VisibleSlots.Count; i++)
+            {
+                var slot = plan.VisibleSlots[i];
+                var item = _items[slot.ItemIndex];
+                if (_cards.TryGetValue(item.Path, out var existing))
+                {
+                    Canvas.SetLeft(existing, slot.Left);
+                    Canvas.SetTop(existing, slot.Top);
+                    continue;
+                }
+
+                var card = MakeCard(item);
+                Canvas.SetLeft(card, slot.Left);
+                Canvas.SetTop(card, slot.Top);
+                _canvas.Children.Add(card);
+                _cards[item.Path] = card;
+                QueueThumb(card, item);
+                if (animateNew != null && animateNew.Contains(item.Path))
+                    card.PlayEnter();
+            }
+        }
+        finally
+        {
+            _syncingViewport = false;
+        }
+    }
+
+    private void OnCardSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_closed || e.NewSize.Height <= 1) return;
+        var measuredSlotHeight = Math.Ceiling(e.NewSize.Height) + 16;
+        if (Math.Abs(measuredSlotHeight - _cardSlotHeight) < 1) return;
+        _cardSlotHeight = measuredSlotHeight;
+        Dispatcher.BeginInvoke(() => SyncViewport(), DispatcherPriority.Loaded);
     }
 
     private GalleryCard MakeCard(LibraryItem item)
     {
         var card = new GalleryCard(item);
+        card.SizeChanged += OnCardSizeChanged;
         card.MouseLeftButtonDown += (_, e) => OnCardDown(card, e);
         card.MouseMove += OnCardMove;
         card.MouseLeftButtonUp += OnCardUp;
@@ -348,7 +544,7 @@ internal sealed class GalleryWindow : Window
             card.ContextMenu = BuildMenu();
         };
         card.StarClicked += OnStarClicked;
-        if (_selected.Contains(item.Path)) card.SetSelected(true);
+        if (_selected.Contains(item.Path)) card.SnapSelected();
         return card;
     }
 
@@ -361,41 +557,53 @@ internal sealed class GalleryWindow : Window
 
     private void Incremental()
     {
-        if (_busyLeave) return;
+        if (_closed) return;
+        if (_busyLeave)
+        {
+            _pendingIncremental = true;
+            return;
+        }
         RefreshCounts();
         var list = CurrentList();
         _empty.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         _scroll.Visibility = list.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
 
         var wanted = list.Select(i => i.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var leaving = _cards.Keys.Where(p => !wanted.Contains(p)).ToList();
-        var entering = list.Where(i => !_cards.ContainsKey(i.Path)).ToList();
+        var leavingAll = _itemByPath.Keys.Where(p => !wanted.Contains(p)).ToList();
+        var entering = list.Where(i => !_itemByPath.ContainsKey(i.Path)).ToList();
 
-        foreach (var old in leaving.ToList())
+        foreach (var old in leavingAll.ToList())
         {
             var name = Path.GetFileName(old);
             var hit = entering.FirstOrDefault(i => Path.GetFileName(i.Path).Equals(name, StringComparison.OrdinalIgnoreCase));
             if (hit == null) continue;
-            var card = _cards[old];
-            _cards.Remove(old);
-            _cards[hit.Path] = card;
-            card.Bind(hit);
-            leaving.Remove(old);
+            if (_cards.TryGetValue(old, out var card))
+            {
+                _cards.Remove(old);
+                _cards[hit.Path] = card;
+                card.Bind(hit);
+                if (!card.HasThumb) QueueThumb(card, hit);
+            }
+            if (_selected.Remove(old)) _selected.Add(hit.Path);
+            if (string.Equals(_anchor, old, StringComparison.OrdinalIgnoreCase)) _anchor = hit.Path;
+            leavingAll.Remove(old);
             entering.Remove(hit);
-            var idx = _order.IndexOf(old);
-            if (idx >= 0) _order[idx] = hit.Path;
         }
 
-        _order.Clear();
-        foreach (var item in list)
-            if (_cards.ContainsKey(item.Path)) _order.Add(item.Path);
+        UpdateCatalog(list);
+        _selected.RemoveWhere(p => !_itemByPath.ContainsKey(p));
+        if (_anchor != null && !_itemByPath.ContainsKey(_anchor)) _anchor = null;
 
-        if (leaving.Count > 0)
+        var enteringSet = entering.Select(i => i.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var leavingRealized = leavingAll.Where(p => _cards.ContainsKey(p)).ToList();
+
+        if (leavingRealized.Count > 0)
         {
             var snap = Snapshot();
             _busyLeave = true;
-            var pending = leaving.Count;
-            foreach (var path in leaving)
+            var generation = _thumbs.Generation;
+            var pending = leavingRealized.Count;
+            foreach (var path in leavingRealized)
             {
                 if (!_cards.TryGetValue(path, out var card))
                 {
@@ -404,92 +612,70 @@ internal sealed class GalleryWindow : Window
                 }
                 card.PlayLeave(() =>
                 {
+                    if (!_ready || generation != _thumbs.Generation) return;
                     DetachCard(path);
                     pending--;
                     if (pending > 0) return;
-                    PruneEmptyGroups();
-                    InsertNew(entering);
-                    _stack.UpdateLayout();
-                    Flip(snap);
                     _busyLeave = false;
+                    if (_closed) return;
+                    SyncViewport(animateNew: enteringSet);
+                    Flip(snap);
                     PaintSelection();
+                    if (_pendingIncremental)
+                    {
+                        _pendingIncremental = false;
+                        Incremental();
+                    }
                 });
             }
             if (pending == 0)
             {
                 _busyLeave = false;
-                InsertNew(entering);
+                SyncViewport(animateNew: enteringSet);
+                Flip(snap);
+                PaintSelection();
             }
             return;
         }
 
-        InsertNew(entering);
+        var before = Snapshot();
+        SyncViewport(animateNew: enteringSet);
+        Flip(before);
         PaintSelection();
-    }
-
-    private void InsertNew(List<LibraryItem> items)
-    {
-        if (items.Count == 0) return;
-        foreach (var item in items.OrderByDescending(i => i.Taken))
-        {
-            var wrap = EnsureGroup(item.Taken.Date);
-            var card = MakeCard(item);
-            var at = item.Taken.Date == DateTime.Today ? 0 : wrap.Children.Count;
-            wrap.Children.Insert(at, card);
-            _cards[item.Path] = card;
-            QueueThumb(card, item.Path);
-            card.PlayEnter();
-        }
-        _order.Clear();
-        foreach (var item in CurrentList())
-            if (_cards.ContainsKey(item.Path)) _order.Add(item.Path);
-        _selected.RemoveWhere(p => !_cards.ContainsKey(p));
     }
 
     private void DetachCard(string path)
     {
         if (!_cards.TryGetValue(path, out var card)) return;
-        if (card.Parent is WrapPanel wrap) wrap.Children.Remove(card);
+        card.ClearThumb();
+        _canvas.Children.Remove(card);
         _cards.Remove(path);
-        _order.Remove(path);
         _selected.Remove(path);
-    }
-
-    private void PruneEmptyGroups()
-    {
-        foreach (var day in _groups.Keys.ToList())
-        {
-            if (_groups[day].Children.Count > 0) continue;
-            _stack.Children.Remove(_groups[day]);
-            if (_headers.TryGetValue(day, out var header)) _stack.Children.Remove(header);
-            _groups.Remove(day);
-            _headers.Remove(day);
-        }
     }
 
     private Dictionary<GalleryCard, Point> Snapshot()
     {
         var map = new Dictionary<GalleryCard, Point>();
-        _stack.UpdateLayout();
         foreach (var card in _cards.Values)
         {
-            try { map[card] = card.TranslatePoint(new Point(0, 0), _stack); }
-            catch (InvalidOperationException) { }
+            var left = Canvas.GetLeft(card);
+            var top = Canvas.GetTop(card);
+            if (double.IsNaN(left) || double.IsNaN(top)) continue;
+            map[card] = new Point(left, top);
         }
         return map;
     }
 
     private void Flip(Dictionary<GalleryCard, Point> old)
     {
-        _stack.UpdateLayout();
         foreach (var card in _cards.Values)
         {
             if (!old.TryGetValue(card, out var from)) continue;
-            Point to;
-            try { to = card.TranslatePoint(new Point(0, 0), _stack); }
-            catch (InvalidOperationException) { continue; }
-            var dx = from.X - to.X;
-            var dy = from.Y - to.Y;
+            var left = Canvas.GetLeft(card);
+            var top = Canvas.GetTop(card);
+            if (double.IsNaN(left) || double.IsNaN(top)) continue;
+            var dx = from.X - left;
+            var dy = from.Y - top;
             if (Math.Abs(dx) < 0.5 && Math.Abs(dy) < 0.5) continue;
             card.PlayFlip(dx, dy);
         }
@@ -726,26 +912,56 @@ internal sealed class GalleryWindow : Window
             MessageBox.Show(this, $"已回收 {succeeded} 张，{failed} 张回收失败。", "删除", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
-    private void QueueThumb(GalleryCard card, string path)
+    private void QueueThumb(GalleryCard card, LibraryItem item)
     {
-        var dispatcher = Dispatcher;
-        Task.Run(() =>
+        var path = item.Path;
+        var version = item.LastWriteUtcTicks;
+        if (_thumbs.TryGetCached(path, version, out var cached) && cached != null)
         {
-            try
+            card.SetThumb(cached, instant: true);
+            return;
+        }
+
+        var token = _viewToken;
+        var generation = _thumbs.Generation;
+        var dispatcher = Dispatcher;
+        _ = _thumbs.LoadAsync(path, version, token).ContinueWith(t =>
+        {
+            if (t.IsCanceled || t.IsFaulted || token.IsCancellationRequested) return;
+            var bmp = t.Result;
+            if (bmp == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
+            dispatcher.BeginInvoke(() =>
             {
-                var bytes = File.ReadAllBytes(path);
-                var bmp = new BitmapImage();
-                bmp.BeginInit();
-                bmp.CacheOption = BitmapCacheOption.OnLoad;
-                bmp.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
-                bmp.DecodePixelWidth = 336;
-                bmp.StreamSource = new MemoryStream(bytes);
-                bmp.EndInit();
-                bmp.Freeze();
-                dispatcher.BeginInvoke(() => { if (card.Item.Path == path) card.SetThumb(bmp); });
-            }
-            catch { }
-        });
+                if (_closed || token.IsCancellationRequested || _thumbs.Generation != generation) return;
+                if (!_cards.TryGetValue(path, out var current) || !ReferenceEquals(current, card)) return;
+                if (!string.Equals(card.Item.Path, path, StringComparison.OrdinalIgnoreCase)) return;
+                card.SetThumb(bmp);
+            });
+        }, TaskScheduler.Default);
+    }
+
+    private static BitmapSource? DecodeThumb(string path, CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return null;
+        try
+        {
+            var bytes = File.ReadAllBytes(path);
+            if (token.IsCancellationRequested) return null;
+            using var stream = new MemoryStream(bytes);
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+            bmp.DecodePixelWidth = 336;
+            bmp.StreamSource = stream;
+            bmp.EndInit();
+            bmp.Freeze();
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static bool TryLoadBitmap(string path, out BitmapSource? bitmap)
@@ -832,6 +1048,7 @@ internal sealed class GalleryWindow : Window
 internal sealed class GalleryCard : Border
 {
     public LibraryItem Item { get; private set; }
+    public bool HasThumb => _image.Source != null;
     public event Action<GalleryCard>? StarClicked;
 
     private readonly Image _image;
@@ -863,8 +1080,8 @@ internal sealed class GalleryCard : Border
         ClipToBounds = false;
         RenderTransformOrigin = new Point(0.5, 0.5);
         RenderTransform = new TransformGroup { Children = { _scale, _hoverT, _flipT } };
-        // 卡底画在内层，外层先垫预渲染投影（见 SoftShadow）；卡高要排版后才知道，尺寸变了再重画
-        _shadow = new SoftShadow(168, 1, 10, blur: 14, depth: 6, opacity: 0.18); // 先给 1 高，免得投影反过来把卡片撑高
+        // 等卡片完成布局后再按实际尺寸绘制投影。
+        _shadow = new SoftShadow(depth: 6, opacity: 0.18);
         SizeChanged += (_, e) => _shadow.Resize(e.NewSize.Width, e.NewSize.Height, 10, 14);
 
         _image = new Image
@@ -971,11 +1188,21 @@ internal sealed class GalleryCard : Border
         SetFavorite(item.Favorite, animate: true);
     }
 
-    public void SetThumb(ImageSource source)
+    public void SetThumb(ImageSource source, bool instant = false)
     {
         _image.Source = source;
+        if (instant || !Motion.Enabled)
+        {
+            Motion.Clear(_image, OpacityProperty, 1);
+            _place.Background = Brushes.Transparent;
+            return;
+        }
         Motion.Fade(_image, 1, 180, () => { _place.Background = Brushes.Transparent; });
-        if (!Motion.Enabled) _place.Background = Brushes.Transparent;
+    }
+
+    public void ClearThumb()
+    {
+        _image.Source = null;
     }
 
     public void SetSelected(bool on)

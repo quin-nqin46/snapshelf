@@ -27,6 +27,8 @@
     <Compile Include="..\..\TriggerZone.cs" Link="Linked\TriggerZone.cs" />
     <Compile Include="..\..\RetentionRule.cs" Link="Linked\RetentionRule.cs" />
     <Compile Include="..\..\ThemeSpec.cs" Link="Linked\ThemeSpec.cs" />
+    <Compile Include="..\..\GalleryViewportPlanner.cs" Link="Linked\GalleryViewportPlanner.cs" />
+    <Compile Include="..\..\GalleryThumbLoader.cs" Link="Linked\GalleryThumbLoader.cs" />
     <Compile Include="..\..\ImageLimits.cs" Link="Linked\ImageLimits.cs" />
   </ItemGroup>
 
