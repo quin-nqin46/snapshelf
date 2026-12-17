@@ -15,41 +15,81 @@ internal sealed class CaptureFlight
     private static readonly List<CaptureFlight> Live = new();
 
     private readonly Window _window;
-    private const double ShadowBlur = 14;
+    private const double ShadowBlur = CaptureFlightMath.ShadowBlur;
     private readonly Border _card;
+    private readonly SolidColorBrush _cardBrush;
     private readonly Grid _host;
     private readonly SoftShadow _shadow;
+    private readonly Grid _shadowHost;
+    private readonly ScaleTransform _shadowScale;
+    private readonly ScaleTransform _scaleTransform;
+    private readonly RotateTransform _rotateTransform;
+    private readonly TranslateTransform _translateTransform;
     private readonly Rect _area; // 窗口在屏内的范围（DIP，相对屏左上角）
-    private readonly Rect _from;
-    private readonly Rect _to;
+    private readonly FlightRect _from;
+    private readonly FlightRect _to;
+    private readonly FlightRect _areaRect;
     private readonly double _tilt;
     private readonly Action _landed;
     private TimeSpan _start = TimeSpan.MinValue;
     private bool _fading;
     private double _fade;
+    private double _lastChrome = double.NaN;
 
     private CaptureFlight(BitmapSource image, Rect from, Rect to, double tilt, MonitorDesc monitor, Action landed)
     {
-        _from = from;
-        _to = to;
+        _from = new FlightRect(from.Left, from.Top, from.Width, from.Height);
+        _to = new FlightRect(to.Left, to.Top, to.Width, to.Height);
         _tilt = tilt;
         _landed = landed;
+
+        var baseWidth = Math.Max(1, to.Width);
+        var baseHeight = Math.Max(1, to.Height);
+        var frame = ThemeStore.Current.Frame;
+        _cardBrush = new SolidColorBrush(Color.FromArgb(0, frame.Paper.R, frame.Paper.G, frame.Paper.B));
 
         var photo = new Image { Source = image, Stretch = Stretch.Fill };
         _card = new Border
         {
+            Width = baseWidth,
+            Height = baseHeight,
+            Background = _cardBrush,
             Child = photo,
             BorderThickness = new Thickness(0),
             IsHitTestVisible = false,
         };
-        // 投影按落点卡片大小画一次，飞行中只拉伸（见 SoftShadow）
-        _shadow = new SoftShadow(Math.Max(1, to.Width), Math.Max(1, to.Height), ThemeStore.Current.Frame.Radius, ShadowBlur, depth: 6, opacity: 0.35);
+        var pivotX = baseWidth / 2;
+        _scaleTransform = new ScaleTransform(1, 1, pivotX, 0);
+        _card.RenderTransform = _scaleTransform;
+
+        // 投影从外沿顶部缩放，随后再下移，保持外扩距离和落差不变。
+        _shadow = new SoftShadow(baseWidth, baseHeight, frame.Radius, ShadowBlur, depth: 0, opacity: 0.35);
+        _shadowScale = new ScaleTransform(1, 1, pivotX, -ShadowBlur);
+        _shadowHost = new Grid
+        {
+            Width = baseWidth,
+            Height = baseHeight,
+            IsHitTestVisible = false,
+            RenderTransformOrigin = new Point(0, 0),
+            RenderTransform = new TransformGroup
+            {
+                Children = { _shadowScale, new TranslateTransform(0, CaptureFlightMath.ShadowDepth) },
+            },
+            Children = { _shadow },
+        };
+        _rotateTransform = new RotateTransform(0, pivotX, 0);
+        _translateTransform = new TranslateTransform(0, 0);
         _host = new Grid
         {
-            RenderTransformOrigin = new Point(0.5, 0),
-            RenderTransform = new RotateTransform(),
+            Width = baseWidth,
+            Height = baseHeight,
+            RenderTransformOrigin = new Point(0, 0),
+            RenderTransform = new TransformGroup
+            {
+                Children = { _rotateTransform, _translateTransform },
+            },
             IsHitTestVisible = false,
-            Children = { _shadow, _card },
+            Children = { _shadowHost, _card },
         };
 
         // 窗口只盖起点到落点这一块（含弧线、投影、倾斜的余量），不铺满整屏：
@@ -59,7 +99,10 @@ internal sealed class CaptureFlight
         area.Inflate(Layout.FlightArc + ShadowBlur + 40, Layout.FlightArc + ShadowBlur + 40);
         area.Intersect(screen);
         _area = area.IsEmpty || area.Width < 1 || area.Height < 1 ? screen : area;
+        _areaRect = new FlightRect(_area.Left, _area.Top, _area.Width, _area.Height);
 
+        Canvas.SetLeft(_host, 0);
+        Canvas.SetTop(_host, 0);
         var canvas = new Canvas { IsHitTestVisible = false };
         canvas.Children.Add(_host);
         _window = new Window
@@ -121,27 +164,29 @@ internal sealed class CaptureFlight
 
     private void Apply(double raw)
     {
-        var k = Ease(raw);
-        var width = Lerp(_from.Width, _to.Width, k);
-        var height = Lerp(_from.Height, _to.Height, k);
-        var center = Lerp(_from.Left + _from.Width / 2, _to.Left + _to.Width / 2, k);
-        var top = Lerp(_from.Top, _to.Top, k) - Math.Sin(Math.PI * k) * Layout.FlightArc;
-        var chrome = Smooth(k, 0.35, 1);
-        var f = ThemeStore.Current.Frame;
-        var radius = f.Radius * chrome;
+        var t = CaptureFlightMath.Evaluate(_from, _to, _areaRect, _tilt, Layout.FlightArc, raw);
 
-        _card.Width = Math.Max(1, width);
-        _card.Height = Math.Max(1, height);
-        _card.Padding = new Thickness(f.PadLeft * chrome, f.PadTop * chrome, f.PadRight * chrome, f.PadBottom * chrome);
-        _card.CornerRadius = new CornerRadius(radius);
-        _card.Background = new SolidColorBrush(Color.FromArgb((byte)(f.Paper.A * chrome), f.Paper.R, f.Paper.G, f.Paper.B));
-        if (_card.Child is Image photo)
-            photo.Opacity = 1;
-        _shadow.Fit(_card.Width, _card.Height, ShadowBlur);
-        Canvas.SetLeft(_host, center - width / 2 - _area.X);
-        Canvas.SetTop(_host, top - _area.Y);
-        if (_host.RenderTransform is RotateTransform rotate)
-            rotate.Angle = _tilt * k;
+        _scaleTransform.ScaleX = t.ScaleX;
+        _scaleTransform.ScaleY = t.ScaleY;
+        _shadowScale.ScaleX = t.ShadowScaleX;
+        _shadowScale.ScaleY = t.ShadowScaleY;
+        _rotateTransform.Angle = t.Angle;
+        _translateTransform.X = t.TranslateX;
+        _translateTransform.Y = t.TranslateY;
+
+        if (t.Chrome > 0 || t.Chrome != _lastChrome)
+        {
+            var f = ThemeStore.Current.Frame;
+            _card.Padding = new Thickness(
+                f.PadLeft * t.Chrome / t.ScaleX, f.PadTop * t.Chrome / t.ScaleY,
+                f.PadRight * t.Chrome / t.ScaleX, f.PadBottom * t.Chrome / t.ScaleY);
+            _card.CornerRadius = new CornerRadius(f.Radius * t.Chrome / Math.Max(1e-3, Math.Sqrt(t.ScaleX * t.ScaleY)));
+            if (t.Chrome != _lastChrome)
+            {
+                _lastChrome = t.Chrome;
+                _cardBrush.Color = Color.FromArgb((byte)(f.Paper.A * t.Chrome), f.Paper.R, f.Paper.G, f.Paper.B);
+            }
+        }
     }
 
     private void Place(MonitorDesc monitor)
@@ -160,19 +205,4 @@ internal sealed class CaptureFlight
             Math.Max(1, (int)Math.Round(_area.Height * monitor.Scale)),
             NativeMethods.SwpNoActivate | NativeMethods.SwpShowWindow);
     }
-
-    private static double Ease(double t)
-    {
-        if (t <= 0) return 0;
-        if (t >= 1) return 1;
-        return t < 0.5 ? 4 * t * t * t : 1 - Math.Pow(-2 * t + 2, 3) / 2;
-    }
-
-    private static double Smooth(double t, double a, double b)
-    {
-        var u = Math.Clamp((t - a) / (b - a), 0, 1);
-        return u * u * (3 - 2 * u);
-    }
-
-    private static double Lerp(double a, double b, double t) => a + (b - a) * t;
 }

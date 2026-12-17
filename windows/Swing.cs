@@ -8,6 +8,7 @@ internal static class Swing
 {
     private static readonly List<PeggedView> Live = new();
     private static readonly List<PeggedView> Active = new();
+    private static readonly List<PeggedView> Snapshot = new();
     private static bool _hooked;
     private static double _lastTime = double.NaN;
     private static DispatcherTimer? _breeze;
@@ -65,11 +66,11 @@ internal static class Swing
         if (dt <= 0) return;
         if (dt > 0.05) dt = 0.05;
 
-        // Step 里照片可能播完下落、把自己 Untrack 掉，所以遍历快照，不按下标删。
-        foreach (var view in Active.ToArray())
+        // Step 里照片可能播完下落、把自己 Untrack 掉，所以遍历复用的快照缓冲，不按下标删。
+        SnapshotIteration.ForEach(Active, Snapshot, dt, static (view, stepDt) =>
         {
-            if (!view.Step(dt)) Active.Remove(view);
-        }
+            if (!view.Step(stepDt)) Active.Remove(view);
+        });
         StopHookIfIdle();
     }
 

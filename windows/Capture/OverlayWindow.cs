@@ -5,6 +5,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 
 namespace Clothesline;
@@ -14,6 +15,9 @@ internal sealed class OverlayWindow : Window
 {
     private readonly Image _image;
     private readonly System.Windows.Shapes.Path _dim;
+    private readonly RectangleGeometry _fullGeo;
+    private readonly RectangleGeometry _holeGeo;
+    private readonly GeometryGroup _dimGroup;
     private readonly System.Windows.Shapes.Rectangle _stroke;
     private readonly Border _size;
     private readonly TextBlock _sizeText;
@@ -24,23 +28,17 @@ internal sealed class OverlayWindow : Window
     private bool _pressed;
     private bool _dragging;
     private bool _holeOn;
+    private int _holeAnimGen;
+    private int _lastSizeW = -1;
+    private int _lastSizeH = -1;
     private int _downX;
     private int _downY;
     private NativeMethods.RECT? _box;
 
-    private static readonly DependencyProperty HoleXProperty =
-        DependencyProperty.Register(nameof(HoleX), typeof(double), typeof(OverlayWindow), new PropertyMetadata(0d, OnHoleChanged));
-    private static readonly DependencyProperty HoleYProperty =
-        DependencyProperty.Register(nameof(HoleY), typeof(double), typeof(OverlayWindow), new PropertyMetadata(0d, OnHoleChanged));
-    private static readonly DependencyProperty HoleWProperty =
-        DependencyProperty.Register(nameof(HoleW), typeof(double), typeof(OverlayWindow), new PropertyMetadata(0d, OnHoleChanged));
-    private static readonly DependencyProperty HoleHProperty =
-        DependencyProperty.Register(nameof(HoleH), typeof(double), typeof(OverlayWindow), new PropertyMetadata(0d, OnHoleChanged));
+    private static readonly DependencyProperty HoleRectProperty =
+        DependencyProperty.Register(nameof(HoleRect), typeof(Rect), typeof(OverlayWindow), new PropertyMetadata(new Rect(0, 0, 0, 0), OnHoleChanged));
 
-    private double HoleX { get => (double)GetValue(HoleXProperty); set => SetValue(HoleXProperty, value); }
-    private double HoleY { get => (double)GetValue(HoleYProperty); set => SetValue(HoleYProperty, value); }
-    private double HoleW { get => (double)GetValue(HoleWProperty); set => SetValue(HoleWProperty, value); }
-    private double HoleH { get => (double)GetValue(HoleHProperty); set => SetValue(HoleHProperty, value); }
+    private Rect HoleRect { get => (Rect)GetValue(HoleRectProperty); set => SetValue(HoleRectProperty, value); }
 
     public OverlayWindow(MonitorDesc monitor, BitmapSource frozen)
     {
@@ -71,6 +69,11 @@ internal sealed class OverlayWindow : Window
         RenderOptions.SetBitmapScalingMode(_image, BitmapScalingMode.NearestNeighbor);
         RenderOptions.SetEdgeMode(_image, EdgeMode.Aliased);
 
+        _fullGeo = new RectangleGeometry();
+        _holeGeo = new RectangleGeometry();
+        _dimGroup = new GeometryGroup { FillRule = FillRule.EvenOdd };
+        _dimGroup.Children.Add(_fullGeo);
+        _dimGroup.Children.Add(_holeGeo);
         _dim = new System.Windows.Shapes.Path
         {
             Fill = new SolidColorBrush(Color.FromArgb(102, 0, 0, 0)),
@@ -132,6 +135,7 @@ internal sealed class OverlayWindow : Window
         SizeChanged += (_, _) =>
         {
             LayoutImage();
+            UpdateFullGeo();
             PaintDim(_box);
         };
     }
@@ -151,33 +155,36 @@ internal sealed class OverlayWindow : Window
         _box = screen;
         if (screen == null)
         {
+            _holeAnimGen++;
             _holeOn = false;
-            BeginAnimation(HoleXProperty, null);
-            BeginAnimation(HoleYProperty, null);
-            BeginAnimation(HoleWProperty, null);
-            BeginAnimation(HoleHProperty, null);
+            BeginAnimation(HoleRectProperty, null);
             PaintDim(null);
             return;
         }
         var local = ToDip(screen.Value);
         if (!_holeOn || !Motion.Enabled)
         {
+            _holeAnimGen++;
+            _holeOn = false;
+            BeginAnimation(HoleRectProperty, null);
+            HoleRect = local;
             _holeOn = true;
-            BeginAnimation(HoleXProperty, null);
-            BeginAnimation(HoleYProperty, null);
-            BeginAnimation(HoleWProperty, null);
-            BeginAnimation(HoleHProperty, null);
-            HoleX = local.X;
-            HoleY = local.Y;
-            HoleW = local.Width;
-            HoleH = local.Height;
             PaintHole();
             return;
         }
-        Motion.Animate(this, HoleXProperty, local.X, 120, Motion.CubicOut, true, null);
-        Motion.Animate(this, HoleYProperty, local.Y, 120, Motion.CubicOut, true, null);
-        Motion.Animate(this, HoleWProperty, local.Width, 120, Motion.CubicOut, true, null);
-        Motion.Animate(this, HoleHProperty, local.Height, 120, Motion.CubicOut, true, null);
+        var gen = ++_holeAnimGen;
+        var anim = new RectAnimation(local, TimeSpan.FromMilliseconds(120))
+        {
+            EasingFunction = Motion.CubicOut,
+            FillBehavior = FillBehavior.Stop,
+        };
+        anim.Completed += (_, _) =>
+        {
+            if (gen != _holeAnimGen || !_holeOn || _dragging) return;
+            BeginAnimation(HoleRectProperty, null);
+            HoleRect = local;
+        };
+        BeginAnimation(HoleRectProperty, anim);
     }
 
     public void Flash(NativeMethods.RECT screen, Action done)
@@ -218,7 +225,9 @@ internal sealed class OverlayWindow : Window
     private void PaintHole()
     {
         if (Content is not Canvas canvas || canvas.ActualWidth <= 1) return;
-        var local = new Rect(HoleX, HoleY, Math.Max(1, HoleW), Math.Max(1, HoleH));
+        var hole = HoleRect;
+        if (hole.IsEmpty) return;
+        var local = new Rect(hole.X, hole.Y, Math.Max(1, hole.Width), Math.Max(1, hole.Height));
         PaintCutout(canvas, local, _box);
     }
 
@@ -240,7 +249,13 @@ internal sealed class OverlayWindow : Window
         {
             var dx = Math.Abs(screen.X - _downX);
             var dy = Math.Abs(screen.Y - _downY);
-            if (!_dragging && (dx >= _dragPx || dy >= _dragPx)) _dragging = true;
+            if (!_dragging && (dx >= _dragPx || dy >= _dragPx))
+            {
+                _dragging = true;
+                _holeAnimGen++;
+                _holeOn = false;
+                BeginAnimation(HoleRectProperty, null);
+            }
             if (_dragging)
             {
                 var current = Clamp(screen.X, screen.Y);
@@ -277,14 +292,25 @@ internal sealed class OverlayWindow : Window
         Canvas.SetTop(_image, 0);
     }
 
+    private void UpdateFullGeo()
+    {
+        if (Content is not Canvas canvas || canvas.ActualWidth <= 1) return;
+        var rect = _fullGeo.Rect;
+        if (rect.Width != canvas.ActualWidth || rect.Height != canvas.ActualHeight || rect.X != 0 || rect.Y != 0)
+            _fullGeo.Rect = new Rect(0, 0, canvas.ActualWidth, canvas.ActualHeight);
+    }
+
     private void PaintDim(NativeMethods.RECT? screen)
     {
         if (Content is not Canvas canvas || canvas.ActualWidth <= 1) return;
+        UpdateFullGeo();
         if (screen == null)
         {
-            _dim.Data = new RectangleGeometry(new Rect(0, 0, canvas.ActualWidth, canvas.ActualHeight));
+            if (!ReferenceEquals(_dim.Data, _fullGeo)) _dim.Data = _fullGeo;
             _stroke.Visibility = Visibility.Collapsed;
             _size.Visibility = Visibility.Collapsed;
+            _lastSizeW = -1;
+            _lastSizeH = -1;
             return;
         }
 
@@ -293,11 +319,9 @@ internal sealed class OverlayWindow : Window
 
     private void PaintCutout(Canvas canvas, Rect local, NativeMethods.RECT? screen)
     {
-        var full = new RectangleGeometry(new Rect(0, 0, canvas.ActualWidth, canvas.ActualHeight));
-        var group = new GeometryGroup { FillRule = FillRule.EvenOdd };
-        group.Children.Add(full);
-        group.Children.Add(new RectangleGeometry(local));
-        _dim.Data = group;
+        UpdateFullGeo();
+        _holeGeo.Rect = local;
+        if (!ReferenceEquals(_dim.Data, _dimGroup)) _dim.Data = _dimGroup;
 
         _stroke.Width = Math.Max(1, local.Width);
         _stroke.Height = Math.Max(1, local.Height);
@@ -307,13 +331,18 @@ internal sealed class OverlayWindow : Window
 
         if (screen is { } rect)
         {
-            _sizeText.Text = rect.Width + " × " + rect.Height;
-            _size.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            _size.Visibility = Visibility.Visible;
+            if (rect.Width != _lastSizeW || rect.Height != _lastSizeH)
+            {
+                _lastSizeW = rect.Width;
+                _lastSizeH = rect.Height;
+                _sizeText.Text = rect.Width + " × " + rect.Height;
+                _size.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            }
             var labelTop = local.Y - _size.DesiredSize.Height - 4;
             if (labelTop < 2) labelTop = local.Y + 4;
             Canvas.SetLeft(_size, Math.Max(2, local.X));
             Canvas.SetTop(_size, labelTop);
-            _size.Visibility = Visibility.Visible;
         }
     }
 
@@ -363,6 +392,8 @@ internal sealed class OverlayWindow : Window
     protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
     {
         base.OnDpiChanged(oldDpi, newDpi);
+        _lastSizeW = -1;
+        _lastSizeH = -1;
         Place();
         Dispatcher.BeginInvoke(Place, System.Windows.Threading.DispatcherPriority.Loaded);
     }
