@@ -10,6 +10,8 @@
   clip                   给 `wl-paste --watch` 调用：剪贴板里是图片就进图库并输出路径，否则什么也不输出
   copy <文件>            把图片写进剪贴板，并记下来，免得 clip 又把它挂回绳上
   missing <文件>...      输出其中已经不存在的
+  watch-live [文件]...   盯绳上文件的父目录（inotifywait），删除或移走时立即输出路径；stdin 可传入最新路径 JSON 数组
+  watch-files <文件>...  盯主题配置文件的父目录（支持原子替换和尚不存在的目录），变化时输出路径
   load-state / save-state <路径>...   读写 state.json（与 Windows 版格式相同）
   run <命令>...          设好「父进程退出就跟着退出」再 exec 这个命令。监听进程都经它启动，
                          否则 Quickshell 被杀后 wl-paste / inotifywait 会变成孤儿继续导入
@@ -898,6 +900,14 @@ def _libc():
     return None
 
 
+def _set_pdeathsig():
+    """在子进程里设置 PR_SET_PDEATHSIG(SIGTERM)，父进程退出时子进程跟着退出。"""
+    import signal
+    libc = _libc()
+    if libc is not None:
+        libc.prctl(1, signal.SIGTERM)
+
+
 def cmd_run(args):
     """设好「父进程退出就跟着退出」再 exec。命令不存在时记日志、等 5 分钟再退出：
     界面那边退出 5 秒就重启监听，没装 wl-paste 时别一直刷（缺依赖由 check-deps 弹通知）。"""
@@ -1057,6 +1067,326 @@ def cmd_watch_shots():
                     proc.kill()
                     proc.wait(timeout=2)
 
+        if not need_rearm:
+            return proc.returncode or 0
+
+
+def _normalize_live_paths(paths):
+    """返回 {norm_path: original_path}，过滤空路径。"""
+    tracked = {}
+    for p in paths:
+        s = str(p).strip()
+        if not s:
+            continue
+        tracked[os.path.normpath(s)] = s
+    return tracked
+
+
+def _live_parent_dirs(tracked):
+    """返回 tracked 中已存在的唯一父目录排序元组。"""
+    dirs = set()
+    for norm in tracked:
+        parent = os.path.dirname(norm) or "/"
+        if os.path.isdir(parent):
+            dirs.add(parent)
+    return tuple(sorted(dirs))
+
+
+def _emit_missing_tracked(tracked):
+    """检查 tracked 中已不存在的路径并立即输出、移除。"""
+    gone = [norm for norm, orig in list(tracked.items()) if not os.path.exists(orig)]
+    for norm in gone:
+        orig = tracked.pop(norm)
+        sys.stdout.write(orig + "\n")
+    if gone:
+        sys.stdout.flush()
+    return bool(gone)
+
+
+def _read_fd_lines(fd, buf):
+    """从原始文件描述符非阻塞读一次，返回 (完整行列表, eof)。"""
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        return [], True
+    if not chunk:
+        tail = bytes(buf).decode("utf-8", "replace").rstrip("\r\n")
+        buf.clear()
+        return ([tail] if tail else []), True
+    buf.extend(chunk)
+    lines = []
+    while True:
+        idx = buf.find(b"\n")
+        if idx < 0:
+            break
+        lines.append(bytes(buf[:idx]).decode("utf-8", "replace").rstrip("\r"))
+        del buf[:idx + 1]
+    return lines, False
+
+
+def _parse_stdin_paths(line):
+    """解析 stdin 传来的一行路径列表（JSON 数组，或单个路径）。"""
+    text = line.strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        try:
+            items = json.loads(text)
+            if isinstance(items, list):
+                return [str(x) for x in items]
+        except ValueError:
+            return None
+    return [text]
+
+
+def _watch_live_fallback(tracked, stdin_fd, stdin_open, fallback_interval):
+    """缺少 inotifywait 时的低频兜底轮询（默认 60 秒）。"""
+    stdin_buf = bytearray()
+    while True:
+        _emit_missing_tracked(tracked)
+        if not tracked and not stdin_open:
+            return 0
+        if stdin_open and stdin_fd is not None:
+            with selectors.DefaultSelector() as sel:
+                sel.register(stdin_fd, selectors.EVENT_READ)
+                ready = sel.select(timeout=fallback_interval)
+            if ready:
+                lines, eof = _read_fd_lines(stdin_fd, stdin_buf)
+                for line in lines:
+                    updated = _parse_stdin_paths(line)
+                    if updated is not None:
+                        tracked = _normalize_live_paths(updated)
+                if eof:
+                    stdin_open = False
+        else:
+            time.sleep(fallback_interval)
+
+
+def cmd_watch_live(paths, fallback_interval=60.0):
+    """盯绳上文件的唯一父目录（delete / moved_from / delete_self），被删或移走时立即输出路径。
+    支持通过 stdin 传入 JSON 路径数组更新追踪列表，仅当唯一父目录集合变化时重挂 inotifywait。"""
+    import shutil
+    tracked = _normalize_live_paths(paths)
+    stdin_fd = None
+    stdin_open = False
+    try:
+        fd = sys.stdin.fileno()
+        if not os.isatty(fd):
+            # 仅当 stdin 是管道或套接字时监听更新（普通文件如 /dev/null 立刻 EOF，不阻塞）
+            import stat as _stat
+            mode = os.fstat(fd).st_mode
+            if _stat.S_ISFIFO(mode) or _stat.S_ISSOCK(mode):
+                stdin_fd = fd
+                stdin_open = True
+    except (OSError, ValueError, io.UnsupportedOperation):
+        stdin_fd = None
+        stdin_open = False
+
+    if not shutil.which("inotifywait"):
+        log("没装 inotifywait（inotify-tools），改用低频轮询检查绳上文件")
+        return _watch_live_fallback(tracked, stdin_fd, stdin_open, fallback_interval)
+
+    stdin_buf = bytearray()
+    while True:
+        _emit_missing_tracked(tracked)
+        watch_dirs = _live_parent_dirs(tracked)
+        if not watch_dirs:
+            if not stdin_open or stdin_fd is None:
+                return 0
+            # 绳上暂时为空：阻塞等 stdin 发来新路径，零轮询
+            with selectors.DefaultSelector() as sel:
+                sel.register(stdin_fd, selectors.EVENT_READ)
+                sel.select()
+            lines, eof = _read_fd_lines(stdin_fd, stdin_buf)
+            for line in lines:
+                updated = _parse_stdin_paths(line)
+                if updated is not None:
+                    tracked = _normalize_live_paths(updated)
+            if eof:
+                stdin_open = False
+            continue
+
+        proc = subprocess.Popen(
+            ["inotifywait", "-m", "-q", "-e", "delete,moved_from,delete_self", "--format", "%e\t%w%f", *watch_dirs],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+            preexec_fn=_set_pdeathsig,
+        )
+        need_rearm = False
+        proc_buf = bytearray()
+        try:
+            assert proc.stdout is not None
+            proc_fd = proc.stdout.fileno()
+            # 启动 inotifywait 后再做一次存在性检查，防止重挂窗口期内漏掉删除
+            _emit_missing_tracked(tracked)
+            if _live_parent_dirs(tracked) != watch_dirs:
+                need_rearm = True
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc_fd, selectors.EVENT_READ, "inotify")
+                if stdin_open and stdin_fd is not None:
+                    sel.register(stdin_fd, selectors.EVENT_READ, "stdin")
+                while not need_rearm:
+                    events_ready = sel.select()
+                    for key, _ in events_ready:
+                        if key.data == "stdin":
+                            lines, eof = _read_fd_lines(stdin_fd, stdin_buf)
+                            for line in lines:
+                                updated = _parse_stdin_paths(line)
+                                if updated is not None:
+                                    tracked = _normalize_live_paths(updated)
+                                    _emit_missing_tracked(tracked)
+                            if eof:
+                                sel.unregister(stdin_fd)
+                                stdin_open = False
+                            if _live_parent_dirs(tracked) != watch_dirs:
+                                need_rearm = True
+                                break
+                        else:
+                            lines, eof = _read_fd_lines(proc_fd, proc_buf)
+                            for line in lines:
+                                sep = line.find("\t")
+                                if sep < 0:
+                                    continue
+                                ev_str, file_path = line[:sep], line[sep + 1:]
+                                ev_set = set(ev_str.split(","))
+                                if "DELETE_SELF" in ev_set or "IGNORED" in ev_set:
+                                    _emit_missing_tracked(tracked)
+                                    if _live_parent_dirs(tracked) != watch_dirs:
+                                        need_rearm = True
+                                    continue
+                                norm = os.path.normpath(file_path)
+                                orig = tracked.get(norm)
+                                if orig is not None and not os.path.exists(orig):
+                                    tracked.pop(norm, None)
+                                    sys.stdout.write(orig + "\n")
+                                    sys.stdout.flush()
+                            if eof:
+                                if not need_rearm:
+                                    _emit_missing_tracked(tracked)
+                                    return proc.poll() or 0
+                                break
+        finally:
+            if proc.poll() is None:
+                _terminate_proc(proc)
+
+        if not need_rearm:
+            return proc.returncode or 0
+
+
+def _files_watch_plan(target_paths):
+    """返回 (watch_dirs, plan_sig)，支持尚不存在的目标目录（盯最近已存在祖先）。"""
+    dirs = []
+    seen = set()
+    sig = []
+    for p in target_paths:
+        parent = p.parent
+        if parent.is_dir():
+            try:
+                st = parent.stat()
+                resolved = parent.resolve()
+                sig.append((str(resolved), st.st_dev, st.st_ino))
+                if resolved not in seen:
+                    seen.add(resolved)
+                    dirs.append(str(parent))
+            except OSError:
+                pass
+        else:
+            anc = _nearest_existing_parent(parent)
+            if anc is not None:
+                try:
+                    st = anc.stat()
+                    resolved = anc.resolve()
+                    sig.append(("anc", str(resolved), st.st_dev, st.st_ino))
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        dirs.append(str(anc))
+                except OSError:
+                    pass
+    return dirs, tuple(sig)
+
+
+def _file_sig(path):
+    try:
+        st = path.stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        return None
+
+
+def cmd_watch_files(paths, fallback_interval=60.0):
+    """盯一组配置文件的父目录（处理原子替换与目录新建），变化时输出原路径。"""
+    import shutil
+    raw_paths = [str(p).strip() for p in paths if str(p).strip()]
+    if not raw_paths:
+        return 0
+    target_paths = [Path(p) for p in raw_paths]
+    norm_to_orig = {os.path.normpath(p): p for p in raw_paths}
+    sigs = {p: _file_sig(Path(p)) for p in raw_paths}
+
+    if not shutil.which("inotifywait"):
+        log("没装 inotifywait（inotify-tools），主题文件改用低频轮询")
+        while True:
+            time.sleep(fallback_interval)
+            for orig in raw_paths:
+                cur = _file_sig(Path(orig))
+                if cur != sigs[orig]:
+                    sigs[orig] = cur
+                    sys.stdout.write(orig + "\n")
+                    sys.stdout.flush()
+
+    while True:
+        watch_dirs, plan_sig = _files_watch_plan(target_paths)
+        if not watch_dirs:
+            time.sleep(fallback_interval)
+            continue
+        proc = subprocess.Popen(
+            [
+                "inotifywait", "-m", "-q",
+                "-e", "close_write,moved_to,create,delete,moved_from,delete_self,move_self",
+                "--format", "%e\t%w%f",
+                *watch_dirs,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+            preexec_fn=_set_pdeathsig,
+        )
+        need_rearm = False
+        buf = bytearray()
+        try:
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
+            # 启动/重挂后补检一次签名，避免重挂窗口漏掉变化
+            for orig in raw_paths:
+                cur = _file_sig(Path(orig))
+                if cur != sigs[orig]:
+                    sigs[orig] = cur
+                    sys.stdout.write(orig + "\n")
+                    sys.stdout.flush()
+            while True:
+                lines, eof = _read_fd_lines(fd, buf)
+                for line in lines:
+                    sep = line.find("\t")
+                    if sep < 0:
+                        continue
+                    ev_str, file_path = line[:sep], line[sep + 1:]
+                    ev_set = set(ev_str.split(","))
+                    norm = os.path.normpath(file_path)
+                    orig = norm_to_orig.get(norm)
+                    if orig is not None:
+                        sigs[orig] = _file_sig(Path(orig))
+                        sys.stdout.write(orig + "\n")
+                        sys.stdout.flush()
+                    if "DELETE_SELF" in ev_set or "MOVE_SELF" in ev_set or "IGNORED" in ev_set or "ISDIR" in ev_set:
+                        _, next_sig = _files_watch_plan(target_paths)
+                        if next_sig != plan_sig:
+                            need_rearm = True
+                if need_rearm or eof:
+                    break
+        finally:
+            if proc.poll() is None:
+                _terminate_proc(proc)
         if not need_rearm:
             return proc.returncode or 0
 
@@ -2087,6 +2417,10 @@ def main(argv):
             return cmd_copy(args[0])
         if cmd == "missing":
             return cmd_missing(args)
+        if cmd == "watch-live":
+            return cmd_watch_live(args)
+        if cmd == "watch-files":
+            return cmd_watch_files(args)
         if cmd == "load-state":
             return cmd_load_state()
         if cmd == "save-state":

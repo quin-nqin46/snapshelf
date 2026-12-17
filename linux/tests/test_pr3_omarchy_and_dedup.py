@@ -54,54 +54,106 @@ def test_omarchy_text_contrast_and_shell_overrides(helper, tmp_path, background)
 
 
 def test_watch_retries_then_reloads_replaced_override_and_theme(helper, tmp_path, monkeypatch):
+    import shutil
+    import threading
+    import time
+
     palette = helper.omarchy_palette
     if palette.tomllib is None:
         pytest.skip("TOML parser unavailable")
+    if not shutil.which("inotifywait"):
+        pytest.skip("inotifywait unavailable")
+
     override = configure_omarchy(tmp_path, "#000000", "#ffffff")
     values = []
     calls = []
     real_read = palette.read_palette
+    value_event = threading.Event()
+    calls_at_five = threading.Event()
+    stop_flag = threading.Event()
 
     def read(home):
         calls.append(home)
+        if len(calls) >= 5:
+            calls_at_five.set()
         return real_read(home)
 
-    class WatchFinished(Exception):
-        pass
+    def emit(val):
+        values.append(val)
+        value_event.set()
 
-    steps = iter(range(13))
+    # Track spawned inotifywait processes so we can cleanly terminate the watcher thread.
+    procs = []
+    real_popen = palette.subprocess.Popen
 
-    def sleep(_):
-        step = next(steps)
-        if step == 0:
-            override.write_text("[popups\n", encoding="utf-8")
-        if step == 8:
-            assert len(values) == 1  # Keep last good palette.
-            assert len(calls) == 5  # One initial read and four attempts for the broken change.
-            replacement = override.with_suffix(".new")
-            replacement.write_text('[popups]\nbackground = "#777"\n', encoding="utf-8")
-            replacement.replace(override)
-        if step == 10:
-            override.unlink()
-            current = tmp_path / ".local/state/omarchy/current"
-            (current / "theme").rename(current / "old-theme")
-            (current / "theme").mkdir()
-            (current / "theme/colors.toml").write_text(
-                'background = "#ffffff"\nforeground = "#000000"\n', encoding="utf-8",
-            )
-            (current / "theme.generation").write_text("2\n", encoding="utf-8")
-            (current / "theme.name").write_text("next-theme\n", encoding="utf-8")
-        if step == 12:
-            raise WatchFinished
+    def tracked_popen(*args, **kwargs):
+        p = real_popen(*args, **kwargs)
+        procs.append(p)
+        return p
 
     monkeypatch.setattr(palette, "read_palette", read)
-    monkeypatch.setattr(palette.time, "sleep", sleep)
-    with pytest.raises(WatchFinished):
-        palette.watch(tmp_path, values.append)
+    monkeypatch.setattr(palette.subprocess, "Popen", tracked_popen)
 
-    assert [(v["name"], v["surface"]) for v in values] == [
-        ("test-theme", "#000000"), ("test-theme", "#777777"), ("next-theme", "#ffffff"),
-    ]
+    def run_watch():
+        try:
+            palette.watch(tmp_path, emit, retry_delay=0.02, coalesce_delay=0.04)
+        except Exception:
+            if not stop_flag.is_set():
+                raise
+
+    thread = threading.Thread(target=run_watch, daemon=True)
+    thread.start()
+    try:
+        # 1. Initial palette emitted.
+        assert value_event.wait(timeout=3.0), "initial palette not emitted"
+        assert len(values) == 1
+        # Give inotifywait a brief moment to arm watches.
+        deadline = time.monotonic() + 3.0
+        while not procs and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.1)
+
+        # 2. Broken TOML triggers 4 retries and keeps the last good palette.
+        override.write_text("[popups\n", encoding="utf-8")
+        assert calls_at_five.wait(timeout=3.0), f"expected 5 read calls, got {len(calls)}"
+        time.sleep(0.15)
+        assert len(values) == 1  # Keep last good palette.
+        assert len(calls) == 5  # One initial read and four attempts for the broken change.
+
+        # 3. Atomic replacement of override file reloads palette immediately.
+        value_event.clear()
+        replacement = override.with_suffix(".new")
+        replacement.write_text('[popups]\nbackground = "#777"\n', encoding="utf-8")
+        replacement.replace(override)
+        assert value_event.wait(timeout=3.0), "atomic override replacement not detected"
+        assert len(values) == 2
+
+        # 4. Removing override and swapping current/theme directory re-arms and reloads.
+        value_event.clear()
+        override.unlink()
+        current = tmp_path / ".local/state/omarchy/current"
+        (current / "theme").rename(current / "old-theme")
+        (current / "theme").mkdir()
+        (current / "theme/colors.toml").write_text(
+            'background = "#ffffff"\nforeground = "#000000"\n', encoding="utf-8",
+        )
+        (current / "theme.generation").write_text("2\n", encoding="utf-8")
+        (current / "theme.name").write_text("next-theme\n", encoding="utf-8")
+        assert value_event.wait(timeout=3.0), "theme directory swap not detected"
+        # Wait briefly in case a second coalesced read completes.
+        deadline = time.monotonic() + 2.0
+        while values[-1]["name"] != "next-theme" and time.monotonic() < deadline:
+            time.sleep(0.05)
+    finally:
+        stop_flag.set()
+        for p in list(procs):
+            if p.poll() is None:
+                p.terminate()
+        thread.join(timeout=3.0)
+
+    assert (values[0]["name"], values[0]["surface"]) == ("test-theme", "#000000")
+    assert (values[1]["name"], values[1]["surface"]) == ("test-theme", "#777777")
+    assert (values[-1]["name"], values[-1]["surface"]) == ("next-theme", "#ffffff")
 
 
 def test_missing_tomllib_keeps_cli_usable(helper, tmp_path, monkeypatch):

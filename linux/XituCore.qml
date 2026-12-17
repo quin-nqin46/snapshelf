@@ -47,6 +47,10 @@ Scope {
     property int fallingCount: 0
     property bool restored: false
     property int libraryTick: 0
+    property string watchedLiveKey: ""
+
+    onRestoredChanged: if (restored) syncLiveWatch()
+    onVersionChanged: if (restored) syncLiveWatch()
 
     ListModel { id: lineModel }
     property alias line: lineModel
@@ -674,31 +678,53 @@ Scope {
     Timer { id: restartClip; interval: 5000; onTriggered: { clipArmed.armed = false; clipArmed.restart(); clipWatch.running = true; } }
     Timer { id: clipArmed; property bool armed: false; interval: 2000; running: true; onTriggered: armed = true }
 
-    // ---- 文件被删或移走：从绳上取下 ----
-    Timer {
-        interval: 3000
-        running: root.restored
-        repeat: true
-        onTriggered: {
-            var paths = root.livePaths();
-            if (paths.length === 0) return;
-            pruneProc.command = [root.pythonBin, root.helper, "missing"].concat(paths);
-            pruneProc.running = true;
+    // ---- 文件被删或移走：监听绳上文件的唯一父目录，收到删除/移走事件后立即取下 ----
+    function syncLiveWatch() {
+        if (!restored) return;
+        var paths = livePaths();
+        if (paths.length === 0) {
+            watchedLiveKey = "";
+            if (liveWatch.running) liveWatch.running = false;
+            return;
+        }
+        var key = paths.slice().sort().join("\n");
+        if (liveWatch.running && key === watchedLiveKey) return;
+        watchedLiveKey = key;
+        if (!liveWatch.running) {
+            liveWatch.command = [root.pythonBin, root.helper, "run",
+                                 root.pythonBin, root.helper, "watch-live"].concat(paths);
+            liveWatch.running = true;
+        } else {
+            liveWatch.write(JSON.stringify(paths) + "\n");
         }
     }
+
     Process {
-        id: pruneProc
-        stdout: StdioCollector {
-            onStreamFinished: {
-                var gone = text.split("\n").filter(s => s.trim() !== "");
-                if (gone.length === 0) return;
-                for (var i = 0; i < gone.length; i++) {
-                    root.log("文件不见了，取下 " + gone[i]);
-                    root.takeOffPath(gone[i]);
-                }
+        id: liveWatch
+        stdinEnabled: true
+        stdout: SplitParser {
+            onRead: line => {
+                var path = String(line).trim();
+                if (path === "") return;
+                if (root.livePaths().indexOf(path) < 0) return;
+                root.log("文件不见了，取下 " + path);
+                root.takeOffPath(path);
                 root.version++;
                 root.save();
             }
+        }
+        onExited: {
+            if (root.restored && root.livePaths().length > 0)
+                restartLiveWatch.start();
+        }
+    }
+    Timer {
+        id: restartLiveWatch
+        interval: 5000
+        onTriggered: {
+            if (!root.restored || root.livePaths().length === 0) return;
+            root.watchedLiveKey = "";
+            root.syncLiveWatch();
         }
     }
 

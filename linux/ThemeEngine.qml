@@ -546,10 +546,20 @@ Item {
         }
     }
 
+    readonly property string schemeFilePath: engine.stateDir + "/caelestia/scheme.json"
+    readonly property var themeWatchPaths: {
+        var list = [schemeFilePath];
+        if (accentQmlPath !== "")
+            list.push(accentQmlPath);
+        if (accentStatePath !== "")
+            list.push(accentStatePath);
+        return list;
+    }
+
     FileView {
         id: accentQml
         path: engine.accentQmlPath
-        blockLoading: true
+        blockLoading: false
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
@@ -559,7 +569,7 @@ Item {
     FileView {
         id: accentState
         path: engine.accentStatePath
-        blockLoading: true
+        blockLoading: false
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
@@ -568,13 +578,43 @@ Item {
 
     FileView {
         id: schemeFile
-        path: engine.stateDir + "/caelestia/scheme.json"
-        blockLoading: true
+        path: engine.schemeFilePath
+        blockLoading: false
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
         onLoaded: engine.applyScheme(text())
         onLoadFailed: if (engine.caelestiaPalette) engine.applyScheme("")
+    }
+
+    // scheme.json 与外部 accent 文件可能通过原子重命名替换，监听父目录以立即重载。
+    Process {
+        id: themeFilesWatch
+        running: engine.themeWatchPaths.length > 0
+        command: [engine.pythonBin, engine.helper, "run",
+                  engine.pythonBin, engine.helper, "watch-files"].concat(engine.themeWatchPaths)
+        stdout: SplitParser {
+            onRead: line => {
+                var p = String(line).trim();
+                if (p === engine.schemeFilePath)
+                    schemeFile.reload();
+                else if (engine.accentQmlPath !== "" && p === engine.accentQmlPath)
+                    accentQml.reload();
+                else if (engine.accentStatePath !== "" && p === engine.accentStatePath)
+                    accentState.reload();
+            }
+        }
+        onExited: if (engine.themeWatchPaths.length > 0) restartThemeFilesWatch.start()
+    }
+    Timer {
+        id: restartThemeFilesWatch
+        interval: 5000
+        onTriggered: {
+            if (engine.themeWatchPaths.length === 0) return;
+            themeFilesWatch.running = true;
+            schemeFile.reload();
+            engine.reloadAccent();
+        }
     }
 
     FileView {
@@ -594,19 +634,15 @@ Item {
         stdout: SplitParser {
             onRead: name => { if (name === "kdeglobals") kdeGlobals.reload(); }
         }
+        onExited: if (engine.followKde) restartKdeWatch.start()
     }
-
     Timer {
+        id: restartKdeWatch
         interval: 5000
-        running: true
-        repeat: true
         onTriggered: {
-            engine.reloadAccent();
-            schemeFile.reload();
-            if (engine.followKde && !kdeWatch.running) {
-                kdeWatch.running = true;
-                kdeGlobals.reload();
-            }
+            if (!engine.followKde) return;
+            kdeWatch.running = true;
+            kdeGlobals.reload();
         }
     }
 
