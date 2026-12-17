@@ -17,7 +17,9 @@
   scan                   列出图库里系图自己的文件，一行 JSON：items（path/source/time/favorite/size，时间倒序）、
                          retention、occupied、capture。不读文件内容
   favorite <路径> <0|1>  收藏或取消。在「收藏」和对应月份文件夹之间移动，重名按原版另起 _n。只对 IsOwned 生效，输出新路径
+  favorite-batch         从 stdin 读 JSON 数组 [{"path","want"}]，一次加锁批量收藏/取消，输出 JSON 结果数组
   trash <路径>           把系图自己的文件放进回收站（gio trash）。别的路径拒绝，退出码 1
+  trash-batch            从 stdin 读 JSON 路径数组，校验归属后分批调用 gio trash，输出 JSON 结果数组
   sweep [绳上路径]...    过期清理（同 Windows Retention.cs）：超过 RetentionDays、没收藏、不在绳上的进回收站，
                          输出清理张数。RetentionDays 为 0（永久）时什么也不做
   reveal <路径>          在文件管理器中显示。只对 IsOwned 生效
@@ -67,7 +69,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -1177,40 +1179,182 @@ def _with_import_lock(fn):
         return fn()
 
 
+TRASH_CHUNK_SIZE = 200
+
+
+def _favorite_one(path, want):
+    """移动单个归属图库的文件到「收藏」或对应月份文件夹。调用方须已持有 import.lock。"""
+    if not isinstance(path, (str, os.PathLike)) or not path or not is_owned(path):
+        return None, "不是图库自己的文件，拒绝收藏"
+    try:
+        src = Path(path).resolve()
+    except (OSError, RuntimeError) as e:
+        return None, str(e)
+    if not is_owned(src) or not src.is_file():
+        return None, "不是图库自己的文件，拒绝收藏"
+    if want == (src.parent.name == FAVORITES):
+        return str(src), ""
+    parsed = _stamp_of(src.name)
+    if not parsed:
+        return None, "不是图库自己的文件，拒绝收藏"
+    when, label = parsed
+    root = library_root()
+    dest_dir = (root / FAVORITES) if want else (root / when.strftime("%Y-%m"))
+    try:
+        dest_dir.mkdir(exist_ok=True)
+        if dest_dir.is_symlink() or dest_dir.resolve(strict=True).parent != root.resolve(strict=True):
+            return None, "目标目录不是图库直属目录，拒绝移动"
+        # 固定目标目录，避免检查后目录被换成指向图库外的链接。
+        fd = os.open(dest_dir, os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", os.O_RDONLY))
+        try:
+            dest = dest_dir / src.name
+            if dest.exists():
+                dest = unique_named(dest_dir, label, when)
+            os.rename(src, dest.name, dst_dir_fd=fd)
+        finally:
+            os.close(fd)
+        resolved = str(dest.resolve())
+    except (OSError, RuntimeError) as e:
+        return None, str(e)
+    log(("收藏 " if want else "取消收藏 ") + str(dest))
+    return resolved, ""
+
+
 def cmd_favorite(path, flag):
     if flag not in ("0", "1"):
         print("favorite 的第二个参数是 0 或 1", file=sys.stderr)
         return 1
 
     def go():
-        if not is_owned(path):
-            print("不是图库自己的文件，拒绝收藏", file=sys.stderr)
+        dest, err = _favorite_one(path, flag == "1")
+        if err:
+            print(err, file=sys.stderr)
             return 1
-        src = Path(path).resolve()
-        if not is_owned(src) or not src.is_file():
-            print("不是图库自己的文件，拒绝收藏", file=sys.stderr)
-            return 1
-        want = flag == "1"
-        if want == (src.parent.name == FAVORITES):
-            print(src)
-            return 0
-        parsed = _stamp_of(src.name)
-        if not parsed:
-            print("不是图库自己的文件，拒绝收藏", file=sys.stderr)
-            return 1
-        when, label = parsed
-        root = library_root()
-        dest_dir = (root / FAVORITES) if want else (root / when.strftime("%Y-%m"))
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / src.name
-        if dest.exists():
-            dest = unique_named(dest_dir, label, when)
-        src.rename(dest)
-        log(("收藏 " if want else "取消收藏 ") + str(dest))
-        print(dest.resolve())
+        print(dest)
         return 0
 
     return _with_import_lock(go)
+
+
+def cmd_favorite_batch(raw_input=None):
+    text = sys.stdin.read() if raw_input is None else raw_input
+    try:
+        items = json.loads(text)
+    except ValueError as e:
+        msg = f"favorite-batch 输入不是有效 JSON：{e}"
+        log(msg)
+        print(msg, file=sys.stderr)
+        return 1
+    if not isinstance(items, list):
+        msg = "favorite-batch 输入必须是 JSON 数组"
+        log(msg)
+        print(msg, file=sys.stderr)
+        return 1
+    if not items:
+        sys.stdout.write("[]\n")
+        return 0
+
+    def go():
+        results = []
+        for item in items:
+            if not isinstance(item, dict):
+                err = "favorite-batch 项必须是对象"
+                log(err)
+                print(err, file=sys.stderr)
+                results.append({"old": "", "new": "", "ok": False, "error": err})
+                continue
+            raw_path = item.get("path", "")
+            raw_want = item.get("want")
+            if isinstance(raw_want, bool):
+                want = raw_want
+            elif raw_want in ("0", "1"):
+                want = raw_want == "1"
+            else:
+                err = "favorite-batch 的 want 必须是布尔值或 0/1"
+                log(f"{err}: {raw_path}")
+                print(err, file=sys.stderr)
+                results.append({"old": str(raw_path) if raw_path is not None else "", "new": "", "ok": False, "error": err})
+                continue
+            if not isinstance(raw_path, str) or not raw_path:
+                err = "不是图库自己的文件，拒绝收藏"
+                log(f"{err}: {raw_path}")
+                print(err, file=sys.stderr)
+                results.append({"old": str(raw_path) if raw_path is not None else "", "new": "", "ok": False, "error": err})
+                continue
+            try:
+                dest, err = _favorite_one(raw_path, want)
+            except OSError as e:
+                dest, err = None, str(e)
+            if err:
+                log(f"批量收藏失败 {raw_path}: {err}")
+                print(f"{raw_path}: {err}", file=sys.stderr)
+                results.append({"old": raw_path, "new": "", "ok": False, "error": err})
+            else:
+                results.append({"old": raw_path, "new": dest, "ok": True, "error": ""})
+        return results
+
+    results = _with_import_lock(go)
+    json.dump(results, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+    return 0
+
+
+def _gio_trash(paths):
+    result = subprocess.run(["gio", "trash", *paths], capture_output=True, text=True)
+    if result.returncode:
+        return (result.stderr or result.stdout or "").strip() or "无法放入回收站"
+    return ""
+
+
+def _trash_paths(paths, chunk_size=TRASH_CHUNK_SIZE):
+    """gio 可能只移走部分文件。失败时只重试仍指向原文件的路径。"""
+    trashed = []
+    errors = {}
+    items = list(dict.fromkeys(map(str, paths)))
+    for i in range(0, len(items), chunk_size):
+        with ExitStack() as stack:
+            originals = {}
+            for path in items[i:i + chunk_size]:
+                try:
+                    # 保留句柄，避免 unlink 后同名新文件复用原 inode。
+                    fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_NOFOLLOW)
+                    stack.callback(os.close, fd)
+                    originals[path] = os.fstat(fd)
+                except OSError as e:
+                    errors[path] = str(e)
+            if not originals:
+                continue
+            try:
+                error = _gio_trash(originals)
+            except OSError as e:
+                errors.update(dict.fromkeys(originals, str(e)))
+                continue
+            if not error:
+                trashed.extend(originals)
+                continue
+            for path, original in originals.items():
+                try:
+                    current = os.lstat(path)
+                except FileNotFoundError:
+                    trashed.append(path)
+                    continue
+                except OSError as e:
+                    errors[path] = str(e)
+                    continue
+                if not os.path.samestat(original, current):
+                    errors[path] = "文件已被替换，跳过删除"
+                    continue
+                try:
+                    reason = error if len(originals) == 1 else _gio_trash([path])
+                except OSError as e:
+                    reason = str(e)
+                if reason:
+                    errors[path] = reason
+                else:
+                    trashed.append(path)
+    for path, reason in errors.items():
+        log(f"无法放入回收站 {path}: {reason}")
+    return trashed, errors
 
 
 def cmd_trash(path):
@@ -1221,14 +1365,80 @@ def cmd_trash(path):
     if not is_owned(src) or not src.is_file():
         print("不是图库自己的文件，拒绝删除", file=sys.stderr)
         return 1
-    result = subprocess.run(["gio", "trash", str(src)], capture_output=True, text=True)
-    if result.returncode != 0:
-        err = (result.stderr or result.stdout or "无法放入回收站").strip()
-        log("无法放入回收站: " + err)
+    _, errors = _trash_paths([src])
+    if errors:
+        err = errors[str(src)]
         print(err, file=sys.stderr)
         return 1
     log("图库进回收站 " + str(src))
     print(src)
+    return 0
+
+
+def cmd_trash_batch(raw_input=None):
+    text = sys.stdin.read() if raw_input is None else raw_input
+    try:
+        paths = json.loads(text)
+    except ValueError as e:
+        msg = f"trash-batch 输入不是有效 JSON：{e}"
+        log(msg)
+        print(msg, file=sys.stderr)
+        return 1
+    if not isinstance(paths, list):
+        msg = "trash-batch 输入必须是 JSON 数组"
+        log(msg)
+        print(msg, file=sys.stderr)
+        return 1
+    if not paths:
+        sys.stdout.write("[]\n")
+        return 0
+
+    results = [None] * len(paths)
+    valid_entries = []
+    unique_srcs = []
+    seen_srcs = set()
+
+    for idx, raw in enumerate(paths):
+        if not isinstance(raw, str) or not raw or not is_owned(raw):
+            err = "不是图库自己的文件，拒绝删除"
+            log(f"批量删除拒绝 {raw}: {err}")
+            print(f"{raw}: {err}", file=sys.stderr)
+            results[idx] = {"path": str(raw) if raw is not None else "", "ok": False, "error": err}
+            continue
+        try:
+            src = Path(raw).resolve()
+        except (OSError, RuntimeError) as e:
+            err = str(e)
+            log(f"批量删除失败 {raw}: {err}")
+            print(f"{raw}: {err}", file=sys.stderr)
+            results[idx] = {"path": raw, "ok": False, "error": err}
+            continue
+        if not is_owned(src) or not src.is_file():
+            err = "不是图库自己的文件，拒绝删除"
+            log(f"批量删除拒绝 {raw}: {err}")
+            print(f"{raw}: {err}", file=sys.stderr)
+            results[idx] = {"path": raw, "ok": False, "error": err}
+            continue
+        src_str = str(src)
+        valid_entries.append((idx, raw, src_str))
+        if src_str not in seen_srcs:
+            seen_srcs.add(src_str)
+            unique_srcs.append(src_str)
+
+    trashed_list, errors = _trash_paths(unique_srcs)
+    trashed_set = set(trashed_list)
+    for src_str in trashed_list:
+        log("图库进回收站 " + src_str)
+    for idx, raw, src_str in valid_entries:
+        if src_str in trashed_set:
+            results[idx] = {"path": raw, "ok": True, "error": ""}
+        else:
+            err = errors.get(src_str, "无法放入回收站")
+            print(f"{raw}: {err}", file=sys.stderr)
+            results[idx] = {"path": raw, "ok": False, "error": err}
+
+    json.dump(results, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
     return 0
 
 
@@ -1251,7 +1461,7 @@ def cmd_sweep(keep):
             keep_set.add(str(Path(k).resolve()))
         except (OSError, RuntimeError):
             keep_set.add(k)
-    n = 0
+    expired = []
     for path in owned_files(library_root()):
         if path.parent.name == FAVORITES or path.is_symlink():
             continue
@@ -1266,11 +1476,9 @@ def cmd_sweep(keep):
             continue
         if not path.is_file() or not is_owned(path):
             continue
-        result = subprocess.run(["gio", "trash", str(path)], capture_output=True, text=True)
-        if result.returncode != 0:
-            log("无法放入回收站: " + (result.stderr or result.stdout or "").strip())
-            continue
-        n += 1
+        expired.append(path)
+    trashed, _errors = _trash_paths(expired)
+    n = len(trashed)
     log(f"清理过期 {n} 张")
     print(n)
     return 0
@@ -2132,8 +2340,12 @@ def main(argv):
             return cmd_scan()
         if cmd == "favorite":
             return cmd_favorite(args[0], args[1] if len(args) > 1 else "")
+        if cmd == "favorite-batch":
+            return cmd_favorite_batch()
         if cmd == "trash":
             return cmd_trash(args[0])
+        if cmd == "trash-batch":
+            return cmd_trash_batch()
         if cmd == "sweep":
             return cmd_sweep(args)
         if cmd == "reveal":

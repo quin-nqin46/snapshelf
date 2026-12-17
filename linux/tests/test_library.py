@@ -931,3 +931,258 @@ def test_save_dialog_prefers_zenity(helper):
     assert cmd[0] == "zenity" and "--save" in cmd and "--filename=/p/a.png" in cmd
     cmd = helper.save_dialog_command("/p/a.png", lambda n: "/usr/bin/kdialog" if n == "kdialog" else None)
     assert cmd[:3] == ["kdialog", "--getsavefilename", "/p/a.png"]
+
+
+# ---- 批量收藏 / 批量删除 / 批量过期清理 ----
+
+def test_favorite_batch_round_trip_acquires_lock_once(helper, library, monkeypatch, capsys):
+    files = [put(helper, (20 + i, 1, 2), when=datetime(2026, 3, 4, 5, 6, i)) for i in range(5)]
+    lock_calls = []
+    real_lock = helper._with_import_lock
+
+    def counting_lock(fn):
+        lock_calls.append(1)
+        return real_lock(fn)
+
+    monkeypatch.setattr(helper, "_with_import_lock", counting_lock)
+    payload = json.dumps([{"path": str(p), "want": True} for p in files])
+    assert helper.cmd_favorite_batch(payload) == 0
+    assert len(lock_calls) == 1
+    results = json.loads(capsys.readouterr().out)
+    assert len(results) == 5
+    for p, res in zip(files, results):
+        expected = (library / "收藏" / p.name).resolve()
+        assert res == {"old": str(p), "new": str(expected), "ok": True, "error": ""}
+        assert expected.exists() and not p.exists()
+
+    # 取消收藏
+    unfav_payload = json.dumps([{"path": res["new"], "want": False} for res in results])
+    assert helper.cmd_favorite_batch(unfav_payload) == 0
+    assert len(lock_calls) == 2
+    back = json.loads(capsys.readouterr().out)
+    for p, res in zip(files, back):
+        assert res["ok"] is True
+        assert res["new"] == str(p.resolve())
+        assert p.exists()
+
+
+def test_favorite_batch_partial_failure_and_clash(helper, library, tmp_path, capsys):
+    a = put(helper, (30, 0, 1), when=datetime(2026, 3, 4, 6, 0, 1))
+    b = put(helper, (30, 0, 2), when=datetime(2026, 3, 4, 6, 0, 2))
+    (library / "收藏").mkdir(exist_ok=True)
+    (library / "收藏" / b.name).write_bytes(b"existing")
+    foreign = tmp_path / "截图_20260304_060003.png"
+    foreign.write_bytes(make_image())
+    missing = library / "2026-03" / "截图_20260304_060004.png"
+
+    payload = json.dumps([
+        {"path": str(a), "want": True},
+        {"path": str(foreign), "want": True},
+        {"path": str(missing), "want": True},
+        {"path": str(b), "want": True},
+    ])
+    assert helper.cmd_favorite_batch(payload) == 0
+    captured = capsys.readouterr()
+    results = json.loads(captured.out)
+    assert [r["ok"] for r in results] == [True, False, False, True]
+    assert results[0]["new"] == str((library / "收藏" / a.name).resolve())
+    assert results[1]["error"] != "" and foreign.exists()
+    assert results[2]["error"] != ""
+    assert results[3]["new"].endswith("_2.png")
+    assert Path(results[3]["new"]).exists()
+    assert "批量收藏失败" in helper.LOG_FILE.read_text(encoding="utf-8")
+
+
+def test_favorite_batch_main_reads_stdin(helper, library, monkeypatch, capsys):
+    import io
+    p = put(helper, (31, 0, 1))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps([{"path": str(p), "want": True}])))
+    assert helper.main(["favorite-batch"]) == 0
+    results = json.loads(capsys.readouterr().out)
+    assert len(results) == 1 and results[0]["ok"] is True
+    assert Path(results[0]["new"]).parent.name == "收藏"
+
+
+def test_favorite_batch_invalid_payload(helper, library, capsys):
+    assert helper.cmd_favorite_batch("{bad") == 1
+    assert helper.cmd_favorite_batch("{}") == 1
+    assert helper.cmd_favorite_batch("[]") == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+
+def test_trash_batch_invokes_gio_once(helper, library, monkeypatch, capsys):
+    files = [put(helper, (40 + i, 2, 3), when=datetime(2026, 3, 4, 7, 0, i)) for i in range(10)]
+    seen = _fake_gio(monkeypatch)
+    assert helper.cmd_trash_batch(json.dumps([str(p) for p in files])) == 0
+    assert len(seen) == 1
+    assert seen[0] == ["gio", "trash", *[str(p.resolve()) for p in files]]
+    results = json.loads(capsys.readouterr().out)
+    assert results == [{"path": str(p), "ok": True, "error": ""} for p in files]
+
+
+def test_trash_batch_chunks_at_200(helper, library, monkeypatch, capsys):
+    files = []
+    month = library / "2026-03"
+    month.mkdir(exist_ok=True)
+    for i in range(205):
+        p = month / f"截图_20260304_{i // 3600:02d}{(i // 60) % 60:02d}{i % 60:02d}.png"
+        p.write_bytes(b"x")
+        files.append(p)
+    seen = _fake_gio(monkeypatch)
+    assert helper.cmd_trash_batch(json.dumps([str(p) for p in files])) == 0
+    assert len(seen) == 2
+    assert len(seen[0]) == 2 + 200
+    assert len(seen[1]) == 2 + 5
+    results = json.loads(capsys.readouterr().out)
+    assert len(results) == 205 and all(r["ok"] for r in results)
+
+
+def test_trash_batch_partial_failure_rejects_foreign_and_missing(helper, library, tmp_path, monkeypatch, capsys):
+    a = put(helper, (41, 0, 1), when=datetime(2026, 3, 4, 8, 0, 1))
+    b = put(helper, (41, 0, 2), when=datetime(2026, 3, 4, 8, 0, 2))
+    foreign = tmp_path / "outside.png"
+    foreign.write_bytes(b"x")
+    missing = library / "2026-03" / "截图_20260304_080003.png"
+    seen = _fake_gio(monkeypatch)
+
+    payload = json.dumps([str(a), str(foreign), str(missing), str(b)])
+    assert helper.cmd_trash_batch(payload) == 0
+    assert seen == [["gio", "trash", str(a.resolve()), str(b.resolve())]]
+    results = json.loads(capsys.readouterr().out)
+    assert [r["ok"] for r in results] == [True, False, False, True]
+    assert foreign.exists()
+    assert "批量删除拒绝" in helper.LOG_FILE.read_text(encoding="utf-8")
+
+
+def test_trash_batch_chunk_failure_falls_back_per_file(helper, library, monkeypatch, capsys):
+    a = put(helper, (42, 0, 1), when=datetime(2026, 3, 4, 9, 0, 1))
+    bad = put(helper, (42, 0, 2), when=datetime(2026, 3, 4, 9, 0, 2))
+    c = put(helper, (42, 0, 3), when=datetime(2026, 3, 4, 9, 0, 3))
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(cmd)
+        if str(bad.resolve()) in cmd:
+            return SimpleNamespace(returncode=1, stdout="", stderr="permission denied")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert helper.cmd_trash_batch(json.dumps([str(a), str(bad), str(c)])) == 0
+    # 1 次整批调用失败 + 3 次逐个回退调用
+    assert len(seen) == 4
+    assert seen[0] == ["gio", "trash", str(a.resolve()), str(bad.resolve()), str(c.resolve())]
+    results = json.loads(capsys.readouterr().out)
+    assert [r["ok"] for r in results] == [True, False, True]
+    assert "permission denied" in results[1]["error"]
+    assert "permission denied" in helper.LOG_FILE.read_text(encoding="utf-8")
+
+
+def test_trash_batch_main_reads_stdin(helper, library, monkeypatch, capsys):
+    import io
+    p = put(helper, (43, 0, 1))
+    seen = _fake_gio(monkeypatch)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps([str(p)])))
+    assert helper.main(["trash-batch"]) == 0
+    assert seen == [["gio", "trash", str(p.resolve())]]
+    results = json.loads(capsys.readouterr().out)
+    assert results == [{"path": str(p), "ok": True, "error": ""}]
+
+
+def test_sweep_batches_expired_into_single_gio_call(helper, library, monkeypatch, capsys):
+    expired = [
+        _old(helper, library, f"截图_20200101_{i // 3600:02d}{(i // 60) % 60:02d}{i % 60:02d}.png")
+        for i in range(50)
+    ]
+    now = time.time()
+    monkeypatch.setattr(helper, "time", SimpleNamespace(time=lambda: now + 31 * 86400))
+    seen = _fake_gio(monkeypatch)
+    assert helper.cmd_sweep([]) == 0
+    assert capsys.readouterr().out.strip() == "50"
+    assert len(seen) == 1
+    assert seen[0][:2] == ["gio", "trash"]
+    assert set(seen[0][2:]) == {str(p) for p in expired}
+
+
+def test_sweep_chunk_failure_falls_back_and_counts_succeeded(helper, library, monkeypatch, capsys):
+    a = _old(helper, library, "截图_20200101_000001.png")
+    bad = _old(helper, library, "截图_20200101_000002.png")
+    c = _old(helper, library, "截图_20200101_000003.png")
+    now = time.time()
+    monkeypatch.setattr(helper, "time", SimpleNamespace(time=lambda: now + 31 * 86400))
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(cmd)
+        if str(bad) in cmd:
+            return SimpleNamespace(returncode=1, stdout="", stderr="locked")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert helper.cmd_sweep([]) == 0
+    assert capsys.readouterr().out.strip() == "2"
+    assert len(seen) == 4
+    assert "locked" in helper.LOG_FILE.read_text(encoding="utf-8")
+
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_trash_batch_retries_only_original_survivors(helper, library, monkeypatch, capsys, replace):
+    a, b, c = [put(helper, (80, i, 1), when=WHEN.replace(second=i)) for i in range(3)]
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd[2:])
+        if len(calls) == 1:
+            a.unlink()
+            c.unlink()
+            if replace:
+                a.write_bytes(b"replacement")
+            return SimpleNamespace(returncode=1, stderr="partial")
+        assert cmd[2:] == [str(b.resolve())]
+        b.unlink()
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert helper.cmd_trash_batch(json.dumps(list(map(str, (a, b, c))))) == 0
+    results = json.loads(capsys.readouterr().out)
+    assert len(calls) == 2
+    assert [r["ok"] for r in results] == [not replace, True, True]
+    if replace:
+        assert a.read_bytes() == b"replacement"
+        assert "替换" in results[0]["error"]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_trash_batch_reports_launch_error(helper, library, monkeypatch, capsys, fallback):
+    paths = [str(put(helper, (90, i, 1), when=WHEN.replace(second=i))) for i in range(2)]
+
+    def run(cmd, **kwargs):
+        if fallback and len(cmd) > 3:
+            return SimpleNamespace(returncode=1, stderr="partial")
+        raise OSError("gio unavailable")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert helper.cmd_trash_batch(json.dumps(paths)) == 0
+    assert json.loads(capsys.readouterr().out) == [
+        {"path": p, "ok": False, "error": "gio unavailable"} for p in paths
+    ]
+
+
+@pytest.mark.parametrize("want", [True, False])
+def test_favorite_rejects_symlink_destination(helper, library, tmp_path, monkeypatch, capsys, want):
+    src = put(helper, (91, 1, 1))
+    target = library / "收藏"
+    if not want:
+        target.mkdir()
+        month = src.parent
+        src = src.rename(target / src.name)
+        month.rmdir()
+        target = month
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target.symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr(os, "rename", lambda *a, **kw: pytest.fail("unexpected rename"))
+    assert helper.cmd_favorite_batch(json.dumps([{"path": str(src), "want": want}])) == 0
+    result, = json.loads(capsys.readouterr().out)
+    assert not result["ok"] and result["error"]
+    assert src.exists() and not list(outside.iterdir())

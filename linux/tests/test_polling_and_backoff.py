@@ -262,3 +262,40 @@ assert.equal(pruneDelay,1000);
 assert.equal(pruneTimeout.running,false);
 """
     subprocess.run(["node", "-"], input=script, text=True, check=True)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires node")
+def test_batch_jobs_protect_paths_and_save_once():
+    source = (LINUX_DIR / "XituCore.qml").read_text(encoding="utf-8")
+    script = ""
+    for name in ("setFavorites", "relocate", "takeOffPath"):
+        start = source.index("function " + name + "(")
+        script += source[start:source.index("{", start)] + _body(source, start) + "\n"
+    for job in ("favJob", "trashJob"):
+        block = _qml_block(source, "Component", job)
+        script += f"function {job}Done(text) " + _body(block, block.index("onStreamFinished:")) + "\n"
+    script += """
+const assert = require('node:assert/strict');
+const root = globalThis, favProc = {}, saves = [];
+const rows = [{path:'a'}, {path:'b'}];
+const favJob = {createObject(_, props){Object.assign(favProc, props)}};
+const lineModel = {count:2, get:i=>rows[i], setProperty(i,k,v){
+    assert.deepEqual(movingPaths,['a','b']);
+    rows[i][k]=v;
+}};
+function takeOff(i){rows[i].gone=true}
+Object.assign(root, {movingPaths:[], version:0, libraryTick:0, restored:true,
+    relocate, takeOffPath, save(){saves.push(rows.filter(r=>!r.gone).map(r=>r.path))}});
+setFavorites(rows.map(r=>({path:r.path,want:true})));
+assert.deepEqual(movingPaths,['a','b']);
+favJobDone('[{"old":"a","new":"x","ok":true},{"old":"b","new":"y","ok":true}]');
+assert.deepEqual(movingPaths,[]);
+assert.deepEqual(saves,[['x','y']]);
+assert.deepEqual([version,libraryTick],[1,1]);
+trashJobDone('[{"path":"x","ok":true},{"path":"y","ok":true}]');
+assert.deepEqual(saves,[['x','y'],[]]);
+assert.deepEqual([version,libraryTick],[2,2]);
+trashJobDone('[{"path":"x","ok":true}]');
+assert.deepEqual([version,libraryTick,saves.length],[2,3,2]);
+"""
+    subprocess.run(["node", "-"], input=script, text=True, check=True)
