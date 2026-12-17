@@ -406,7 +406,41 @@ public sealed class LibraryHashIndexTests : IDisposable
         var baselineMs = sw.Elapsed.TotalMilliseconds;
         Assert.Equal(fileCount, baselineHashes);
 
-        // Post-fix: warm initial scan
+        // Post-fix: cold start with persistent cache vs warm start
+        var cacheFile = Path.Combine(_sandbox, "bench-hash-index.json");
+        var coldHashes = 0;
+        var coldIndex = new LibraryHashIndex(
+            hashFile: path =>
+            {
+                Interlocked.Increment(ref coldHashes);
+                return LibraryHashIndex.ComputeFileHash(path);
+            },
+            cachePath: () => cacheFile);
+
+        sw.Restart();
+        Assert.True(coldIndex.EnsureScan(root));
+        sw.Stop();
+        var coldStartMs = sw.Elapsed.TotalMilliseconds;
+        Assert.Equal(fileCount, coldHashes);
+        Assert.True(File.Exists(cacheFile));
+
+        var warmHashes = 0;
+        var warmIndex = new LibraryHashIndex(
+            hashFile: path =>
+            {
+                Interlocked.Increment(ref warmHashes);
+                return LibraryHashIndex.ComputeFileHash(path);
+            },
+            cachePath: () => cacheFile);
+
+        sw.Restart();
+        Assert.True(warmIndex.EnsureScan(root));
+        sw.Stop();
+        var warmStartMs = sw.Elapsed.TotalMilliseconds;
+        Assert.Equal(0, warmHashes);
+        Assert.Equal(fileCount, warmIndex.Count);
+
+        // Post-fix: self-write (ImportPng -> Remember -> watcher event)
         var hashes = 0;
         var index = new LibraryHashIndex(hashFile: path =>
         {
@@ -416,7 +450,6 @@ public sealed class LibraryHashIndexTests : IDisposable
         Assert.True(index.EnsureScan(root));
         Assert.Equal(fileCount, hashes);
 
-        // Post-fix: self-write (ImportPng -> Remember -> watcher event)
         hashes = 0;
         var selfPath = Path.Combine(month, "截图_20261201_000000_1001.png");
         BitConverter.TryWriteBytes(payload, 1001);
@@ -455,9 +488,488 @@ public sealed class LibraryHashIndexTests : IDisposable
 
         _output.WriteLine(
             $"1,000-file benchmark | Baseline full rescan: {baselineHashes} hashes in {baselineMs:F2} ms | " +
+            $"Cold start (persisting): {coldHashes} hashes in {coldStartMs:F2} ms | " +
+            $"Warm start (cached): {warmHashes} hashes in {warmStartMs:F2} ms | " +
             $"Self-write reconcile: {selfWriteHashes} hashes in {selfWriteMs:F2} ms | " +
             $"External edit reconcile: {externalEditHashes} hash in {externalEditMs:F2} ms | " +
             $"Overflow metadata-checked reconcile (0 changes): {hashes} hashes in {overflowMs:F2} ms");
+    }
+
+    [Fact]
+    public void WarmStartReusesPersistedCacheWithZeroHashesAndFlushesRememberedEntries()
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        var file1 = WriteOwnedPng(month, "截图_20261201_000001.png", "alpha");
+        var file2 = WriteOwnedPng(month, "截图_20261201_000002.png", "beta");
+        var cacheFile = Path.Combine(_sandbox, "cache", "hash-index.json");
+
+        var coldHashes = 0;
+        var first = new LibraryHashIndex(
+            hashFile: path =>
+            {
+                Interlocked.Increment(ref coldHashes);
+                return LibraryHashIndex.ComputeFileHash(path);
+            },
+            cachePath: () => cacheFile);
+
+        Assert.True(first.EnsureScan(root));
+        Assert.Equal(2, coldHashes);
+        Assert.True(File.Exists(cacheFile));
+
+        // Second launch reuses persisted cache with 0 hashes
+        var warmHashes = 0;
+        var second = new LibraryHashIndex(
+            hashFile: path =>
+            {
+                Interlocked.Increment(ref warmHashes);
+                return LibraryHashIndex.ComputeFileHash(path);
+            },
+            cachePath: () => cacheFile);
+
+        Assert.True(second.EnsureScan(root));
+        Assert.Equal(0, warmHashes);
+        Assert.Equal(2, second.Count);
+        Assert.True(second.TryGetPath(Sha256("alpha"), out var alphaPath));
+        Assert.Equal(file1, alphaPath);
+        Assert.True(second.TryGetPath(Sha256("beta"), out var betaPath));
+        Assert.Equal(file2, betaPath);
+
+        // Remember does not write synchronously inside Gate; FlushCache persists before exit
+        var file3 = WriteOwnedPng(month, "截图_20261201_000003.png", "gamma");
+        second.Remember(Sha256("gamma"), file3);
+        second.FlushCache();
+
+        var thirdHashes = 0;
+        var third = new LibraryHashIndex(
+            hashFile: path =>
+            {
+                Interlocked.Increment(ref thirdHashes);
+                return LibraryHashIndex.ComputeFileHash(path);
+            },
+            cachePath: () => cacheFile);
+
+        Assert.True(third.EnsureScan(root));
+        Assert.Equal(0, thirdHashes);
+        Assert.Equal(3, third.Count);
+        Assert.True(third.TryGetPath(Sha256("gamma"), out var gammaPath));
+        Assert.Equal(file3, gammaPath);
+    }
+
+    [Fact]
+    public void WarmStartInvalidatesModifiedMtimeAndSizeEntries()
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        var unchanged = WriteOwnedPng(month, "截图_20261201_000001.png", "unchanged");
+        var mtimeChanged = WriteOwnedPng(month, "截图_20261201_000002.png", "same-len-1");
+        var sizeChanged = WriteOwnedPng(month, "截图_20261201_000003.png", "short");
+        var deleted = WriteOwnedPng(month, "截图_20261201_000004.png", "to-delete");
+        var cacheFile = Path.Combine(_sandbox, "invalidation-cache.json");
+
+        var first = new LibraryHashIndex(cachePath: () => cacheFile);
+        Assert.True(first.EnsureScan(root));
+        Assert.Equal(4, first.Count);
+
+        // Modify mtime (same length, different content)
+        File.WriteAllText(mtimeChanged, "same-len-2");
+        File.SetLastWriteTimeUtc(mtimeChanged, DateTime.UtcNow.AddSeconds(15));
+
+        // Modify size (preserve original mtime to specifically test size invalidation)
+        var originalMtime = File.GetLastWriteTimeUtc(sizeChanged);
+        File.WriteAllText(sizeChanged, "much-longer-content");
+        File.SetLastWriteTimeUtc(sizeChanged, originalMtime);
+
+        // Delete one file
+        File.Delete(deleted);
+
+        var rehashed = new List<string>();
+        var second = new LibraryHashIndex(
+            hashFile: path =>
+            {
+                lock (rehashed) rehashed.Add(path);
+                return LibraryHashIndex.ComputeFileHash(path);
+            },
+            cachePath: () => cacheFile);
+
+        Assert.True(second.EnsureScan(root));
+        Assert.Equal(2, rehashed.Count);
+        Assert.Contains(mtimeChanged, rehashed);
+        Assert.Contains(sizeChanged, rehashed);
+        Assert.DoesNotContain(unchanged, rehashed);
+        Assert.Equal(3, second.Count);
+        Assert.True(second.TryGetPath(Sha256("unchanged"), out var unchangedMapped));
+        Assert.Equal(unchanged, unchangedMapped);
+        Assert.True(second.TryGetPath(Sha256("same-len-2"), out var mtimeMapped));
+        Assert.Equal(mtimeChanged, mtimeMapped);
+        Assert.True(second.TryGetPath(Sha256("much-longer-content"), out var sizeMapped));
+        Assert.Equal(sizeChanged, sizeMapped);
+        Assert.False(second.TryGetEntry(deleted, out _));
+    }
+
+    [Fact]
+    public void RootChangeInvalidatesCacheAndOverwritesWithNewRoot()
+    {
+        var rootA = CreateLibraryRoot();
+        var monthA = Directory.CreateDirectory(Path.Combine(rootA, "2026-12")).FullName;
+        WriteOwnedPng(monthA, "截图_20261201_000001.png", "root-a-file");
+
+        var rootB = CreateLibraryRoot();
+        var monthB = Directory.CreateDirectory(Path.Combine(rootB, "2026-12")).FullName;
+        var fileB = WriteOwnedPng(monthB, "截图_20261201_000002.png", "root-b-file");
+
+        var cacheFile = Path.Combine(_sandbox, "root-change-cache.json");
+
+        var indexA = new LibraryHashIndex(cachePath: () => cacheFile);
+        Assert.True(indexA.EnsureScan(rootA));
+        Assert.True(File.Exists(cacheFile));
+
+        // Reset and switch root -> must ignore rootA cache, scan rootB, and overwrite cache
+        var hashesB = 0;
+        var indexB = new LibraryHashIndex(
+            hashFile: path =>
+            {
+                Interlocked.Increment(ref hashesB);
+                return LibraryHashIndex.ComputeFileHash(path);
+            },
+            cachePath: () => cacheFile);
+
+        Assert.True(indexB.EnsureScan(rootB));
+        Assert.Equal(1, hashesB);
+        Assert.Equal(1, indexB.Count);
+        Assert.False(indexB.TryGetPath(Sha256("root-a-file"), out _));
+        Assert.True(indexB.TryGetPath(Sha256("root-b-file"), out var mappedB));
+        Assert.Equal(fileB, mappedB);
+
+        // Next launch on rootB reuses overwritten cache with 0 hashes
+        var warmHashesB = 0;
+        var warmB = new LibraryHashIndex(
+            hashFile: path =>
+            {
+                Interlocked.Increment(ref warmHashesB);
+                return LibraryHashIndex.ComputeFileHash(path);
+            },
+            cachePath: () => cacheFile);
+
+        Assert.True(warmB.EnsureScan(rootB));
+        Assert.Equal(0, warmHashesB);
+        Assert.Equal(1, warmB.Count);
+    }
+
+    [Theory]
+    [InlineData("{ not valid json")]
+    [InlineData("{\"Version\":1,\"Root\":\"")]
+    [InlineData("{\"Version\":999,\"Root\":\"/tmp\",\"Entries\":[]}")]
+    [InlineData("null")]
+    public void CorruptTruncatedAndUnsupportedVersionCacheFallsBackSilently(string badPayload)
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        var file = WriteOwnedPng(month, "截图_20261201_000001.png", "valid-png");
+        var cacheFile = Path.Combine(_sandbox, "bad-cache-" + Guid.NewGuid().ToString("N")[..6] + ".json");
+        File.WriteAllText(cacheFile, badPayload);
+
+        var hashes = 0;
+        var index = new LibraryHashIndex(
+            hashFile: path =>
+            {
+                Interlocked.Increment(ref hashes);
+                return LibraryHashIndex.ComputeFileHash(path);
+            },
+            cachePath: () => cacheFile);
+
+        Assert.True(index.EnsureScan(root));
+        Assert.Equal(1, hashes);
+        Assert.True(index.TryGetPath(Sha256("valid-png"), out var mapped));
+        Assert.Equal(file, mapped);
+
+        // Cache was overwritten with valid v1 payload, so warm start does 0 hashes
+        var warmHashes = 0;
+        var warm = new LibraryHashIndex(
+            hashFile: path =>
+            {
+                Interlocked.Increment(ref warmHashes);
+                return LibraryHashIndex.ComputeFileHash(path);
+            },
+            cachePath: () => cacheFile);
+
+        Assert.True(warm.EnsureScan(root));
+        Assert.Equal(0, warmHashes);
+        Assert.Equal(1, warm.Count);
+    }
+
+    [Fact]
+    public void ReparsePointCachePathIsIgnoredForReadAndWrite()
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        WriteOwnedPng(month, "截图_20261201_000001.png", "content");
+
+        var realTarget = Path.Combine(_sandbox, "real-target.json");
+        File.WriteAllText(realTarget, "sentinel");
+        var symlinkCache = Path.Combine(_sandbox, "symlink-cache.json");
+        try
+        {
+            File.CreateSymbolicLink(symlinkCache, realTarget);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+        {
+            return;
+        }
+
+        var hashes = 0;
+        var index = new LibraryHashIndex(
+            hashFile: path =>
+            {
+                Interlocked.Increment(ref hashes);
+                return LibraryHashIndex.ComputeFileHash(path);
+            },
+            cachePath: () => symlinkCache);
+
+        Assert.True(index.EnsureScan(root));
+        Assert.Equal(1, hashes);
+        Assert.Equal("sentinel", File.ReadAllText(realTarget));
+    }
+
+    [Fact]
+    public async Task ConcurrentEnsureScanAndReconcilePathsSingleFlightWithoutHoldingGate()
+    {
+        const int fileCount = 20;
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        var files = new string[fileCount];
+        for (var i = 0; i < fileCount; i++)
+            files[i] = WriteOwnedPng(month, $"截图_20261201_000000_{i + 1}.png", $"payload-{i}");
+
+        var gate = new object();
+        var hashes = 0;
+        using var enteredFirstHash = new ManualResetEventSlim(false);
+        using var releaseFirstHash = new ManualResetEventSlim(false);
+
+        var index = new LibraryHashIndex(gate, path =>
+        {
+            var count = Interlocked.Increment(ref hashes);
+            if (count == 1)
+            {
+                enteredFirstHash.Set();
+                Assert.True(releaseFirstHash.Wait(TimeSpan.FromSeconds(5)));
+            }
+            return LibraryHashIndex.ComputeFileHash(path);
+        });
+
+        var scan1 = Task.Run(() => index.EnsureScan(root));
+        Assert.True(enteredFirstHash.Wait(TimeSpan.FromSeconds(5)));
+
+        // Gate must NOT be held during disk I/O
+        var acquired = Monitor.TryEnter(gate, 0);
+        try { Assert.True(acquired, "Gate must not be held during disk I/O"); }
+        finally { if (acquired) Monitor.Exit(gate); }
+
+        // Launch overlapping EnsureScan and ReconcilePaths while scan1 is in flight
+        using var ensureStarted = new ManualResetEventSlim();
+        using var reconcileStarted = new ManualResetEventSlim();
+        var scan2 = Task.Run(() => index.EnsureScan(() => { ensureStarted.Set(); return root; }));
+        var reconcile = Task.Run(() => index.ReconcilePaths(() => { reconcileStarted.Set(); return root; }, new[] { files[0], files[fileCount - 1] }));
+        Assert.True(ensureStarted.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(reconcileStarted.Wait(TimeSpan.FromSeconds(5)));
+        Assert.False(scan2.IsCompleted);
+        Assert.False(reconcile.IsCompleted);
+
+        releaseFirstHash.Set();
+
+        Assert.True(await scan1);
+        Assert.False(await scan2);
+        Assert.True(await reconcile);
+
+        // Single-flight: exactly N hashes instead of 3 * N
+        Assert.Equal(fileCount, hashes);
+        Assert.True(index.IsScanned);
+        Assert.Equal(fileCount, index.Count);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task ResetWhileReadingRootRejectsOldReconciliation(bool full, bool folder)
+    {
+        var oldRoot = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(oldRoot, "2026-12")).FullName;
+        var oldFile = WriteOwnedPng(month, "截图_20261201_000001.png", "old");
+        var newRoot = CreateLibraryRoot();
+        var newMonth = Directory.CreateDirectory(Path.Combine(newRoot, "2026-12")).FullName;
+        var newFile = WriteOwnedPng(newMonth, "截图_20261201_000002.png", "new");
+        var cache = Path.Combine(_sandbox, "index.json");
+        var index = new LibraryHashIndex(cachePath: () => cache);
+        Assert.True(index.EnsureScan(oldRoot));
+
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var stale = Task.Run(() => index.ReconcilePaths(() =>
+        {
+            entered.Set();
+            if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            return oldRoot;
+        }, new[] { folder ? month : oldFile }, full));
+
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        string snapshot;
+        try
+        {
+            await Task.Run(index.Reset).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(index.EnsureScan(newRoot));
+            snapshot = File.ReadAllText(cache);
+            Assert.False(stale.IsCompleted);
+        }
+        finally { release.Set(); }
+
+        Assert.False(await stale.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(index.TryGetEntry(oldFile, out _));
+        Assert.True(index.TryGetEntry(newFile, out var entry));
+        Assert.Equal(Sha256("new"), entry.Hash);
+        index.FlushCache();
+        Assert.Equal(snapshot, File.ReadAllText(cache));
+        Assert.Contains(Sha256("new"), snapshot);
+    }
+
+    [Theory]
+    [InlineData(63, 'A')]
+    [InlineData(64, 'G')]
+    [InlineData(65, '0')]
+    public void InvalidCachedHashRecomputesOnlyAffectedFile(int length, char digit)
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        var file = WriteOwnedPng(month, "截图_20261201_000001.png", "one");
+        WriteOwnedPng(month, "截图_20261201_000002.png", "two");
+        var cache = Path.Combine(_sandbox, "index.json");
+        Assert.True(new LibraryHashIndex(cachePath: () => cache).EnsureScan(root));
+        File.WriteAllText(cache, File.ReadAllText(cache).Replace(Sha256("one"), new string(digit, length)));
+
+        var hashed = new List<string>();
+        var index = new LibraryHashIndex(hashFile: path =>
+        {
+            hashed.Add(path);
+            return LibraryHashIndex.ComputeFileHash(path);
+        }, cachePath: () => cache);
+        Assert.True(index.EnsureScan(root));
+        Assert.Equal(file, Assert.Single(hashed));
+        Assert.Contains(Sha256("one"), File.ReadAllText(cache));
+    }
+
+    [Fact]
+    public async Task ForcedFullScanSerializesBehindActiveScan()
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        WriteOwnedPng(month, "截图_20261201_000001.png", "one");
+        WriteOwnedPng(month, "截图_20261201_000002.png", "two");
+
+        var activeHashers = 0;
+        var maxConcurrentHashers = 0;
+        var hashes = 0;
+        string? firstFile = null;
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+
+        var index = new LibraryHashIndex(hashFile: path =>
+        {
+            var current = Interlocked.Increment(ref activeHashers);
+            int observed;
+            do
+            {
+                observed = Volatile.Read(ref maxConcurrentHashers);
+            } while (current > observed && Interlocked.CompareExchange(ref maxConcurrentHashers, current, observed) != observed);
+
+            try
+            {
+                var number = Interlocked.Increment(ref hashes);
+                if (number == 1) firstFile = path;
+                if (number == 2)
+                {
+                    entered.Set();
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(5)));
+                }
+                return LibraryHashIndex.ComputeFileHash(path);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref activeHashers);
+            }
+        });
+
+        var scan1 = Task.Run(() => index.EnsureScan(root));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+
+        // The first file has already passed the stable-stamp check.
+        var modifiedFile = Assert.IsType<string>(firstFile);
+        File.WriteAllText(modifiedFile, "modified after first read");
+        using var requested = new ManualResetEventSlim();
+        var forced = Task.Run(() => index.ReconcilePaths(() =>
+        {
+            requested.Set();
+            return root;
+        }, Array.Empty<string>(), fullReconcile: true));
+        Assert.True(requested.Wait(TimeSpan.FromSeconds(5)));
+        Assert.False(forced.IsCompleted);
+
+        release.Set();
+
+        Assert.True(await scan1);
+        Assert.True(await forced);
+        Assert.Equal(1, maxConcurrentHashers);
+        Assert.Equal(3, hashes);
+        Assert.True(index.TryGetEntry(modifiedFile, out var updated));
+        Assert.Equal(Sha256("modified after first read"), updated.Hash);
+    }
+
+    [Fact]
+    public async Task ResetDuringActiveScanUnblocksWaitersWithoutDeadlockOrStaleResults()
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        var file = WriteOwnedPng(month, "截图_20261201_000001.png", "stale-data");
+
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+
+        var index = new LibraryHashIndex(hashFile: path =>
+        {
+            entered.Set();
+            Assert.True(release.Wait(TimeSpan.FromSeconds(5)));
+            return LibraryHashIndex.ComputeFileHash(path);
+        });
+
+        var activeScan = Task.Run(() => index.EnsureScan(root));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+
+        using var ensureStarted = new ManualResetEventSlim();
+        using var reconcileStarted = new ManualResetEventSlim();
+        var waitingEnsure = Task.Run(() => index.EnsureScan(() => { ensureStarted.Set(); return root; }));
+        var waitingReconcile = Task.Run(() => index.ReconcilePaths(() => { reconcileStarted.Set(); return root; }, new[] { file }));
+        Assert.True(ensureStarted.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(reconcileStarted.Wait(TimeSpan.FromSeconds(5)));
+        Assert.False(waitingEnsure.IsCompleted);
+        Assert.False(waitingReconcile.IsCompleted);
+
+        // Reset while activeScan is still blocked in hashFile
+        index.Reset();
+
+        // Both waiters must unblock cleanly without waiting for activeScan's I/O to finish
+        var completedWaiters = await Task.WhenAny(
+            Task.WhenAll(waitingEnsure, waitingReconcile),
+            Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.True(waitingEnsure.IsCompleted && waitingReconcile.IsCompleted,
+            "Waiters must unblock promptly when Reset() is called during an active scan");
+        Assert.False(await waitingEnsure);
+        Assert.False(await waitingReconcile);
+
+        // Now release activeScan and verify stale results are discarded
+        release.Set();
+        Assert.False(await activeScan);
+        Assert.False(index.IsScanned);
+        Assert.Equal(0, index.Count);
+        Assert.False(index.TryGetEntry(file, out _));
     }
 
     private string CreateLibraryRoot() =>

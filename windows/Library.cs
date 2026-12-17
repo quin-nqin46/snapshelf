@@ -37,7 +37,7 @@ internal static class Library
     public static bool RecoveryRequired { get; private set; }
 
     private static readonly object Gate = new();
-    private static readonly LibraryHashIndex HashIndex = new(Gate);
+    private static readonly LibraryHashIndex HashIndex = new(Gate, cachePath: () => AppPaths.HashIndexFile);
     private static readonly RecentShotImports RecentShots = new();
     private static readonly object WatchGate = new();
     private static readonly HashSet<string> PendingWatchPaths = new(StringComparer.OrdinalIgnoreCase);
@@ -76,6 +76,8 @@ internal static class Library
     }
 
     public static void ScanNow() => EnsureScan();
+
+    public static void FlushHashIndex() => HashIndex.FlushCache();
 
     public static string ImportBytes(byte[] png, LibrarySource source, DateTime? when = null)
     {
@@ -135,7 +137,15 @@ internal static class Library
     private static bool MatchesBytes(string path, string hash)
     {
         if (!IsOwned(path)) return false;
-        try { return LibraryMigration.Fingerprint.Read(path).Sha256 == hash; }
+        try
+        {
+            if (LibraryMigration.Fingerprint.Read(path).Sha256 == hash) return true;
+            // A recent shot may refer to an older version of an already reindexed path.
+            if (HashIndex.TryGetEntry(path, out var entry)
+                && string.Equals(entry.Hash, hash, StringComparison.OrdinalIgnoreCase))
+                Forget(path);
+            return false;
+        }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
     }

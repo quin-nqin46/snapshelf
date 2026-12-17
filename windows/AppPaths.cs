@@ -33,6 +33,7 @@ internal static class AppPaths
 
     public static string StateFile => Path.Combine(Root, "state.json");
     public static string SettingsFile => Path.Combine(Root, "settings.json");
+    public static string HashIndexFile => Path.Combine(Root, "hash-index.json");
 
     /// 剪贴板位图推迟落盘后写到这里。目录在第一次写入时创建。
     public static string Inbox => Path.Combine(Root, "Inbox");
