@@ -16,8 +16,16 @@ public sealed class ImageLimitsTests : IDisposable
     public void SharedConstantsMatchExpectedBounds()
     {
         Assert.Equal(30 * 1024 * 1024, ImageLimits.MaxEncodedBytes);
-        Assert.Equal(16_384, ImageLimits.MaxPixelDimension);
+        Assert.Equal(32_768, ImageLimits.MaxPixelDimension);
         Assert.Equal(100_000_000L, ImageLimits.MaxTotalPixels);
+    }
+
+    [Fact]
+    public void OnlyOversizedInputIsALimitViolation()
+    {
+        Assert.Throws<InvalidDataException>(() => ImageLimits.EnsureValidByteCount(0));
+        ImageLimits.EnsureValidByteCount(ImageLimits.MaxEncodedBytes);
+        Assert.Throws<ImageLimitExceededException>(() => ImageLimits.EnsureValidByteCount(ImageLimits.MaxEncodedBytes + 1L));
     }
 
     [Theory]
@@ -25,14 +33,15 @@ public sealed class ImageLimitsTests : IDisposable
     [InlineData(1920, 1080, true)]
     [InlineData(7680, 4320, true)]    // Dual 4K = 33.2M pixels
     [InlineData(10_000, 10_000, true)] // Exact 100M pixels
-    [InlineData(16_384, 6_103, true)]  // Max axis, 99,991,552 pixels
+    [InlineData(1920, 20_000, true)]
+    [InlineData(32_768, 3_051, true)]
     [InlineData(0, 100, false)]
     [InlineData(100, 0, false)]
     [InlineData(-1, 100, false)]
-    [InlineData(16_385, 1, false)]     // Exceeds max single axis
-    [InlineData(1, 16_385, false)]     // Exceeds max single axis
-    [InlineData(12_000, 12_000, false)] // 144M pixels > 100M
-    [InlineData(16_384, 6_104, false)] // 100,007,936 pixels > 100M
+    [InlineData(32_769, 1, false)]     // Exceeds max single axis
+    [InlineData(1, 32_769, false)]     // Exceeds max single axis
+    [InlineData(10_001, 10_001, false)]
+    [InlineData(32_768, 3_052, false)]
     [InlineData(20_000, 20_000, false)]
     public void DimensionLimitsAllowMultiMonitorShotsAndRejectOversized(int width, int height, bool expected)
     {
@@ -41,9 +50,13 @@ public sealed class ImageLimitsTests : IDisposable
         {
             ImageLimits.EnsureValidDimensions(width, height);
         }
-        else
+        else if (width <= 0 || height <= 0)
         {
             Assert.Throws<InvalidDataException>(() => ImageLimits.EnsureValidDimensions(width, height));
+        }
+        else
+        {
+            Assert.Throws<ImageLimitExceededException>(() => ImageLimits.EnsureValidDimensions(width, height));
         }
     }
 
@@ -58,7 +71,7 @@ public sealed class ImageLimitsTests : IDisposable
         Assert.Equal(20_000, width);
         Assert.Equal(20_000, height);
         Assert.False(ImageLimits.IsValidDimensions(width, height));
-        Assert.Throws<InvalidDataException>(() => ImageLimits.EnsureValidDimensions(width, height));
+        Assert.Throws<ImageLimitExceededException>(() => ImageLimits.EnsureValidDimensions(width, height));
     }
 
     [Fact]
@@ -186,13 +199,26 @@ public sealed class ImageLimitsTests : IDisposable
     }
 
     [Fact]
+    public void ReadBoundedFileCanRetryWhileWriterRemainsOpen()
+    {
+        var path = Path.Combine(_sandbox, "writing.bin");
+        using var writer = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+        Assert.Throws<InvalidDataException>(() => ImageLimits.ReadBoundedFile(path));
+
+        var expected = new byte[] { 1, 2, 3 };
+        writer.Write(expected);
+        writer.Flush();
+        Assert.Equal(expected, ImageLimits.ReadBoundedFile(path));
+    }
+
+    [Fact]
     public void ReadBoundedFileRejectsEmptyAndOversizedFiles()
     {
         var validPath = Path.Combine(_sandbox, "ok.bin");
         var expected = new byte[] { 0x89, 0x50, 0x4E, 0x47 };
         File.WriteAllBytes(validPath, expected);
         Assert.Equal(expected, ImageLimits.ReadBoundedFile(validPath, maxBytes: 4));
-        Assert.Throws<InvalidDataException>(() => ImageLimits.ReadBoundedFile(validPath, maxBytes: 3));
+        Assert.Throws<ImageLimitExceededException>(() => ImageLimits.ReadBoundedFile(validPath, maxBytes: 3));
 
         var emptyPath = Path.Combine(_sandbox, "empty.bin");
         File.WriteAllBytes(emptyPath, Array.Empty<byte>());
@@ -202,7 +228,7 @@ public sealed class ImageLimitsTests : IDisposable
         var hugePath = Path.Combine(_sandbox, "huge.bin");
         using (var fs = new FileStream(hugePath, FileMode.Create, FileAccess.Write))
             fs.SetLength(ImageLimits.MaxEncodedBytes + 1L);
-        Assert.Throws<InvalidDataException>(() => ImageLimits.ReadBoundedFile(hugePath));
+        Assert.Throws<ImageLimitExceededException>(() => ImageLimits.ReadBoundedFile(hugePath));
     }
 
     /// Builds a valid minimal 1-bit grayscale compressed PNG with the requested dimensions.

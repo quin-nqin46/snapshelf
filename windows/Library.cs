@@ -89,10 +89,11 @@ internal static class Library
             ValidateImageHeader(png);
             digest = null;
         }
-        return ImportPng(png, source, when, digest);
+        return ImportEncodedPng(png, source, when, digest);
     }
 
-    private static string ImportPng(byte[] png, LibrarySource source, DateTime? when, string? digest)
+    // 仅接收已验证或本地编码的 PNG，外部输入须走 ImportBytes。
+    internal static string ImportEncodedPng(byte[] png, LibrarySource source, DateTime? when, string? digest)
     {
         if (RecoveryRequired) throw new IOException("请重启系图以恢复图库迁移");
         EnsureScan();
@@ -141,7 +142,7 @@ internal static class Library
     internal static string ImportShot(byte[] bytes, LibrarySource source, DateTime when, string digest)
     {
         ImageLimits.EnsureValidByteCount(bytes.Length);
-        return ImportPng(LooksPng(bytes) ? bytes : EncodePng(Decode(bytes)), source, when, digest);
+        return ImportEncodedPng(LooksPng(bytes) ? bytes : EncodePng(Decode(bytes)), source, when, digest);
     }
 
     public static string ImportFile(string file, LibrarySource source)
@@ -158,9 +159,9 @@ internal static class Library
         }
         if (!LooksPng(bytes))
         {
-            var png = ToPng(bytes);
-            if (png == null) throw new InvalidOperationException("不是图片");
-            return ImportBytes(png, source, File.GetLastWriteTime(full));
+            var image = Decode(bytes);
+            var digest = source is LibrarySource.Screenshot or LibrarySource.Clipboard ? PixelDigest(image) : null;
+            return ImportEncodedPng(EncodePng(image), source, File.GetLastWriteTime(full), digest);
         }
         return ImportBytes(bytes, source, File.GetLastWriteTime(full));
     }
@@ -590,14 +591,7 @@ internal static class Library
         encoder.Frames.Add(BitmapFrame.Create(Normalize(source)));
         using var output = new MemoryStream();
         encoder.Save(output);
-        ImageLimits.EnsureValidByteCount(output.Length);
         return output.ToArray();
-    }
-
-    private static byte[]? ToPng(byte[] bytes)
-    {
-        try { return EncodePng(Decode(bytes)); }
-        catch { return null; }
     }
 
     private static void Watch(Dispatcher? dispatcher)

@@ -46,7 +46,8 @@ internal static class DropIn
             return hung;
         }
 
-        var bytes = ReadPng(data) ?? ReadFileContents(data) ?? ReadBitmap(data);
+        var rawPng = ReadPng(data);
+        var bytes = rawPng ?? ReadFileContents(data) ?? ReadBitmap(data);
         if (bytes == null)
         {
             Log.Info("拖进来的内容里没有可用的图片，格式：" + string.Join(", ", data.GetFormats(false)));
@@ -54,7 +55,9 @@ internal static class DropIn
         }
         try
         {
-            var path = Library.ImportBytes(bytes, LibrarySource.Drop);
+            var path = rawPng != null
+                ? Library.ImportBytes(rawPng, LibrarySource.Drop)
+                : Library.ImportEncodedPng(bytes, LibrarySource.Drop, null, null);
             if (line.Hang(path)) hung++;
         }
         catch (Exception ex)
@@ -221,7 +224,6 @@ internal static class DropIn
         encoder.Frames.Add(BitmapFrame.Create(source));
         using var output = new MemoryStream();
         encoder.Save(output);
-        ImageLimits.EnsureValidByteCount(output.Length);
         return output.ToArray();
     }
 }

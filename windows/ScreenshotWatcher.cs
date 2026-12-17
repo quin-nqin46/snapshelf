@@ -264,9 +264,9 @@ internal sealed class ScreenshotWatcher : IDisposable
                     }
                 }
             }
-            catch (InvalidDataException ex)
+            catch (ImageLimitExceededException ex)
             {
-                Log.Info($"跳过超限或无效的截图文件 {path}: {ex.Message}");
+                Log.Info($"跳过超限的截图文件 {path}: {ex.Message}");
                 _seen[path] = stamp;
                 _inflight.Remove(path);
                 return;
@@ -365,7 +365,7 @@ internal sealed class ScreenshotWatcher : IDisposable
                 if (_disposed || AppSettings.Current.Collect == CollectMode.Own) return;
                 try
                 {
-                    var path = Library.ImportShot(png, LibrarySource.Clipboard, arrival, digest);
+                    var path = Library.ImportEncodedPng(png, LibrarySource.Clipboard, arrival, digest);
                     if (_line.Hang(path)) _peek();
                 }
                 catch (Exception ex)

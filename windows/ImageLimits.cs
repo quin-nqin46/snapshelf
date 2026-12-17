@@ -5,14 +5,16 @@ using ComTypes = System.Runtime.InteropServices.ComTypes;
 
 namespace Clothesline;
 
+internal sealed class ImageLimitExceededException(string message) : IOException(message) { }
+
 /// Windows 侧图片导入的共享字节数与像素尺寸上限，不依赖 WPF/Win32，方便在 Linux/Windows 上直接单测。
 internal static class ImageLimits
 {
-    /// 编码后字节上限（30 MiB），与 Linux 端 linux/xitu_helper.py 的 FETCH_MAX 保持一致。
+    /// 外部编码图片的输入字节上限（30 MiB），与 Linux 端 linux/xitu_helper.py 的 FETCH_MAX 保持一致。
     public const int MaxEncodedBytes = 30 * 1024 * 1024;
 
-    /// 单边像素上限（支持双 4K 7680x4320 等高 DPI 多屏截图）。
-    public const int MaxPixelDimension = 16_384;
+    /// 单边像素上限（支持长滚动截图和多屏截图）。
+    public const int MaxPixelDimension = 32_768;
 
     /// 总像素上限（1 亿像素；双 4K 为 33.2M 像素）。
     public const long MaxTotalPixels = 100_000_000L;
@@ -30,7 +32,7 @@ internal static class ImageLimits
         if (length <= 0)
             throw new InvalidDataException("图片内容为空");
         if (length > maxBytes)
-            throw new InvalidDataException($"图片大小 {length} 字节超出限制（最大 {maxBytes} 字节）");
+            throw new ImageLimitExceededException($"图片大小 {length} 字节超出限制（最大 {maxBytes} 字节）");
     }
 
     public static bool IsValidDimensions(long width, long height, int maxDimension = MaxPixelDimension, long maxPixels = MaxTotalPixels)
@@ -45,7 +47,7 @@ internal static class ImageLimits
         if (width <= 0 || height <= 0)
             throw new InvalidDataException($"无效的图片尺寸 {width}x{height}");
         if (!IsValidDimensions(width, height, maxDimension, maxPixels))
-            throw new InvalidDataException($"图片尺寸 {width}x{height} 超出限制（单边最大 {maxDimension}，总像素最大 {maxPixels}）");
+            throw new ImageLimitExceededException($"图片尺寸 {width}x{height} 超出限制（单边最大 {maxDimension}，总像素最大 {maxPixels}）");
     }
 
     /// 解析 PNG IHDR 头的宽高，不解码像素数据。
@@ -78,7 +80,7 @@ internal static class ImageLimits
         if (!info.Exists) throw new FileNotFoundException("文件不存在", path);
         EnsureValidByteCount(info.Length, maxBytes);
 
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         EnsureValidByteCount(stream.Length, maxBytes);
 
         using var output = new MemoryStream((int)Math.Min(stream.Length, maxBytes));
@@ -91,8 +93,7 @@ internal static class ImageLimits
             var read = stream.Read(buffer, 0, toRead);
             if (read <= 0) break;
             total += read;
-            if (total > maxBytes)
-                throw new InvalidDataException($"图片大小超出限制（最大 {maxBytes} 字节）");
+            EnsureValidByteCount(total, maxBytes);
             output.Write(buffer, 0, read);
         }
         EnsureValidByteCount(output.Length, maxBytes);
