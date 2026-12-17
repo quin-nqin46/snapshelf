@@ -219,26 +219,7 @@ internal sealed class OverlayWindow : Window
     {
         if (Content is not Canvas canvas || canvas.ActualWidth <= 1) return;
         var local = new Rect(HoleX, HoleY, Math.Max(1, HoleW), Math.Max(1, HoleH));
-        var full = new RectangleGeometry(new Rect(0, 0, canvas.ActualWidth, canvas.ActualHeight));
-        var group = new GeometryGroup { FillRule = FillRule.EvenOdd };
-        group.Children.Add(full);
-        group.Children.Add(new RectangleGeometry(local));
-        _dim.Data = group;
-        _stroke.Width = local.Width;
-        _stroke.Height = local.Height;
-        Canvas.SetLeft(_stroke, local.X);
-        Canvas.SetTop(_stroke, local.Y);
-        _stroke.Visibility = Visibility.Visible;
-        if (_box is { } screen)
-        {
-            _sizeText.Text = screen.Width + " × " + screen.Height;
-            _size.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-            var labelTop = local.Y - _size.DesiredSize.Height - 4;
-            if (labelTop < 2) labelTop = local.Y + 4;
-            Canvas.SetLeft(_size, Math.Max(2, local.X));
-            Canvas.SetTop(_size, labelTop);
-            _size.Visibility = Visibility.Visible;
-        }
+        PaintCutout(canvas, local, _box);
     }
 
     private void OnDown(object sender, MouseButtonEventArgs e)
@@ -299,16 +280,20 @@ internal sealed class OverlayWindow : Window
     private void PaintDim(NativeMethods.RECT? screen)
     {
         if (Content is not Canvas canvas || canvas.ActualWidth <= 1) return;
-        var full = new RectangleGeometry(new Rect(0, 0, canvas.ActualWidth, canvas.ActualHeight));
         if (screen == null)
         {
-            _dim.Data = full;
+            _dim.Data = new RectangleGeometry(new Rect(0, 0, canvas.ActualWidth, canvas.ActualHeight));
             _stroke.Visibility = Visibility.Collapsed;
             _size.Visibility = Visibility.Collapsed;
             return;
         }
 
-        var local = ToDip(screen.Value);
+        PaintCutout(canvas, ToDip(screen.Value), screen);
+    }
+
+    private void PaintCutout(Canvas canvas, Rect local, NativeMethods.RECT? screen)
+    {
+        var full = new RectangleGeometry(new Rect(0, 0, canvas.ActualWidth, canvas.ActualHeight));
         var group = new GeometryGroup { FillRule = FillRule.EvenOdd };
         group.Children.Add(full);
         group.Children.Add(new RectangleGeometry(local));
@@ -320,13 +305,16 @@ internal sealed class OverlayWindow : Window
         Canvas.SetTop(_stroke, local.Y);
         _stroke.Visibility = Visibility.Visible;
 
-        _sizeText.Text = screen.Value.Width + " × " + screen.Value.Height;
-        _size.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        var labelTop = local.Y - _size.DesiredSize.Height - 4;
-        if (labelTop < 2) labelTop = local.Y + 4;
-        Canvas.SetLeft(_size, Math.Max(2, local.X));
-        Canvas.SetTop(_size, labelTop);
-        _size.Visibility = Visibility.Visible;
+        if (screen is { } rect)
+        {
+            _sizeText.Text = rect.Width + " × " + rect.Height;
+            _size.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            var labelTop = local.Y - _size.DesiredSize.Height - 4;
+            if (labelTop < 2) labelTop = local.Y + 4;
+            Canvas.SetLeft(_size, Math.Max(2, local.X));
+            Canvas.SetTop(_size, labelTop);
+            _size.Visibility = Visibility.Visible;
+        }
     }
 
     private (int X, int Y) ToScreen(Point dip)
