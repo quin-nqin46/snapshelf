@@ -2,8 +2,10 @@
 
 import base64
 import io
+import ipaddress
 import json
 import os
+import socket
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -189,9 +191,23 @@ def test_fetch_rejects_non_http(helper, url, capsys):
 
 
 @pytest.fixture
-def image_server(sample_png, monkeypatch):
+def image_server(helper, sample_png, monkeypatch):
     for var in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
         monkeypatch.delenv(var, raising=False)
+    real_is_public = helper._is_public_ip
+
+    def _allow_loopback(addr):
+        try:
+            ip = ipaddress.ip_address(addr)
+            if getattr(ip, "ipv4_mapped", None) is not None:
+                ip = ip.ipv4_mapped
+            if ip.is_loopback:
+                return True
+        except ValueError:
+            pass
+        return real_is_public(addr)
+
+    monkeypatch.setattr(helper, "_is_public_ip", _allow_loopback)
     routes = {
         "/a.png": ("image/png", sample_png),
         "/page.html": ("text/html", b"<html></html>"),
@@ -202,6 +218,12 @@ def image_server(sample_png, monkeypatch):
             if self.path == "/to-file":
                 self.send_response(302)
                 self.send_header("Location", "file:///etc/passwd")
+                self.end_headers()
+                return
+            if self.path.startswith("/loop/"):
+                n = int(self.path.rsplit("/", 1)[1])
+                self.send_response(302)
+                self.send_header("Location", f"/loop/{n + 1}")
                 self.end_headers()
                 return
             ctype, body = routes.get(self.path, ("text/plain", b""))
@@ -244,3 +266,251 @@ def test_fetch_rejects_oversized(helper, library, image_server, monkeypatch, cap
     monkeypatch.setattr(helper, "FETCH_MAX", 10)
     assert helper.cmd_fetch(image_server + "/a.png") == 1
     assert "30 MB" in capsys.readouterr().err
+
+
+def test_fetch_caps_redirect_count(helper, library, image_server, capsys):
+    assert helper.cmd_fetch(image_server + "/loop/0") == 1
+    assert list(library.rglob("*.png")) == []
+
+
+# ---- SSRF 防护 ----
+
+@pytest.mark.parametrize("url, resolved_ips", [
+    ("http://127.0.0.1/a.png", ["127.0.0.1"]),
+    ("http://localhost/a.png", ["127.0.0.1"]),
+    ("http://[::1]/a.png", ["::1"]),
+    ("http://169.254.169.254/latest/meta-data/", ["169.254.169.254"]),
+    ("http://10.0.0.1/a.png", ["10.0.0.1"]),
+    ("http://172.16.0.1/a.png", ["172.16.0.1"]),
+    ("http://192.168.1.1/a.png", ["192.168.1.1"]),
+    ("http://[::ffff:127.0.0.1]/a.png", ["::ffff:127.0.0.1"]),
+    ("http://224.0.0.1/a.png", ["224.0.0.1"]),
+    ("http://0.0.0.0/a.png", ["0.0.0.0"]),
+    ("http://dual.example.com/a.png", ["93.184.216.34", "127.0.0.1"]),
+    ("http://dual-private.example.com/a.png", ["93.184.216.34", "10.0.0.1"]),
+])
+def test_fetch_blocks_non_global_ips(helper, library, monkeypatch, capsys, url, resolved_ips):
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        out = []
+        for ip in resolved_ips:
+            if ":" in ip:
+                out.append((socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ip, port, 0, 0)))
+            else:
+                out.append((socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)))
+        return out
+
+    connect_called = []
+
+    class FailSocket:
+        def __init__(self, *args, **kwargs):
+            connect_called.append((args, kwargs))
+            raise AssertionError("should not open socket to non-global IP")
+
+    monkeypatch.setattr(helper.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(helper.socket, "socket", FailSocket)
+    assert helper.cmd_fetch(url) == 1
+    assert connect_called == []
+    assert "非公网" in capsys.readouterr().err
+    assert list(library.rglob("*.png")) == []
+
+
+def test_fetch_blocks_loopback_server_and_redirect(helper, library, sample_png, capsys):
+    hits = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            if self.path == "/redir":
+                self.send_response(302)
+                self.send_header("Location", "/canary.png")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(sample_png)))
+            self.end_headers()
+            self.wfile.write(sample_png)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        assert helper.cmd_fetch(base + "/canary.png") == 1
+        assert helper.cmd_fetch(base + "/redir") == 1
+        assert hits == []
+        assert list(library.rglob("*.png")) == []
+    finally:
+        server.shutdown()
+
+
+def test_fetch_blocks_302_redirect_from_public_host_to_loopback(helper, library, sample_png, monkeypatch, capsys):
+    loopback_hits = []
+    public_hits = []
+
+    class LoopbackHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            loopback_hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(sample_png)))
+            self.end_headers()
+            self.wfile.write(sample_png)
+
+        def log_message(self, *args):
+            pass
+
+    loopback_srv = HTTPServer(("127.0.0.1", 0), LoopbackHandler)
+    t_lb = threading.Thread(target=loopback_srv.serve_forever, daemon=True)
+    t_lb.start()
+
+    class PublicHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            public_hits.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{loopback_srv.server_port}/secret.png")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    public_srv = HTTPServer(("127.0.0.1", 0), PublicHandler)
+    t_pub = threading.Thread(target=public_srv.serve_forever, daemon=True)
+    t_pub.start()
+
+    real_getaddrinfo = socket.getaddrinfo
+    real_socket_cls = socket.socket
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "public.example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    class ReroutePublicSocket(real_socket_cls):
+        def connect(self, address):
+            if address == ("93.184.216.34", public_srv.server_port):
+                return super().connect(("127.0.0.1", public_srv.server_port))
+            return super().connect(address)
+
+    try:
+        monkeypatch.setattr(helper.socket, "getaddrinfo", fake_getaddrinfo)
+        monkeypatch.setattr(helper.socket, "socket", ReroutePublicSocket)
+        assert helper.cmd_fetch(f"http://public.example.com:{public_srv.server_port}/go") == 1
+        assert public_hits == ["/go"]
+        assert loopback_hits == []
+        assert "非公网" in capsys.readouterr().err
+        assert list(library.rglob("*.png")) == []
+    finally:
+        public_srv.shutdown()
+        loopback_srv.shutdown()
+
+
+def test_fetch_pins_ip_preserves_host_header_and_blocks_rebinding(helper, library, sample_png, monkeypatch, capsys):
+    seen_hosts = []
+    connected_addrs = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_hosts.append(self.headers.get("Host"))
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(sample_png)))
+            self.end_headers()
+            self.wfile.write(sample_png)
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    calls = [0]
+    real_socket_cls = socket.socket
+
+    def rebinding_getaddrinfo(host, port, *args, **kwargs):
+        calls[0] += 1
+        if calls[0] == 1:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        # 模拟二次解析时 DNS 重绑定到回环
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    class RecordingSocket(real_socket_cls):
+        def connect(self, address):
+            connected_addrs.append(address)
+            if address == ("93.184.216.34", srv.server_port):
+                return super().connect(("127.0.0.1", srv.server_port))
+            return super().connect(address)
+
+    try:
+        monkeypatch.setattr(helper.socket, "getaddrinfo", rebinding_getaddrinfo)
+        monkeypatch.setattr(helper.socket, "socket", RecordingSocket)
+        assert helper.cmd_fetch(f"http://rebind.example.com:{srv.server_port}/pic.png") == 0
+        # 只解析一次并直接连到已校验 IP，同时保留原始 Host 头
+        assert calls[0] == 1
+        assert connected_addrs == [("93.184.216.34", srv.server_port)]
+        assert seen_hosts == [f"rebind.example.com:{srv.server_port}"]
+    finally:
+        srv.shutdown()
+
+
+def test_pinned_https_connection_preserves_sni_server_hostname(helper, monkeypatch):
+    connected = []
+    wrapped = []
+
+    class FakeSocket:
+        def settimeout(self, t):
+            pass
+
+        def connect(self, address):
+            connected.append(address)
+
+        def close(self):
+            pass
+
+    class FakeContext:
+        def wrap_socket(self, sock, server_hostname=None):
+            wrapped.append((sock, server_hostname))
+            return sock
+
+    monkeypatch.setattr(
+        helper.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+    monkeypatch.setattr(helper.socket, "socket", lambda *a, **kw: FakeSocket())
+
+    conn = helper._PinnedHTTPSConnection("images.example.com", 443, context=FakeContext())
+    conn.connect()
+    assert connected == [("93.184.216.34", 443)]
+    assert len(wrapped) == 1
+    assert wrapped[0][1] == "images.example.com"
+
+
+def test_fetch_ignores_ambient_proxy_env(helper, library, monkeypatch, capsys):
+    proxy_hits = []
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            proxy_hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    proxy_srv = HTTPServer(("127.0.0.1", 0), ProxyHandler)
+    t = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        proxy_url = f"http://127.0.0.1:{proxy_srv.server_port}"
+        monkeypatch.setenv("HTTP_PROXY", proxy_url)
+        monkeypatch.setenv("http_proxy", proxy_url)
+        assert helper.cmd_fetch("http://127.0.0.1/secret.png") == 1
+        assert proxy_hits == []
+    finally:
+        proxy_srv.shutdown()

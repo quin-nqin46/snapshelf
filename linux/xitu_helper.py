@@ -52,10 +52,13 @@
 """
 
 import hashlib
+import http.client
 import io
+import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -99,6 +102,7 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 FETCH_TIMEOUT = 15
 FETCH_MAX = 30 * 1024 * 1024
+FETCH_MAX_REDIRECTS = 5
 
 
 def log(msg):
@@ -411,14 +415,120 @@ def wait_stable(path, deadline=3.0):
     return last > 0
 
 
+def _is_public_ip(addr):
+    """只放行公网单播 IP（解包 IPv4-mapped IPv6；拒绝回环、内网、链路本地、多播、保留和未指定地址）。"""
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def _resolve_and_validate_host(host, port):
+    """解析主机名并校验全部返回地址均为公网 IP，返回可直接用于 socket.connect 的地址列表。"""
+    if not host:
+        raise urllib.error.URLError("地址缺少主机名")
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as e:
+        raise urllib.error.URLError(f"无法解析主机 {host}：{e}") from e
+    if not infos:
+        raise urllib.error.URLError(f"无法解析主机 {host}")
+    validated = []
+    seen = set()
+    for family, socktype, proto, _canonname, sockaddr in infos:
+        addr = sockaddr[0]
+        if not _is_public_ip(addr):
+            raise urllib.error.URLError(f"拒绝访问非公网地址：{addr}")
+        key = (family, sockaddr)
+        if key not in seen:
+            seen.add(key)
+            validated.append((family, socktype, proto, sockaddr))
+    return validated
+
+
+def _validate_fetch_url(url):
+    """校验待请求或跳转目标为合法 http(s) 公网地址，返回已校验地址列表。"""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        raise urllib.error.URLError(f"拒绝跳转到 {parts.scheme or '未知'} 协议")
+    if not parts.hostname:
+        raise urllib.error.URLError("地址缺少主机名")
+    try:
+        port = parts.port
+    except ValueError as e:
+        raise urllib.error.URLError(f"非法端口：{e}") from e
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    return _resolve_and_validate_host(parts.hostname, port)
+
+
+def _connect_pinned_socket(host, port, timeout, source_address=None):
+    """解析、校验并直接连到已校验的 IP，避免连接时二次解析导致的 DNS 重绑定。"""
+    addrs = _resolve_and_validate_host(host, port)
+    last_err = None
+    for family, socktype, proto, sockaddr in addrs:
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as e:
+            last_err = e
+            if sock is not None:
+                sock.close()
+    if last_err is not None:
+        raise last_err
+    raise urllib.error.URLError(f"无法连接到主机 {host}")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        if self._tunnel_host:
+            raise urllib.error.URLError("不允许通过代理隧道访问")
+        self.sock = _connect_pinned_socket(self.host, self.port, self.timeout, self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        if self._tunnel_host:
+            raise urllib.error.URLError("不允许通过代理隧道访问")
+        sock = _connect_pinned_socket(self.host, self.port, self.timeout, self.source_address)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except Exception:
+            sock.close()
+            raise
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PinnedHTTPConnection, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+
+
 class _HttpOnlyRedirect(urllib.request.HTTPRedirectHandler):
-    """相对跳转照旧；跳到 file、ftp 这类协议就拒绝，不跟着走。"""
+    """限制跳转次数；每跳先校验协议与目标公网 IP，拒绝非 http(s) 与非公网跳转。"""
+
+    max_redirections = FETCH_MAX_REDIRECTS
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        scheme = urllib.parse.urlsplit(newurl).scheme
-        if scheme and scheme not in ("http", "https"):
-            raise urllib.error.URLError(f"拒绝跳转到 {scheme} 协议")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        scheme = urllib.parse.urlsplit(resolved).scheme
+        if scheme not in ("http", "https"):
+            raise urllib.error.URLError(f"拒绝跳转到 {scheme or '未知'} 协议")
+        _validate_fetch_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
 def cmd_import_b64(label):
@@ -440,11 +550,22 @@ def cmd_import_b64(label):
 
 def cmd_fetch(url):
     parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
+    if parts.scheme not in ("http", "https") or not parts.hostname:
         print("只接受 http(s) 图片地址", file=sys.stderr)
         log(f"拒绝的地址 {url}")
         return 1
-    opener = urllib.request.build_opener(_HttpOnlyRedirect)
+    try:
+        _ = parts.port
+    except ValueError:
+        print("只接受 http(s) 图片地址", file=sys.stderr)
+        log(f"拒绝的地址 {url}")
+        return 1
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _PinnedHTTPHandler,
+        _PinnedHTTPSHandler,
+        _HttpOnlyRedirect,
+    )
     req = urllib.request.Request(url, headers={"User-Agent": "Xitu/1.0"})
     try:
         resp = opener.open(req, timeout=FETCH_TIMEOUT)
