@@ -1315,7 +1315,7 @@ PanelWindow {
                     Accessible.role: Accessible.Button
                     Accessible.checkable: true
                     Accessible.checked: !!thumb.item.favorite
-                    Accessible.name: thumb.item.favorite ? "取消收藏" : "收藏"
+                    Accessible.name: "收藏"
                     Accessible.onPressAction: win.toggleOne(thumb.item.path)
                     Behavior on color { ColorAnimation { duration: win.galleryTheme.galleryMotion } }
 

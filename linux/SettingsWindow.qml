@@ -522,7 +522,7 @@ FloatingWindow {
                             required property var modelData
                             variant: "chip"
                             implicitHeight: 34
-                            checkable: true
+                            radio: true
                             selected: win.info.retentionDays === modelData.days
                             text: (selected ? "✓  " : "") + modelData.label
                             accessibleName: modelData.label
@@ -596,7 +596,7 @@ FloatingWindow {
                                 required property var modelData
                                 width: (segments.width - 6) / 2
                                 variant: "text"
-                                checkable: true
+                                radio: true
                                 selected: win.info.ui === modelData.value
                                 text: (selected ? "✓  " : "") + modelData.label
                                 accessibleName: modelData.label

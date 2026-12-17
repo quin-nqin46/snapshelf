@@ -150,7 +150,6 @@ internal sealed class PeggedView : Canvas
             RenderTransform = _copiedT,
             Child = _copiedText,
         };
-        A11y.SetLiveSetting(_copied, AutomationLiveSetting.Polite);
 
         // 压在卡片右上角的徽章：白描边让它在照片和桌面上都读得出来。
         _star = Motion.MakeStar(17, filled: true);

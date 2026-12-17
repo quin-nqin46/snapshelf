@@ -41,12 +41,12 @@ internal static partial class A11y
         _ => "",
     };
 
-    public static string FormatGalleryCardName(LibraryItem item)
+    public static string FormatGalleryCardName(LibraryItem item, bool? favoriteOverride = null)
     {
         var time = item.Taken.ToString("HH:mm", CultureInfo.InvariantCulture);
         var source = SourceLabel(item.Source);
         var name = string.IsNullOrEmpty(source) ? time : $"{time}，{source}";
-        return item.Favorite ? name + "，已收藏" : name;
+        return (favoriteOverride ?? item.Favorite) ? name + "，已收藏" : name;
     }
 
     public static string FormatPeggedCardName(string path, bool favorite)

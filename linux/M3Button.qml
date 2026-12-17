@@ -8,12 +8,16 @@ Button {
     required property var theme
     property string variant: "tonal"
     property bool selected: false
+    property bool radio: false
+    property bool toggleable: false
+    checkable: false
     property real cornerRadius: height / 2
     property string accessibleName: ""
 
-    Accessible.role: control.checkable ? Accessible.CheckBox : Accessible.Button
-    Accessible.checkable: control.checkable
-    Accessible.checked: control.selected
+    Accessible.role: control.radio ? Accessible.RadioButton
+        : (control.toggleable ? Accessible.CheckBox : Accessible.Button)
+    Accessible.checkable: control.radio || control.toggleable
+    Accessible.checked: (control.radio || control.toggleable) && control.selected
     Accessible.name: control.accessibleName !== "" ? control.accessibleName : control.text
 
     readonly property bool filled: variant === "filled" || variant === "danger"
