@@ -255,6 +255,8 @@ public partial class App : Application
             return;
         }
 
+        Retention.Stop();
+        _shots?.Dispose();
         try
         {
             _line?.Save();
@@ -264,7 +266,7 @@ public partial class App : Application
         {
             Log.Error(ex.ToString());
         }
-        _shots?.Dispose();
+        BackgroundWork.Shutdown();
         GrabSession.ClearWatches();
         _hotkey?.Dispose();
         _tray?.Dispose();

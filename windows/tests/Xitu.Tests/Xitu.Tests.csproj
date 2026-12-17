@@ -12,17 +12,21 @@
   <ItemGroup>
     <Compile Include="..\..\AppPaths.cs" Link="Linked\AppPaths.cs" />
     <Compile Include="..\..\AtomicFile.cs" Link="Linked\AtomicFile.cs" />
+    <Compile Include="..\..\BackgroundWorker.cs" Link="Linked\BackgroundWorker.cs" />
+    <Compile Include="..\..\LibraryHashIndex.cs" Link="Linked\LibraryHashIndex.cs" />
     <Compile Include="..\..\LibraryMigration.cs" Link="Linked\LibraryMigration.cs" />
     <Compile Include="..\..\LibraryPaths.cs" Link="Linked\LibraryPaths.cs" />
     <Compile Include="..\..\Log.cs" Link="Linked\Log.cs" />
     <Compile Include="..\..\NativeMethods.cs" Link="Linked\NativeMethods.cs" />
     <Compile Include="..\..\Settings.cs" Link="Linked\Settings.cs" />
+    <Compile Include="..\..\StateStore.cs" Link="Linked\StateStore.cs" />
     <Compile Include="..\..\HotkeyRegistration.cs" Link="Linked\HotkeyRegistration.cs" />
     <Compile Include="..\..\FullScreenRule.cs" Link="Linked\FullScreenRule.cs" />
     <Compile Include="..\..\ClipboardRule.cs" Link="Linked\ClipboardRule.cs" />
     <Compile Include="..\..\LineCapacity.cs" Link="Linked\LineCapacity.cs" />
     <Compile Include="..\..\RecentShotImports.cs" Link="Linked\RecentShotImports.cs" />
     <Compile Include="..\..\TriggerZone.cs" Link="Linked\TriggerZone.cs" />
+    <Compile Include="..\..\RetentionCoordinator.cs" Link="Linked\RetentionCoordinator.cs" />
     <Compile Include="..\..\RetentionRule.cs" Link="Linked\RetentionRule.cs" />
     <Compile Include="..\..\ThemeSpec.cs" Link="Linked\ThemeSpec.cs" />
   </ItemGroup>

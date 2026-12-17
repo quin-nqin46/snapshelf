@@ -30,6 +30,7 @@ internal sealed class SettingsWindow : Window
     private TextBlock _cleanResult = null!;
     private TextBox _pathBox = null!;
     private bool _ready;
+    private bool _closed;
 
     private SettingsWindow(HotKey hotkey, Action capture, Action toggle, Action gallery, Line line)
     {
@@ -91,6 +92,7 @@ internal sealed class SettingsWindow : Window
         _open = window;
         window.Closed += (_, _) =>
         {
+            window._closed = true;
             if (ReferenceEquals(_open, window)) _open = null;
             screens.SetTopmost(true);
         };
@@ -267,18 +269,23 @@ internal sealed class SettingsWindow : Window
         {
             clean.Content = "清理中…";
             clean.IsEnabled = false;
-            Dispatcher.BeginInvoke(() =>
+            _ = Retention.SweepNow(_line).ContinueWith(task =>
             {
-                var n = Retention.SweepNow(_line);
-                clean.Content = "立即清理过期";
-                clean.IsEnabled = true;
-                _cleanResult.Text = AppSettings.Current.LoadCorrupted
-                    ? "设置文件损坏，清理已暂停"
-                    : n == 0 ? "没有过期的图" : "已清理 " + n + " 张（进回收站）";
-                _cleanResult.Opacity = 0;
-                Motion.Fade(_cleanResult, 1, 160);
-                RefreshSpace();
-            }, DispatcherPriority.Background);
+                if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+                Dispatcher.InvokeAsync(() =>
+                {
+                    if (_closed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+                    var n = task.IsCompletedSuccessfully ? task.Result : 0;
+                    clean.Content = "立即清理过期";
+                    clean.IsEnabled = true;
+                    _cleanResult.Text = AppSettings.Current.LoadCorrupted
+                        ? "设置文件损坏，清理已暂停"
+                        : n == 0 ? "没有过期的图" : "已清理 " + n + " 张（进回收站）";
+                    _cleanResult.Opacity = 0;
+                    Motion.Fade(_cleanResult, 1, 160);
+                    RefreshSpace();
+                });
+            }, TaskScheduler.Default);
         };
         var cleanRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 8) };
         cleanRow.Children.Add(clean);

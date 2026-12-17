@@ -137,52 +137,64 @@ internal static class CaptureSession
             return;
         }
 
-        string path;
-        try
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        BackgroundWork.Coordinator.PostIo(() =>
         {
-            path = SavePng(crop);
-        }
-        catch (Exception ex)
-        {
-            Log.Error("保存截图失败: " + ex.Message);
-            return;
-        }
+            string path;
+            DecodedThumb? thumb;
+            try
+            {
+                var pngBytes = EncodePng(crop);
+                path = Library.ImportBytes(pngBytes, LibrarySource.Capture);
+                thumb = Line.LoadThumbFromBytes(pngBytes, path);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("保存截图失败: " + ex.Message);
+                return;
+            }
 
-        Log.Info($"截图 {pixels.Width}x{pixels.Height} {path}");
-        if (AppSettings.Current.CopyToClipboard) Copy(line, path, crop);
+            if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
+            dispatcher.InvokeAsync(() =>
+            {
+                if (dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
+                Log.Info($"截图 {pixels.Width}x{pixels.Height} {path}");
+                if (AppSettings.Current.CopyToClipboard) Copy(line, path, crop);
 
-        var fullscreen = FullScreen.IsActive(monitor);
-        var id = line.TryHang(path, flying: !fullscreen);
-        if (id == null) return;
-        if (fullscreen)
-        {
-            Log.Info("全屏中，截图后不飞、不弹出 " + monitor.Device);
-            return;
-        }
+                var fullscreen = FullScreen.IsActive(monitor);
+                var id = thumb != null
+                    ? line.TryHang(path, thumb, flying: !fullscreen)
+                    : line.TryHang(path, flying: !fullscreen);
+                if (id == null) return;
+                if (fullscreen)
+                {
+                    Log.Info("全屏中，截图后不飞、不弹出 " + monitor.Device);
+                    return;
+                }
 
-        var item = line.Items.FirstOrDefault(peg => peg.Id == id.Value);
-        if (item == null || !screens.RevealOn(monitor))
-        {
-            line.Land(id.Value);
-            return;
-        }
+                var item = line.Items.FirstOrDefault(peg => peg.Id == id.Value);
+                if (item == null || !screens.RevealOn(monitor))
+                {
+                    line.Land(id.Value);
+                    return;
+                }
 
-        var width = screens.DipWidth(monitor);
-        var index = IndexOf(line, id.Value);
-        var to = Layout.CardRect(index, line.Count, width, item.PixelWidth, item.PixelHeight);
-        var from = new Rect(
-            (pixels.Left - monitor.Bounds.Left) / monitor.Scale,
-            (pixels.Top - monitor.Bounds.Top) / monitor.Scale,
-            pixels.Width / monitor.Scale,
-            pixels.Height / monitor.Scale);
-        var landed = id.Value;
-        System.Windows.Application.Current.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
-        {
-            if (line.Items.All(peg => peg.Id != landed)) return;
-            var freshIndex = IndexOf(line, landed);
-            var fresh = line.Items.First(peg => peg.Id == landed);
-            var freshTo = Layout.CardRect(freshIndex, line.Count, screens.DipWidth(monitor), fresh.PixelWidth, fresh.PixelHeight);
-            CaptureFlight.Play(crop, from, freshTo, fresh.Tilt, monitor, () => line.Land(landed));
+                var from = new Rect(
+                    (pixels.Left - monitor.Bounds.Left) / monitor.Scale,
+                    (pixels.Top - monitor.Bounds.Top) / monitor.Scale,
+                    pixels.Width / monitor.Scale,
+                    pixels.Height / monitor.Scale);
+                var landed = id.Value;
+                dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+                {
+                    if (dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
+                    if (line.Items.All(peg => peg.Id != landed)) return;
+                    var freshIndex = IndexOf(line, landed);
+                    var fresh = line.Items.First(peg => peg.Id == landed);
+                    var freshTo = Layout.CardRect(freshIndex, line.Count, screens.DipWidth(monitor), fresh.PixelWidth, fresh.PixelHeight);
+                    CaptureFlight.Play(crop, from, freshTo, fresh.Tilt, monitor, () => line.Land(landed));
+                });
+            });
         });
     }
 
@@ -239,13 +251,13 @@ internal static class CaptureSession
         }
     }
 
-    private static string SavePng(BitmapSource image)
+    private static byte[] EncodePng(BitmapSource image)
     {
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(image));
         using var stream = new MemoryStream();
         encoder.Save(stream);
-        return Library.ImportBytes(stream.ToArray(), LibrarySource.Capture);
+        return stream.ToArray();
     }
 
     private static bool TryCrop(BitmapSource source, MonitorDesc monitor, NativeMethods.RECT region, out BitmapSource? crop, out NativeMethods.RECT pixels)

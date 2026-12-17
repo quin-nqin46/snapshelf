@@ -35,11 +35,9 @@ internal static class Library
     private static LibraryMigration Migration => new(Path.Combine(AppPaths.Root, ".migration-journal.json"));
     public static bool RecoveryRequired { get; private set; }
 
-    private static readonly object Gate = new();
-    private static readonly Dictionary<string, string> HashToPath = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly Dictionary<string, string> PathToHash = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly LibraryHashIndex HashIndex = new();
+    private static object Gate => HashIndex.Gate;
     private static readonly RecentShotImports RecentShots = new();
-    private static bool _scanned;
     private static FileSystemWatcher? _watch;
     private static DispatcherTimer? _debounce;
     private static Dispatcher? _dispatcher;
@@ -98,7 +96,7 @@ internal static class Library
                 Log.Info("复用另一收集来源的同像素截图 " + recent.Path);
                 return recent.Path;
             }
-            if (HashToPath.TryGetValue(hash, out var existing) && MatchesBytes(existing, hash))
+            if (HashIndex.TryGetPath(hash, out var existing) && MatchesBytes(existing, hash))
             {
                 if (digest != null) RecentShots.Remember(digest, clipboard, existing, hash, now);
                 Log.Info("图库已有相同内容，复用 " + existing);
@@ -360,12 +358,7 @@ internal static class Library
         }
         else if (!AppSettings.Current.SetLibraryPath(dest)) throw new IOException("无法保存图库设置");
 
-        lock (Gate)
-        {
-            HashToPath.Clear();
-            PathToHash.Clear();
-            _scanned = false;
-        }
+        HashIndex.Reset();
         Watch(_dispatcher);
         EnsureScan();
         RaiseChanged();
@@ -528,59 +521,20 @@ internal static class Library
 
     private static void EnsureScan()
     {
-        if (_scanned) return;
-        lock (Gate)
-        {
-            if (_scanned) return;
-            HashToPath.Clear();
-            PathToHash.Clear();
-            if (Directory.Exists(Root))
-            {
-                foreach (var file in OwnedFiles(Root))
-                {
-                    try
-                    {
-                        var hash = Hash(File.ReadAllBytes(file));
-                        HashToPath[hash] = file;
-                        PathToHash[file] = hash;
-                    }
-                    catch { }
-                }
-            }
-            _scanned = true;
-            Log.Info("图库哈希 " + HashToPath.Count + " 张");
-        }
+        var root = Root;
+        var merged = HashIndex.EnsureScan(
+            root,
+            r => Directory.Exists(r) ? OwnedFiles(r) : Array.Empty<string>(),
+            file => Hash(File.ReadAllBytes(file)));
+        if (merged)
+            Log.Info("图库哈希 " + HashIndex.Count + " 张");
     }
 
-    private static void Remember(string hash, string path)
-    {
-        lock (Gate)
-        {
-            HashToPath[hash] = path;
-            PathToHash[path] = hash;
-        }
-    }
+    private static void Remember(string hash, string path) => HashIndex.Remember(hash, path);
 
-    private static void Forget(string path)
-    {
-        lock (Gate)
-        {
-            if (PathToHash.Remove(path, out var hash))
-                HashToPath.Remove(hash);
-        }
-    }
+    private static void Forget(string path) => HashIndex.Forget(path);
 
-    private static void RelocateHash(string oldPath, string newPath)
-    {
-        lock (Gate)
-        {
-            if (PathToHash.Remove(oldPath, out var hash))
-            {
-                PathToHash[newPath] = hash;
-                HashToPath[hash] = newPath;
-            }
-        }
-    }
+    private static void RelocateHash(string oldPath, string newPath) => HashIndex.Relocate(oldPath, newPath);
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
@@ -645,11 +599,12 @@ internal static class Library
                 _debounce.Tick += (_, _) =>
                 {
                     _debounce.Stop();
-                    lock (Gate) _scanned = false;
+                    HashIndex.Invalidate();
                     Task.Run(() =>
                     {
                         EnsureScan();
-                        dispatcher.BeginInvoke(RaiseChanged);
+                        if (!dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
+                            dispatcher.BeginInvoke(RaiseChanged);
                     });
                 };
             }

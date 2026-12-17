@@ -9,6 +9,12 @@ internal static class Retention
 {
     public static (int Days, string Label)[] Options => RetentionRule.Options;
 
+    private static readonly RetentionCoordinator Coordinator = new(
+        BackgroundWork.Coordinator,
+        ListEntries,
+        Library.Recycle,
+        CanSweep);
+
     private static DispatcherTimer? _timer;
     private static Line? _line;
     private static bool _first = true;
@@ -24,37 +30,38 @@ internal static class Retention
         _timer.Start();
     }
 
-    public static int SweepNow(Line line)
+    public static void Stop()
     {
-        if (AppSettings.Current.LoadCorrupted || Library.RecoveryRequired)
+        _timer?.Stop();
+        _timer = null;
+    }
+
+    public static Task<int> SweepNow(Line line)
+    {
+        if (!CanSweep())
         {
             Log.Info("设置异常或图库迁移待恢复，暂停清理");
-            return 0;
+            return Task.FromResult(0);
         }
         var days = AppSettings.Current.RetentionDays;
         if (days <= 0)
         {
             Log.Info("保存时间为永久，跳过清理");
-            return 0;
+            return Task.FromResult(0);
         }
-        var now = DateTime.UtcNow;
-        var keep = new HashSet<string>(line.Items.Select(i => i.Path), StringComparer.OrdinalIgnoreCase);
-        var n = 0;
-        foreach (var item in Library.List())
-        {
-            if (item.Favorite) continue;
-            if (keep.Contains(item.Path)) continue;
-            if (!RetentionRule.IsExpired(item.IngestedUtc, now, days)) continue;
-            if (Library.Recycle(item.Path)) n++;
-        }
-        Log.Info("清理过期 " + n + " 张");
-        return n;
+        var keep = line.Items.Select(i => i.Path).ToList();
+        return Coordinator.EnqueueSweepAsync(keep, days);
     }
+
+    private static bool CanSweep() => !AppSettings.Current.LoadCorrupted && !Library.RecoveryRequired;
+
+    private static IReadOnlyList<RetentionCoordinator.Entry> ListEntries() =>
+        Library.List().Select(item => new RetentionCoordinator.Entry(item.Path, item.IngestedUtc, item.Favorite)).ToList();
 
     private static void Tick()
     {
         if (_line == null) return;
-        SweepNow(_line);
+        _ = SweepNow(_line);
         if (!_first) return;
         _first = false;
         if (_timer != null) _timer.Interval = TimeSpan.FromHours(6);

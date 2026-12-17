@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -232,35 +233,67 @@ internal sealed class ScreenshotWatcher : IDisposable
         var stamp = ReadStamp(path);
         if (stamp != null && stamp == previous)
         {
-            try
+            if (_seen.GetValueOrDefault(path) == stamp)
             {
-                if (_seen.GetValueOrDefault(path) == stamp)
+                _inflight.Remove(path);
+                return;
+            }
+            if (AppSettings.Current.Collect == CollectMode.Own)
+            {
+                _seen[path] = stamp;
+                _inflight.Remove(path);
+                return;
+            }
+
+            var queued = BackgroundWork.Coordinator.PostIo(() =>
+            {
+                try
                 {
-                    _inflight.Remove(path);
-                    return;
-                }
-                var bytes = File.ReadAllBytes(path);
-                if (bytes.LongLength == stamp.Length && ReadStamp(path) == stamp)
-                {
-                    if (AppSettings.Current.Collect != CollectMode.Own)
+                    var bytes = File.ReadAllBytes(path);
+                    if (bytes.LongLength == stamp.Length && ReadStamp(path) == stamp)
                     {
                         var digest = Library.PixelDigest(Library.Decode(bytes));
                         var lib = Library.ImportShot(bytes, LibrarySource.Screenshot, stamp.ModifiedUtc.ToLocalTime(), digest);
-                        CancelPendingClip(digest);
-                        if (_line.Hang(lib)) _peek();
+                        var thumb = Line.LoadThumbFromBytes(bytes, lib);
+                        DispatchIfAlive(() =>
+                        {
+                            CancelPendingClip(digest);
+                            if (!Library.RecoveryRequired && AppSettings.Current.Collect != CollectMode.Own)
+                            {
+                                var hung = thumb != null ? _line.Hang(lib, thumb) : _line.Hang(lib);
+                                if (hung) _peek();
+                            }
+                            _seen[path] = stamp;
+                            _inflight.Remove(path);
+                        });
+                        return;
                     }
-                    _seen[path] = stamp;
-                    _inflight.Remove(path);
-                    return;
+                    DispatchIfAlive(() => RetryOrGiveUp(path, started, ReadStamp(path)));
                 }
-            }
-            catch (Exception ex)
-            {
-                if (Environment.TickCount64 - started >= ReadDeadline.TotalMilliseconds)
-                    Log.Error("截图读取或入库失败: " + ex.Message);
-            }
+                catch (Exception ex)
+                {
+                    DispatchIfAlive(() =>
+                    {
+                        if (Environment.TickCount64 - started >= ReadDeadline.TotalMilliseconds)
+                            Log.Error("截图读取或入库失败: " + ex.Message);
+                        RetryOrGiveUp(path, started, stamp);
+                    });
+                }
+            });
+            if (!queued) _inflight.Remove(path);
+            return;
         }
 
+        RetryOrGiveUp(path, started, stamp);
+    }
+
+    private void RetryOrGiveUp(string path, long started, FileStamp? stamp)
+    {
+        if (_disposed || Library.RecoveryRequired)
+        {
+            _inflight.Remove(path);
+            return;
+        }
         if (Environment.TickCount64 - started >= ReadDeadline.TotalMilliseconds)
         {
             _inflight.Remove(path);
@@ -329,35 +362,104 @@ internal sealed class ScreenshotWatcher : IDisposable
         }
         if (image == null || image.PixelWidth <= 0 || image.PixelHeight <= 0) return;
 
+        BitmapSource frozen;
         try
         {
-            var digest = Library.PixelDigest(image);
-            if (_pendingClips.ContainsKey(digest)) return;
+            frozen = FreezeBitmap(image);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("冻结剪贴板图片失败: " + ex.Message);
+            return;
+        }
 
-            var png = Library.EncodePng(image);
-            var arrival = DateTime.Now;
-            var timer = new DispatcherTimer { Interval = ClipboardGrace };
-            timer.Tick += (_, _) =>
+        var arrival = DateTime.Now;
+        BackgroundWork.Coordinator.PostIo(() =>
+        {
+            try
             {
-                CancelPendingClip(digest);
-                if (_disposed || AppSettings.Current.Collect == CollectMode.Own) return;
+                var digest = Library.PixelDigest(frozen);
+                var png = Library.EncodePng(frozen);
+                DispatchIfAlive(() => SchedulePendingClip(digest, png, arrival));
+            }
+            catch (Exception ex)
+            {
+                Log.Error("读取剪贴板像素或编码失败: " + ex.Message);
+            }
+        });
+    }
+
+    private void SchedulePendingClip(string digest, byte[] png, DateTime arrival)
+    {
+        if (_disposed || AppSettings.Current.Collect == CollectMode.Own || Library.RecoveryRequired) return;
+        if (_pendingClips.ContainsKey(digest)) return;
+
+        var timer = new DispatcherTimer { Interval = ClipboardGrace };
+        timer.Tick += (_, _) =>
+        {
+            CancelPendingClip(digest);
+            if (_disposed || AppSettings.Current.Collect == CollectMode.Own || Library.RecoveryRequired) return;
+            BackgroundWork.Coordinator.PostIo(() =>
+            {
                 try
                 {
                     var path = Library.ImportShot(png, LibrarySource.Clipboard, arrival, digest);
-                    if (_line.Hang(path)) _peek();
+                    var thumb = Line.LoadThumbFromBytes(png, path);
+                    DispatchIfAlive(() =>
+                    {
+                        if (AppSettings.Current.Collect == CollectMode.Own || Library.RecoveryRequired) return;
+                        var hung = thumb != null ? _line.Hang(path, thumb) : _line.Hang(path);
+                        if (hung) _peek();
+                    });
                 }
                 catch (Exception ex)
                 {
                     Log.Error("写入图库失败: " + ex.Message);
                 }
-            };
-            _pendingClips.Add(digest, timer);
-            timer.Start();
-        }
-        catch (Exception ex)
+            });
+        };
+        _pendingClips.Add(digest, timer);
+        timer.Start();
+    }
+
+    private static BitmapSource FreezeBitmap(BitmapSource source)
+    {
+        if (source.IsFrozen) return source;
+        if (source.CanFreeze)
         {
-            Log.Error("读取剪贴板像素或编码失败: " + ex.Message);
+            source.Freeze();
+            return source;
         }
+        var converted = source.Format == PixelFormats.Bgra32
+            ? source
+            : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+        if (converted.CanFreeze)
+        {
+            converted.Freeze();
+            return converted;
+        }
+        var width = converted.PixelWidth;
+        var height = converted.PixelHeight;
+        var stride = checked(width * 4);
+        var pixels = new byte[checked(stride * height)];
+        converted.CopyPixels(pixels, stride, 0);
+        var detached = BitmapSource.Create(
+            width, height,
+            converted.DpiX > 0 ? converted.DpiX : 96,
+            converted.DpiY > 0 ? converted.DpiY : 96,
+            PixelFormats.Bgra32, null, pixels, stride);
+        detached.Freeze();
+        return detached;
+    }
+
+    private void DispatchIfAlive(Action action)
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished) return;
+        _dispatcher.InvokeAsync(() =>
+        {
+            if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished) return;
+            action();
+        });
     }
 
     /// 判断规则在 ClipboardRule（纯逻辑，有单测）；这里只取剪贴板上有哪些格式。
