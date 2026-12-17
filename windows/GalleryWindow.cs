@@ -657,16 +657,16 @@ internal sealed class GalleryWindow : Window
         if (path == null || !File.Exists(path)) return;
         try
         {
-            ClipboardGuard.BeginOwnWrite();
-            var data = new DataObject();
-            data.SetFileDropList(new StringCollection { path });
-            if (TryLoadBitmap(path, out var bitmap) && bitmap != null) data.SetImage(bitmap);
-            Clipboard.SetDataObject(data, copy: true);
-            _line.NoteOwnClipboardWrite();
+            ClipboardGuard.RunOwnWrite(() =>
+            {
+                var data = new DataObject();
+                data.SetFileDropList(new StringCollection { path });
+                if (TryLoadBitmap(path, out var bitmap) && bitmap != null) data.SetImage(bitmap);
+                Clipboard.SetDataObject(data, copy: true);
+            });
         }
         catch (Exception ex)
         {
-            ClipboardGuard.CancelOwnWrite();
             Log.Error("复制失败: " + ex.Message);
         }
     }

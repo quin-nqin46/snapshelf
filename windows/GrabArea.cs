@@ -276,17 +276,7 @@ internal sealed class GrabSession
     {
         try
         {
-            ClipboardGuard.BeginOwnWrite();
-            try
-            {
-                Clipboard.SetDataObject(BuildData(), copy: true);
-            }
-            catch
-            {
-                ClipboardGuard.CancelOwnWrite();
-                throw;
-            }
-            _line.NoteOwnClipboardWrite();
+            ClipboardGuard.RunOwnWrite(() => Clipboard.SetDataObject(BuildData(), copy: true));
             _line.NotifyCopied(_view.Item.Id);
             Log.Info("复制 " + _view.Item.Path);
         }

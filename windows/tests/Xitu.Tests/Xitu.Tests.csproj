@@ -19,6 +19,7 @@
     <Compile Include="..\..\Settings.cs" Link="Linked\Settings.cs" />
     <Compile Include="..\..\HotkeyRegistration.cs" Link="Linked\HotkeyRegistration.cs" />
     <Compile Include="..\..\FullScreenRule.cs" Link="Linked\FullScreenRule.cs" />
+    <Compile Include="..\..\ClipboardGuard.cs" Link="Linked\ClipboardGuard.cs" />
     <Compile Include="..\..\ClipboardRule.cs" Link="Linked\ClipboardRule.cs" />
     <Compile Include="..\..\LineCapacity.cs" Link="Linked\LineCapacity.cs" />
     <Compile Include="..\..\RecentShotImports.cs" Link="Linked\RecentShotImports.cs" />
