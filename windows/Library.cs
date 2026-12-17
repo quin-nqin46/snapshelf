@@ -36,10 +36,12 @@ internal static class Library
     public static bool RecoveryRequired { get; private set; }
 
     private static readonly object Gate = new();
-    private static readonly Dictionary<string, string> HashToPath = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly Dictionary<string, string> PathToHash = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly LibraryHashIndex HashIndex = new(Gate);
     private static readonly RecentShotImports RecentShots = new();
-    private static bool _scanned;
+    private static readonly object WatchGate = new();
+    private static readonly HashSet<string> PendingWatchPaths = new(StringComparer.OrdinalIgnoreCase);
+    private static bool _pendingFullReconcile;
+    private static bool _reconciling;
     private static FileSystemWatcher? _watch;
     private static DispatcherTimer? _debounce;
     private static Dispatcher? _dispatcher;
@@ -76,13 +78,22 @@ internal static class Library
 
     public static string ImportBytes(byte[] png, LibrarySource source, DateTime? when = null)
     {
-        var digest = source is LibrarySource.Screenshot or LibrarySource.Clipboard
-            ? PixelDigest(Decode(png))
-            : null;
-        return ImportPng(png, source, when, digest);
+        ImageLimits.EnsureValidByteCount(png.Length);
+        string? digest;
+        if (source is LibrarySource.Screenshot or LibrarySource.Clipboard)
+        {
+            digest = PixelDigest(Decode(png));
+        }
+        else
+        {
+            ValidateImageHeader(png);
+            digest = null;
+        }
+        return ImportEncodedPng(png, source, when, digest);
     }
 
-    private static string ImportPng(byte[] png, LibrarySource source, DateTime? when, string? digest)
+    // 仅接收已验证或本地编码的 PNG，外部输入须走 ImportBytes。
+    internal static string ImportEncodedPng(byte[] png, LibrarySource source, DateTime? when, string? digest)
     {
         if (RecoveryRequired) throw new IOException("请重启系图以恢复图库迁移");
         EnsureScan();
@@ -98,7 +109,7 @@ internal static class Library
                 Log.Info("复用另一收集来源的同像素截图 " + recent.Path);
                 return recent.Path;
             }
-            if (HashToPath.TryGetValue(hash, out var existing) && MatchesBytes(existing, hash))
+            if (HashIndex.TryGetPath(hash, out var existing) && MatchesBytes(existing, hash))
             {
                 if (digest != null) RecentShots.Remember(digest, clipboard, existing, hash, now);
                 Log.Info("图库已有相同内容，复用 " + existing);
@@ -128,8 +139,11 @@ internal static class Library
         catch (UnauthorizedAccessException) { return false; }
     }
 
-    internal static string ImportShot(byte[] bytes, LibrarySource source, DateTime when, string digest) =>
-        ImportPng(LooksPng(bytes) ? bytes : EncodePng(Decode(bytes)), source, when, digest);
+    internal static string ImportShot(byte[] bytes, LibrarySource source, DateTime when, string digest)
+    {
+        ImageLimits.EnsureValidByteCount(bytes.Length);
+        return ImportEncodedPng(LooksPng(bytes) ? bytes : EncodePng(Decode(bytes)), source, when, digest);
+    }
 
     public static string ImportFile(string file, LibrarySource source)
     {
@@ -137,7 +151,7 @@ internal static class Library
         var full = Path.GetFullPath(file);
         if (IsOwned(full)) return full;
         byte[] bytes;
-        try { bytes = File.ReadAllBytes(full); }
+        try { bytes = ImageLimits.ReadBoundedFile(full); }
         catch (Exception ex)
         {
             Log.Error("读原文件失败: " + ex.Message);
@@ -145,9 +159,9 @@ internal static class Library
         }
         if (!LooksPng(bytes))
         {
-            var png = ToPng(bytes);
-            if (png == null) throw new InvalidOperationException("不是图片");
-            return ImportBytes(png, source, File.GetLastWriteTime(full));
+            var image = Decode(bytes);
+            var digest = source is LibrarySource.Screenshot or LibrarySource.Clipboard ? PixelDigest(image) : null;
+            return ImportEncodedPng(EncodePng(image), source, File.GetLastWriteTime(full), digest);
         }
         return ImportBytes(bytes, source, File.GetLastWriteTime(full));
     }
@@ -250,31 +264,7 @@ internal static class Library
     }
 
     /// 仅处理图库根下 yyyy-MM 或「收藏」中按系图命名的普通文件。
-    public static IEnumerable<string> OwnedFiles(string root)
-    {
-        if (!Directory.Exists(root)) yield break;
-        IEnumerable<string> dirs;
-        try
-        {
-            root = LibraryPaths.Normalize(root);
-            if (LibraryPaths.HasReparsePoint(root)) yield break;
-            dirs = Directory.GetDirectories(root);
-        }
-        catch { yield break; }
-        foreach (var dir in dirs)
-        {
-            if (!LibraryPaths.IsLibraryFolder(Path.GetFileName(dir))) continue;
-            IEnumerable<string> files;
-            try
-            {
-                if (LibraryPaths.HasReparsePoint(dir)) continue;
-                files = Directory.GetFiles(dir, "*.png");
-            }
-            catch { continue; }
-            foreach (var file in files)
-                if (LibraryPaths.IsOwned(file, root)) yield return file;
-        }
-    }
+    public static IEnumerable<string> OwnedFiles(string root) => LibraryPaths.OwnedFiles(root);
 
     public static bool IsOwned(string path) => LibraryPaths.IsOwned(path, Root);
 
@@ -292,7 +282,7 @@ internal static class Library
                 throw new IOException("回收站操作结束后文件仍在原处");
             Forget(path);
             Log.Info("图库进回收站 " + path);
-            _dispatcher?.BeginInvoke(RaiseChanged);
+            PostToDispatcher(_dispatcher, RaiseChanged);
             return true;
         }
         catch (Exception ex)
@@ -360,12 +350,8 @@ internal static class Library
         }
         else if (!AppSettings.Current.SetLibraryPath(dest)) throw new IOException("无法保存图库设置");
 
-        lock (Gate)
-        {
-            HashToPath.Clear();
-            PathToHash.Clear();
-            _scanned = false;
-        }
+        HashIndex.Reset();
+        ClearPendingWatch();
         Watch(_dispatcher);
         EnsureScan();
         RaiseChanged();
@@ -528,71 +514,56 @@ internal static class Library
 
     private static void EnsureScan()
     {
-        if (_scanned) return;
-        lock (Gate)
-        {
-            if (_scanned) return;
-            HashToPath.Clear();
-            PathToHash.Clear();
-            if (Directory.Exists(Root))
-            {
-                foreach (var file in OwnedFiles(Root))
-                {
-                    try
-                    {
-                        var hash = Hash(File.ReadAllBytes(file));
-                        HashToPath[hash] = file;
-                        PathToHash[file] = hash;
-                    }
-                    catch { }
-                }
-            }
-            _scanned = true;
-            Log.Info("图库哈希 " + HashToPath.Count + " 张");
-        }
+        if (HashIndex.EnsureScan(() => Root))
+            Log.Info("图库哈希 " + HashIndex.Count + " 张");
     }
 
-    private static void Remember(string hash, string path)
-    {
-        lock (Gate)
-        {
-            HashToPath[hash] = path;
-            PathToHash[path] = hash;
-        }
-    }
+    private static void Remember(string hash, string path) => HashIndex.Remember(hash, path);
 
-    private static void Forget(string path)
-    {
-        lock (Gate)
-        {
-            if (PathToHash.Remove(path, out var hash))
-                HashToPath.Remove(hash);
-        }
-    }
+    private static void Forget(string path) => HashIndex.Forget(path);
 
-    private static void RelocateHash(string oldPath, string newPath)
-    {
-        lock (Gate)
-        {
-            if (PathToHash.Remove(oldPath, out var hash))
-            {
-                PathToHash[newPath] = hash;
-                HashToPath[hash] = newPath;
-            }
-        }
-    }
+    private static void RelocateHash(string oldPath, string newPath) => HashIndex.Relocate(oldPath, newPath);
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
     private static bool LooksPng(byte[] bytes) =>
         bytes.Length > 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47;
 
+    private static void ValidateImageHeader(byte[] bytes)
+    {
+        ImageLimits.EnsureValidByteCount(bytes.Length);
+        if (ImageLimits.TryReadPngDimensions(bytes, out var pngWidth, out var pngHeight))
+            ImageLimits.EnsureValidDimensions(pngWidth, pngHeight);
+        using var stream = new MemoryStream(bytes, writable: false);
+        var probe = BitmapDecoder.Create(
+            stream,
+            BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,
+            BitmapCacheOption.None);
+        if (probe.Frames.Count == 0) throw new InvalidDataException("不是图片");
+        var meta = probe.Frames[0];
+        ImageLimits.EnsureValidDimensions(meta.PixelWidth, meta.PixelHeight);
+    }
+
     internal static BitmapSource Decode(byte[] bytes)
     {
+        ImageLimits.EnsureValidByteCount(bytes.Length);
+        if (ImageLimits.TryReadPngDimensions(bytes, out var pngWidth, out var pngHeight))
+            ImageLimits.EnsureValidDimensions(pngWidth, pngHeight);
         using var stream = new MemoryStream(bytes, writable: false);
+        var probe = BitmapDecoder.Create(
+            stream,
+            BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,
+            BitmapCacheOption.None);
+        if (probe.Frames.Count == 0) throw new InvalidDataException("不是图片");
+        var meta = probe.Frames[0];
+        ImageLimits.EnsureValidDimensions(meta.PixelWidth, meta.PixelHeight);
+
+        stream.Position = 0;
         var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad);
         if (decoder.Frames.Count == 0) throw new InvalidDataException("不是图片");
-        return decoder.Frames[0];
+        var frame = decoder.Frames[0];
+        ImageLimits.EnsureValidDimensions(frame.PixelWidth, frame.PixelHeight);
+        return frame;
     }
 
     private static BitmapSource Normalize(BitmapSource source) => source.Format == PixelFormats.Bgra32
@@ -601,7 +572,9 @@ internal static class Library
 
     internal static string PixelDigest(BitmapSource source)
     {
+        ImageLimits.EnsureValidDimensions(source.PixelWidth, source.PixelHeight);
         var normalized = Normalize(source);
+        ImageLimits.EnsureValidDimensions(normalized.PixelWidth, normalized.PixelHeight);
         var stride = checked(normalized.PixelWidth * 4);
         var pixels = new byte[checked(stride * normalized.PixelHeight)];
         normalized.CopyPixels(pixels, stride, 0);
@@ -613,17 +586,12 @@ internal static class Library
 
     internal static byte[] EncodePng(BitmapSource source)
     {
+        ImageLimits.EnsureValidDimensions(source.PixelWidth, source.PixelHeight);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(Normalize(source)));
         using var output = new MemoryStream();
         encoder.Save(output);
         return output.ToArray();
-    }
-
-    private static byte[]? ToPng(byte[] bytes)
-    {
-        try { return EncodePng(Decode(bytes)); }
-        catch { return null; }
     }
 
     private static void Watch(Dispatcher? dispatcher)
@@ -645,32 +613,120 @@ internal static class Library
                 _debounce.Tick += (_, _) =>
                 {
                     _debounce.Stop();
-                    lock (Gate) _scanned = false;
-                    Task.Run(() =>
-                    {
-                        EnsureScan();
-                        dispatcher.BeginInvoke(RaiseChanged);
-                    });
+                    ScheduleReconcile(_dispatcher ?? dispatcher);
                 };
             }
-            FileSystemEventHandler ping = (_, _) =>
+            FileSystemEventHandler onFileEvent = (_, e) =>
             {
-                dispatcher.BeginInvoke(() =>
-                {
-                    _debounce.Stop();
-                    _debounce.Start();
-                });
+                if (!LibraryPaths.ShouldQueueEvent(e.ChangeType, e.FullPath)) return;
+                QueueWatchPath(e.FullPath);
+                PokeDebounce(dispatcher);
             };
-            watcher.Created += ping;
-            watcher.Deleted += ping;
-            watcher.Renamed += (_, _) => ping(null!, null!);
-            watcher.Changed += ping;
+            watcher.Created += onFileEvent;
+            watcher.Deleted += onFileEvent;
+            watcher.Changed += onFileEvent;
+            watcher.Renamed += (_, e) =>
+            {
+                QueueWatchPaths(e.OldFullPath, e.FullPath);
+                PokeDebounce(dispatcher);
+            };
+            watcher.Error += (_, _) =>
+            {
+                QueueFullReconcile();
+                PokeDebounce(dispatcher);
+            };
             watcher.EnableRaisingEvents = true;
             _watch = watcher;
         }
         catch (Exception ex)
         {
             Log.Error("监听图库失败: " + ex.Message);
+        }
+    }
+
+    private static void PostToDispatcher(Dispatcher? dispatcher, Action action)
+    {
+        if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
+            dispatcher.BeginInvoke(action);
+    }
+
+    private static void PokeDebounce(Dispatcher dispatcher)
+    {
+        PostToDispatcher(dispatcher, () =>
+        {
+            if (_debounce == null) return;
+            _debounce.Stop();
+            _debounce.Start();
+        });
+    }
+
+    private static void QueueWatchPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        lock (WatchGate) PendingWatchPaths.Add(path);
+    }
+
+    private static void QueueWatchPaths(string? oldPath, string? newPath)
+    {
+        lock (WatchGate)
+        {
+            if (!string.IsNullOrWhiteSpace(oldPath)) PendingWatchPaths.Add(oldPath);
+            if (!string.IsNullOrWhiteSpace(newPath)) PendingWatchPaths.Add(newPath);
+        }
+    }
+
+    private static void QueueFullReconcile()
+    {
+        lock (WatchGate) _pendingFullReconcile = true;
+    }
+
+    private static void ClearPendingWatch()
+    {
+        lock (WatchGate)
+        {
+            PendingWatchPaths.Clear();
+            _pendingFullReconcile = false;
+        }
+    }
+
+    private static void ScheduleReconcile(Dispatcher? dispatcher)
+    {
+        lock (WatchGate)
+        {
+            if (_reconciling) return;
+            _reconciling = true;
+        }
+        Task.Run(() => DrainWatcherQueue(dispatcher));
+    }
+
+    private static void DrainWatcherQueue(Dispatcher? dispatcher)
+    {
+        try
+        {
+            while (true)
+            {
+                string[] batch;
+                bool full;
+                lock (WatchGate)
+                {
+                    if (!_pendingFullReconcile && PendingWatchPaths.Count == 0)
+                    {
+                        _reconciling = false;
+                        return;
+                    }
+                    full = _pendingFullReconcile;
+                    _pendingFullReconcile = false;
+                    batch = PendingWatchPaths.Count > 0 ? PendingWatchPaths.ToArray() : Array.Empty<string>();
+                    PendingWatchPaths.Clear();
+                }
+
+                HashIndex.ReconcilePaths(() => Root, batch, full);
+                PostToDispatcher(dispatcher, RaiseChanged);
+            }
+        }
+        catch
+        {
+            lock (WatchGate) _reconciling = false;
         }
     }
 

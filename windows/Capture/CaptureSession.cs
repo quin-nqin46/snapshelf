@@ -149,7 +149,7 @@ internal static class CaptureSession
         }
 
         Log.Info($"截图 {pixels.Width}x{pixels.Height} {path}");
-        if (AppSettings.Current.CopyToClipboard) Copy(line, path, crop);
+        if (AppSettings.Current.CopyToClipboard) Copy(path, crop);
 
         var fullscreen = FullScreen.IsActive(monitor);
         var id = line.TryHang(path, flying: !fullscreen);
@@ -212,25 +212,15 @@ internal static class CaptureSession
         Memory.ReleaseSoon();
     }
 
-    private static void Copy(Line line, string path, BitmapSource image)
+    private static void Copy(string path, BitmapSource image)
     {
         try
         {
-            ClipboardGuard.BeginOwnWrite();
-            try
-            {
-                var data = new System.Windows.DataObject();
-                var files = new StringCollection { path };
-                data.SetFileDropList(files);
-                data.SetImage(image);
-                System.Windows.Clipboard.SetDataObject(data, copy: true);
-            }
-            catch
-            {
-                ClipboardGuard.CancelOwnWrite();
-                throw;
-            }
-            line.NoteOwnClipboardWrite();
+            var data = new System.Windows.DataObject();
+            var files = new StringCollection { path };
+            data.SetFileDropList(files);
+            data.SetImage(image);
+            ClipboardGuard.RunOwnWrite(() => System.Windows.Clipboard.SetDataObject(data, copy: true));
             Log.Info("截图已复制");
         }
         catch (Exception ex)
