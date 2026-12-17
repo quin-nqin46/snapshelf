@@ -280,7 +280,7 @@ public sealed class GalleryThumbLoaderTests
         var firstStarted = new ManualResetEventSlim(false);
         var releaseFirst = new ManualResetEventSlim(false);
         var decodeCalls = 0;
-        var firstSawCancel = false;
+        var firstSawCancel = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         using var loader = new GalleryThumbLoader<string>(
             (path, token) =>
@@ -290,7 +290,7 @@ public sealed class GalleryThumbLoaderTests
                 {
                     firstStarted.Set();
                     releaseFirst.Wait(TimeSpan.FromSeconds(5));
-                    firstSawCancel = token.IsCancellationRequested;
+                    firstSawCancel.SetResult(token.IsCancellationRequested);
                     return token.IsCancellationRequested ? null : "v1:" + path;
                 }
                 return token.IsCancellationRequested ? null : $"v{call}:{path}";
@@ -318,10 +318,23 @@ public sealed class GalleryThumbLoaderTests
 
         var retryResult = await retryTask.WaitAsync(TimeSpan.FromSeconds(2));
         Assert.Equal(@"v2:C:\lib\retry.png", retryResult);
-        Assert.True(firstSawCancel);
+        Assert.True(await firstSawCancel.Task.WaitAsync(TimeSpan.FromSeconds(2)));
         Assert.Equal(2, decodeCalls);
         Assert.True(loader.TryGetCached(@"C:\lib\retry.png", 5, out var cached));
         Assert.Equal(retryResult, cached);
+    }
+
+    [Fact]
+    public async Task FaultedDecodeAllowsSameKeyRetry()
+    {
+        var calls = 0;
+        using var loader = new GalleryThumbLoader<string>((_, _) =>
+            Interlocked.Increment(ref calls) == 1 ? throw new InvalidOperationException() : "ok");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => loader.LoadAsync("retry.png", 1, loader.CurrentToken));
+        Assert.Equal(0, loader.CacheCount);
+        Assert.Equal("ok", await loader.LoadAsync("retry.png", 1, loader.CurrentToken));
+        Assert.Equal(2, calls);
     }
 
     [Fact]

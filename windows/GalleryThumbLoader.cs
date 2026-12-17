@@ -104,6 +104,23 @@ internal sealed class GalleryThumbLoader<TImage> : IDisposable where TImage : cl
     {
         public CancellationTokenSource Cts { get; } = new();
         public Task<TImage?> Task { get; set; } = null!;
+        // The decode owns one reference. Pin under _inFlightLock before
+        // canceling outside the lock, since callbacks may complete the decode.
+        private int _owners = 1;
+
+        public void PinCancellation() => Interlocked.Increment(ref _owners);
+
+        public void CancelAndRelease()
+        {
+            try { Cts.Cancel(); }
+            finally { Release(); }
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _owners) == 0) Cts.Dispose();
+        }
+
         public int Waiters;
         public bool Completed;
     }
@@ -293,12 +310,13 @@ internal sealed class GalleryThumbLoader<TImage> : IDisposable where TImage : cl
             {
                 if (_inFlight.TryGetValue(key, out var current) && ReferenceEquals(current, entry))
                     _inFlight.Remove(key);
+                entry.PinCancellation();
                 shouldCancel = true;
             }
         }
 
         if (shouldCancel)
-            CancelSafe(entry.Cts);
+            entry.CancelAndRelease();
     }
 
     private async Task<TImage?> DecodeInFlightAsync(ThumbCacheKey key, InFlightLoad entry)
@@ -315,7 +333,7 @@ internal sealed class GalleryThumbLoader<TImage> : IDisposable where TImage : cl
                 if (_inFlight.TryGetValue(key, out var current) && ReferenceEquals(current, entry))
                     _inFlight.Remove(key);
             }
-            try { entry.Cts.Dispose(); } catch (ObjectDisposedException) { }
+            entry.Release();
         }
     }
 
@@ -374,12 +392,6 @@ internal sealed class GalleryThumbLoader<TImage> : IDisposable where TImage : cl
         }
     }
 
-    private static void CancelSafe(CancellationTokenSource? cts)
-    {
-        if (cts == null) return;
-        try { cts.Cancel(); } catch (ObjectDisposedException) { }
-    }
-
     private static void CancelAndDispose(CancellationTokenSource? cts)
     {
         if (cts == null) return;
@@ -402,10 +414,11 @@ internal sealed class GalleryThumbLoader<TImage> : IDisposable where TImage : cl
         lock (_inFlightLock)
         {
             activeLoads = new List<InFlightLoad>(_inFlight.Values);
+            foreach (var entry in activeLoads) entry.PinCancellation();
             _inFlight.Clear();
         }
         foreach (var entry in activeLoads)
-            CancelSafe(entry.Cts);
+            entry.CancelAndRelease();
 
         CancelAndDispose(old);
         _cache.Clear();

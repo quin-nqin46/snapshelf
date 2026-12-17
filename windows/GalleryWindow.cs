@@ -970,26 +970,33 @@ internal sealed class GalleryWindow : Window
 
         var generation = _thumbs.Generation;
         var dispatcher = Dispatcher;
-        _ = _thumbs.LoadAsync(path, version, token).ContinueWith(t =>
+        _ = ApplyThumbAsync();
+
+        async Task ApplyThumbAsync()
         {
             try
             {
-                if (t.IsCanceled || t.IsFaulted || token.IsCancellationRequested) return;
-                var bmp = t.Result;
-                if (bmp == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
-                dispatcher.BeginInvoke(() =>
+                var bmp = await _thumbs.LoadAsync(path, version, token).ConfigureAwait(false);
+                if (bmp == null || token.IsCancellationRequested || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
+                await dispatcher.InvokeAsync(() =>
                 {
                     if (_closed || token.IsCancellationRequested || _thumbs.Generation != generation) return;
                     if (!_cards.TryGetValue(path, out var current) || !ReferenceEquals(current, card)) return;
                     if (!string.Equals(card.Item.Path, path, StringComparison.OrdinalIgnoreCase)) return;
+                    if (card.Item.LastWriteUtcTicks != version) return;
                     card.SetThumb(bmp);
-                });
+                }).Task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Log.Info($"缩略图加载失败：{ex.Message}");
             }
             finally
             {
                 ReleaseCardThumb(card, cts);
             }
-        }, TaskScheduler.Default);
+        }
     }
 
     private void CancelCardThumb(GalleryCard card)
@@ -1006,8 +1013,8 @@ internal sealed class GalleryWindow : Window
     {
         lock (_cardThumbTokenLock)
         {
-            if (_cardThumbTokens.TryGetValue(card, out var current) && ReferenceEquals(current, cts))
-                _cardThumbTokens.Remove(card);
+            if (!_cardThumbTokens.TryGetValue(card, out var current) || !ReferenceEquals(current, cts)) return;
+            _cardThumbTokens.Remove(card);
         }
         try { cts.Dispose(); } catch (ObjectDisposedException) { }
     }
