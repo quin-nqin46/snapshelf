@@ -766,11 +766,12 @@ public sealed class LibraryHashIndexTests : IDisposable
         finally { if (acquired) Monitor.Exit(gate); }
 
         // Launch overlapping EnsureScan and ReconcilePaths while scan1 is in flight
-        var scan2 = Task.Run(() => index.EnsureScan(root));
-        var reconcile = Task.Run(() => index.ReconcilePaths(root, new[] { files[0], files[fileCount - 1] }));
-
-        // Give waiters a moment to join the active scan
-        await Task.Delay(50);
+        using var ensureStarted = new ManualResetEventSlim();
+        using var reconcileStarted = new ManualResetEventSlim();
+        var scan2 = Task.Run(() => index.EnsureScan(() => { ensureStarted.Set(); return root; }));
+        var reconcile = Task.Run(() => index.ReconcilePaths(() => { reconcileStarted.Set(); return root; }, new[] { files[0], files[fileCount - 1] }));
+        Assert.True(ensureStarted.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(reconcileStarted.Wait(TimeSpan.FromSeconds(5)));
         Assert.False(scan2.IsCompleted);
         Assert.False(reconcile.IsCompleted);
 
@@ -786,6 +787,76 @@ public sealed class LibraryHashIndexTests : IDisposable
         Assert.Equal(fileCount, index.Count);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task ResetWhileReadingRootRejectsOldReconciliation(bool full, bool folder)
+    {
+        var oldRoot = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(oldRoot, "2026-12")).FullName;
+        var oldFile = WriteOwnedPng(month, "截图_20261201_000001.png", "old");
+        var newRoot = CreateLibraryRoot();
+        var newMonth = Directory.CreateDirectory(Path.Combine(newRoot, "2026-12")).FullName;
+        var newFile = WriteOwnedPng(newMonth, "截图_20261201_000002.png", "new");
+        var cache = Path.Combine(_sandbox, "index.json");
+        var index = new LibraryHashIndex(cachePath: () => cache);
+        Assert.True(index.EnsureScan(oldRoot));
+
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var stale = Task.Run(() => index.ReconcilePaths(() =>
+        {
+            entered.Set();
+            if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            return oldRoot;
+        }, new[] { folder ? month : oldFile }, full));
+
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        string snapshot;
+        try
+        {
+            await Task.Run(index.Reset).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(index.EnsureScan(newRoot));
+            snapshot = File.ReadAllText(cache);
+            Assert.False(stale.IsCompleted);
+        }
+        finally { release.Set(); }
+
+        Assert.False(await stale.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(index.TryGetEntry(oldFile, out _));
+        Assert.True(index.TryGetEntry(newFile, out var entry));
+        Assert.Equal(Sha256("new"), entry.Hash);
+        index.FlushCache();
+        Assert.Equal(snapshot, File.ReadAllText(cache));
+        Assert.Contains(Sha256("new"), snapshot);
+    }
+
+    [Theory]
+    [InlineData(63, 'A')]
+    [InlineData(64, 'G')]
+    [InlineData(65, '0')]
+    public void InvalidCachedHashRecomputesOnlyAffectedFile(int length, char digit)
+    {
+        var root = CreateLibraryRoot();
+        var month = Directory.CreateDirectory(Path.Combine(root, "2026-12")).FullName;
+        var file = WriteOwnedPng(month, "截图_20261201_000001.png", "one");
+        WriteOwnedPng(month, "截图_20261201_000002.png", "two");
+        var cache = Path.Combine(_sandbox, "index.json");
+        Assert.True(new LibraryHashIndex(cachePath: () => cache).EnsureScan(root));
+        File.WriteAllText(cache, File.ReadAllText(cache).Replace(Sha256("one"), new string(digit, length)));
+
+        var hashed = new List<string>();
+        var index = new LibraryHashIndex(hashFile: path =>
+        {
+            hashed.Add(path);
+            return LibraryHashIndex.ComputeFileHash(path);
+        }, cachePath: () => cache);
+        Assert.True(index.EnsureScan(root));
+        Assert.Equal(file, Assert.Single(hashed));
+        Assert.Contains(Sha256("one"), File.ReadAllText(cache));
+    }
+
     [Fact]
     public async Task ForcedFullScanSerializesBehindActiveScan()
     {
@@ -797,6 +868,7 @@ public sealed class LibraryHashIndexTests : IDisposable
         var activeHashers = 0;
         var maxConcurrentHashers = 0;
         var hashes = 0;
+        string? firstFile = null;
         using var entered = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
 
@@ -811,7 +883,9 @@ public sealed class LibraryHashIndexTests : IDisposable
 
             try
             {
-                if (Interlocked.Increment(ref hashes) == 1)
+                var number = Interlocked.Increment(ref hashes);
+                if (number == 1) firstFile = path;
+                if (number == 2)
                 {
                     entered.Set();
                     Assert.True(release.Wait(TimeSpan.FromSeconds(5)));
@@ -827,8 +901,16 @@ public sealed class LibraryHashIndexTests : IDisposable
         var scan1 = Task.Run(() => index.EnsureScan(root));
         Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
 
-        var forced = Task.Run(() => index.ReconcileFull(root));
-        await Task.Delay(50);
+        // The first file has already passed the stable-stamp check.
+        var modifiedFile = Assert.IsType<string>(firstFile);
+        File.WriteAllText(modifiedFile, "modified after first read");
+        using var requested = new ManualResetEventSlim();
+        var forced = Task.Run(() => index.ReconcilePaths(() =>
+        {
+            requested.Set();
+            return root;
+        }, Array.Empty<string>(), fullReconcile: true));
+        Assert.True(requested.Wait(TimeSpan.FromSeconds(5)));
         Assert.False(forced.IsCompleted);
 
         release.Set();
@@ -836,7 +918,9 @@ public sealed class LibraryHashIndexTests : IDisposable
         Assert.True(await scan1);
         Assert.True(await forced);
         Assert.Equal(1, maxConcurrentHashers);
-        Assert.Equal(2, hashes);
+        Assert.Equal(3, hashes);
+        Assert.True(index.TryGetEntry(modifiedFile, out var updated));
+        Assert.Equal(Sha256("modified after first read"), updated.Hash);
     }
 
     [Fact]
@@ -859,9 +943,12 @@ public sealed class LibraryHashIndexTests : IDisposable
         var activeScan = Task.Run(() => index.EnsureScan(root));
         Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
 
-        var waitingEnsure = Task.Run(() => index.EnsureScan(root));
-        var waitingReconcile = Task.Run(() => index.ReconcilePaths(root, new[] { file }));
-        await Task.Delay(50);
+        using var ensureStarted = new ManualResetEventSlim();
+        using var reconcileStarted = new ManualResetEventSlim();
+        var waitingEnsure = Task.Run(() => index.EnsureScan(() => { ensureStarted.Set(); return root; }));
+        var waitingReconcile = Task.Run(() => index.ReconcilePaths(() => { reconcileStarted.Set(); return root; }, new[] { file }));
+        Assert.True(ensureStarted.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(reconcileStarted.Wait(TimeSpan.FromSeconds(5)));
         Assert.False(waitingEnsure.IsCompleted);
         Assert.False(waitingReconcile.IsCompleted);
 

@@ -206,7 +206,9 @@ internal sealed class LibraryHashIndex
 
     public bool ReconcilePaths(Func<string> getRoot, IEnumerable<string> paths, bool fullReconcile = false)
     {
-        if (fullReconcile) return ScanInternal(getRoot, force: true);
+        long entryEpoch;
+        lock (_gate) entryEpoch = _rootEpoch;
+        if (fullReconcile) return ScanInternal(getRoot, force: true, expectedEpoch: entryEpoch);
 
         string normalizedRoot;
         try { normalizedRoot = LibraryPaths.Normalize(getRoot()); }
@@ -228,11 +230,11 @@ internal sealed class LibraryHashIndex
             uniquePaths.Add(full);
         }
 
-        if (needFull) return ScanInternal(() => normalizedRoot, force: true);
-        if (uniquePaths.Count == 0) return true;
-
-        long entryEpoch;
-        lock (_gate) entryEpoch = _rootEpoch;
+        if (needFull) return ScanInternal(getRoot, force: true, expectedEpoch: entryEpoch, capturedRoot: normalizedRoot);
+        if (uniquePaths.Count == 0)
+        {
+            lock (_gate) return _rootEpoch == entryEpoch;
+        }
 
         Dictionary<string, Entry> snapshot;
         PendingRead read;
@@ -279,7 +281,7 @@ internal sealed class LibraryHashIndex
             if (needInitialScan)
             {
                 attemptedInitialScan = true;
-                if (ScanInternal(() => normalizedRoot, force: false, expectedEpoch: entryEpoch))
+                if (ScanInternal(getRoot, force: false, expectedEpoch: entryEpoch, capturedRoot: normalizedRoot))
                     return true;
             }
         }
@@ -323,9 +325,11 @@ internal sealed class LibraryHashIndex
                     toForget.Add(path);
             }
 
+            if (!RootStillMatches(getRoot, normalizedRoot)) return false;
             lock (_gate)
             {
-                if (_rootEpoch != entryEpoch) return false;
+                if (_rootEpoch != entryEpoch || _lastRoot == null || !LibraryPaths.Same(_lastRoot, normalizedRoot))
+                    return false;
                 _pendingReads.Remove(read);
                 var changed = false;
                 foreach (var path in toForget)
@@ -388,7 +392,13 @@ internal sealed class LibraryHashIndex
         return Convert.ToHexString(SHA256.HashData(stream));
     }
 
-    private bool ScanInternal(Func<string> getRoot, bool force, long? expectedEpoch = null)
+    private static bool RootStillMatches(Func<string> getRoot, string root)
+    {
+        try { return LibraryPaths.Same(LibraryPaths.Normalize(getRoot()), root); }
+        catch { return false; }
+    }
+
+    private bool ScanInternal(Func<string> getRoot, bool force, long? expectedEpoch = null, string? capturedRoot = null)
     {
         long entryEpoch;
         if (expectedEpoch.HasValue)
@@ -397,13 +407,19 @@ internal sealed class LibraryHashIndex
         }
         else
         {
-            lock (_gate) entryEpoch = _rootEpoch;
+            lock (_gate)
+            {
+                if (!force && _scanned) return false;
+                entryEpoch = _rootEpoch;
+            }
         }
 
         InFlightScan myScan;
         long scanEpoch;
         bool wasScanned;
         string root;
+        try { root = capturedRoot ?? LibraryPaths.Normalize(getRoot()); }
+        catch { return false; }
         Dictionary<string, Entry> snapshot;
         PendingRead read;
 
@@ -423,7 +439,6 @@ internal sealed class LibraryHashIndex
                 {
                     scanEpoch = _rootEpoch;
                     wasScanned = _scanned;
-                    root = getRoot();
                     snapshot = new Dictionary<string, Entry>(_byPath, StringComparer.OrdinalIgnoreCase);
                     read = new PendingRead(this, scanEpoch);
                     myScan = new InFlightScan(scanEpoch);
@@ -444,14 +459,10 @@ internal sealed class LibraryHashIndex
         {
             using (read)
             {
-                string? normalizedRoot = null;
-                try { normalizedRoot = LibraryPaths.Normalize(root); }
-                catch { normalizedRoot = null; }
-
                 Dictionary<string, Entry>? loadedCache = null;
-                if (!wasScanned && normalizedRoot != null)
+                if (!wasScanned)
                 {
-                    loadedCache = TryLoadCache(normalizedRoot);
+                    loadedCache = TryLoadCache(root);
                     if (loadedCache != null)
                     {
                         foreach (var (key, entry) in loadedCache)
@@ -478,9 +489,11 @@ internal sealed class LibraryHashIndex
                     }
                 }
 
+                if (!RootStillMatches(getRoot, root)) return false;
                 lock (_gate)
                 {
-                    if (_rootEpoch != scanEpoch) return false;
+                    if (_rootEpoch != scanEpoch || (_lastRoot != null && !LibraryPaths.Same(_lastRoot, root)))
+                        return false;
                     _pendingReads.Remove(read);
                     foreach (var path in read.Modified)
                     {
@@ -507,7 +520,7 @@ internal sealed class LibraryHashIndex
                     }
                     _byPath = scannedByPath;
                     _scanned = true;
-                    _lastRoot = normalizedRoot;
+                    _lastRoot = root;
                     var unchangedFromPrevious = wasScanned
                         && _stateVersion == _persistedVersion
                         && EntriesEqual(previousByPath, scannedByPath);
@@ -517,7 +530,7 @@ internal sealed class LibraryHashIndex
                     _stateVersion++;
                     committed = true;
 
-                    if (_cachePath != null && normalizedRoot != null)
+                    if (_cachePath != null)
                     {
                         if (unchangedFromPrevious || unchangedFromCache)
                         {
@@ -525,7 +538,7 @@ internal sealed class LibraryHashIndex
                         }
                         else
                         {
-                            persistRoot = normalizedRoot;
+                            persistRoot = root;
                             persistEntries = new Dictionary<string, Entry>(scannedByPath, StringComparer.OrdinalIgnoreCase);
                             persistVersion = _stateVersion;
                         }
@@ -574,7 +587,7 @@ internal sealed class LibraryHashIndex
             {
                 if (item == null
                     || string.IsNullOrWhiteSpace(item.Path)
-                    || string.IsNullOrWhiteSpace(item.Hash)
+                    || item.Hash is not { Length: 64 } || !item.Hash.All(Uri.IsHexDigit)
                     || item.Length < 0)
                 {
                     continue;
@@ -600,6 +613,11 @@ internal sealed class LibraryHashIndex
         lock (_persistGate)
         {
             if (version <= _persistedDiskVersion) return;
+            lock (_gate)
+            {
+                if (!_scanned || _lastRoot == null || !LibraryPaths.Same(_lastRoot, normalizedRoot)
+                    || version < _persistedVersion) return;
+            }
             try
             {
                 if (LibraryPaths.HasReparsePoint(fullPath)) return;

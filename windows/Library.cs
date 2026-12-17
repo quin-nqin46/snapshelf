@@ -137,7 +137,15 @@ internal static class Library
     private static bool MatchesBytes(string path, string hash)
     {
         if (!IsOwned(path)) return false;
-        try { return LibraryMigration.Fingerprint.Read(path).Sha256 == hash; }
+        try
+        {
+            if (LibraryMigration.Fingerprint.Read(path).Sha256 == hash) return true;
+            // A recent shot may refer to an older version of an already reindexed path.
+            if (HashIndex.TryGetEntry(path, out var entry)
+                && string.Equals(entry.Hash, hash, StringComparison.OrdinalIgnoreCase))
+                Forget(path);
+            return false;
+        }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
     }
