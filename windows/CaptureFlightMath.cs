@@ -5,6 +5,8 @@ internal readonly record struct FlightRect(double Left, double Top, double Width
 internal readonly record struct FlightTransform(
     double ScaleX,
     double ScaleY,
+    double ShadowScaleX,
+    double ShadowScaleY,
     double PivotX,
     double PivotY,
     double Angle,
@@ -15,6 +17,9 @@ internal readonly record struct FlightTransform(
 /// 截图飞行逐帧变换计算（纯逻辑，供 CaptureFlight 与单测共用）。
 internal static class CaptureFlightMath
 {
+    internal const double ShadowBlur = 14;
+    internal const double ShadowDepth = 6;
+
     public static FlightTransform Evaluate(
         FlightRect from,
         FlightRect to,
@@ -38,6 +43,8 @@ internal static class CaptureFlightMath
         return new FlightTransform(
             ScaleX: clampedWidth / baseWidth,
             ScaleY: clampedHeight / baseHeight,
+            ShadowScaleX: (clampedWidth + 2 * ShadowBlur) / (baseWidth + 2 * ShadowBlur),
+            ShadowScaleY: (clampedHeight + 2 * ShadowBlur) / (baseHeight + 2 * ShadowBlur),
             PivotX: pivotX,
             PivotY: 0,
             Angle: tilt * k,

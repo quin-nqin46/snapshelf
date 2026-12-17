@@ -309,6 +309,8 @@ internal sealed class OverlayWindow : Window
             if (!ReferenceEquals(_dim.Data, _fullGeo)) _dim.Data = _fullGeo;
             _stroke.Visibility = Visibility.Collapsed;
             _size.Visibility = Visibility.Collapsed;
+            _lastSizeW = -1;
+            _lastSizeH = -1;
             return;
         }
 
@@ -329,6 +331,7 @@ internal sealed class OverlayWindow : Window
 
         if (screen is { } rect)
         {
+            _size.Visibility = Visibility.Visible;
             if (rect.Width != _lastSizeW || rect.Height != _lastSizeH)
             {
                 _lastSizeW = rect.Width;
@@ -340,7 +343,6 @@ internal sealed class OverlayWindow : Window
             if (labelTop < 2) labelTop = local.Y + 4;
             Canvas.SetLeft(_size, Math.Max(2, local.X));
             Canvas.SetTop(_size, labelTop);
-            _size.Visibility = Visibility.Visible;
         }
     }
 

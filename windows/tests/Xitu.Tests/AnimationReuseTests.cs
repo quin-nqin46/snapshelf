@@ -120,7 +120,10 @@ public class AnimationReuseTests
             (0.0, 0.0),
             (0.5, 0.0),
             (1.0, 0.0),
+            (0.0, 0.5),
+            (1.0, 0.5),
             (0.0, 1.0),
+            (0.5, 1.0),
             (1.0, 1.0),
         };
 
@@ -130,6 +133,20 @@ public class AnimationReuseTests
             var actual = ApplyTransformGroup(u * baseW, v * baseH, t);
             Assert.Equal(expected.X, actual.X, precision: 9);
             Assert.Equal(expected.Y, actual.Y, precision: 9);
+
+            // Legacy shadow bounds extend 14 DIP on each side, then drop 6 DIP before rotation.
+            var expectedShadow = ApplyLegacy(
+                u * (cardW + 28) - 14, v * (cardH + 28) - 14 + 6,
+                cardW / 2, 0, legacyAngle, legacyLeft, legacyTop);
+            const double blur = CaptureFlightMath.ShadowBlur;
+            var x = u * (baseW + 2 * blur) - blur;
+            var y = v * (baseH + 2 * blur) - blur;
+            var scaledX = t.PivotX + (x - t.PivotX) * t.ShadowScaleX;
+            var scaledY = -blur + (y + blur) * t.ShadowScaleY + CaptureFlightMath.ShadowDepth;
+            var actualShadow = ApplyLegacy(
+                scaledX, scaledY, t.PivotX, t.PivotY, t.Angle, t.TranslateX, t.TranslateY);
+            Assert.Equal(expectedShadow.X, actualShadow.X, precision: 9);
+            Assert.Equal(expectedShadow.Y, actualShadow.Y, precision: 9);
         }
     }
 
@@ -151,6 +168,8 @@ public class AnimationReuseTests
         Assert.Equal(0.5, start.PivotX, precision: 9);
         Assert.Equal(1.0, end.ScaleX, precision: 9);
         Assert.Equal(1.0, end.ScaleY, precision: 9);
+        Assert.Equal(1.0, end.ShadowScaleX, precision: 9);
+        Assert.Equal(1.0, end.ShadowScaleY, precision: 9);
         Assert.True(double.IsFinite(end.TranslateX) && double.IsFinite(end.TranslateY));
     }
 
@@ -172,7 +191,7 @@ public class AnimationReuseTests
         for (var i = 0; i <= 100; i++)
         {
             var t = CaptureFlightMath.Evaluate(from, to, area, 2.5, 30, i / 100.0);
-            sink += t.ScaleX + t.TranslateX + t.Chrome;
+            sink += t.ScaleX + t.ShadowScaleX + t.ShadowScaleY + t.TranslateX + t.Chrome;
         }
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
 

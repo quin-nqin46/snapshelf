@@ -15,11 +15,13 @@ internal sealed class CaptureFlight
     private static readonly List<CaptureFlight> Live = new();
 
     private readonly Window _window;
-    private const double ShadowBlur = 14;
+    private const double ShadowBlur = CaptureFlightMath.ShadowBlur;
     private readonly Border _card;
     private readonly SolidColorBrush _cardBrush;
     private readonly Grid _host;
     private readonly SoftShadow _shadow;
+    private readonly Grid _shadowHost;
+    private readonly ScaleTransform _shadowScale;
     private readonly ScaleTransform _scaleTransform;
     private readonly RotateTransform _rotateTransform;
     private readonly TranslateTransform _translateTransform;
@@ -56,10 +58,25 @@ internal sealed class CaptureFlight
             BorderThickness = new Thickness(0),
             IsHitTestVisible = false,
         };
-        // 投影按落点卡片大小画一次，飞行中随 _host 的 RenderTransform 一起缩放旋转
-        _shadow = new SoftShadow(baseWidth, baseHeight, frame.Radius, ShadowBlur, depth: 6, opacity: 0.35);
         var pivotX = baseWidth / 2;
         _scaleTransform = new ScaleTransform(1, 1, pivotX, 0);
+        _card.RenderTransform = _scaleTransform;
+
+        // 投影从外沿顶部缩放，随后再下移，保持外扩距离和落差不变。
+        _shadow = new SoftShadow(baseWidth, baseHeight, frame.Radius, ShadowBlur, depth: 0, opacity: 0.35);
+        _shadowScale = new ScaleTransform(1, 1, pivotX, -ShadowBlur);
+        _shadowHost = new Grid
+        {
+            Width = baseWidth,
+            Height = baseHeight,
+            IsHitTestVisible = false,
+            RenderTransformOrigin = new Point(0, 0),
+            RenderTransform = new TransformGroup
+            {
+                Children = { _shadowScale, new TranslateTransform(0, CaptureFlightMath.ShadowDepth) },
+            },
+            Children = { _shadow },
+        };
         _rotateTransform = new RotateTransform(0, pivotX, 0);
         _translateTransform = new TranslateTransform(0, 0);
         _host = new Grid
@@ -69,10 +86,10 @@ internal sealed class CaptureFlight
             RenderTransformOrigin = new Point(0, 0),
             RenderTransform = new TransformGroup
             {
-                Children = { _scaleTransform, _rotateTransform, _translateTransform },
+                Children = { _rotateTransform, _translateTransform },
             },
             IsHitTestVisible = false,
-            Children = { _shadow, _card },
+            Children = { _shadowHost, _card },
         };
 
         // 窗口只盖起点到落点这一块（含弧线、投影、倾斜的余量），不铺满整屏：
@@ -151,17 +168,24 @@ internal sealed class CaptureFlight
 
         _scaleTransform.ScaleX = t.ScaleX;
         _scaleTransform.ScaleY = t.ScaleY;
+        _shadowScale.ScaleX = t.ShadowScaleX;
+        _shadowScale.ScaleY = t.ShadowScaleY;
         _rotateTransform.Angle = t.Angle;
         _translateTransform.X = t.TranslateX;
         _translateTransform.Y = t.TranslateY;
 
-        if (t.Chrome != _lastChrome)
+        if (t.Chrome > 0 || t.Chrome != _lastChrome)
         {
-            _lastChrome = t.Chrome;
             var f = ThemeStore.Current.Frame;
-            _card.Padding = new Thickness(f.PadLeft * t.Chrome, f.PadTop * t.Chrome, f.PadRight * t.Chrome, f.PadBottom * t.Chrome);
-            _card.CornerRadius = new CornerRadius(f.Radius * t.Chrome);
-            _cardBrush.Color = Color.FromArgb((byte)(f.Paper.A * t.Chrome), f.Paper.R, f.Paper.G, f.Paper.B);
+            _card.Padding = new Thickness(
+                f.PadLeft * t.Chrome / t.ScaleX, f.PadTop * t.Chrome / t.ScaleY,
+                f.PadRight * t.Chrome / t.ScaleX, f.PadBottom * t.Chrome / t.ScaleY);
+            _card.CornerRadius = new CornerRadius(f.Radius * t.Chrome / Math.Max(1e-3, Math.Sqrt(t.ScaleX * t.ScaleY)));
+            if (t.Chrome != _lastChrome)
+            {
+                _lastChrome = t.Chrome;
+                _cardBrush.Color = Color.FromArgb((byte)(f.Paper.A * t.Chrome), f.Paper.R, f.Paper.G, f.Paper.B);
+            }
         }
     }
 
