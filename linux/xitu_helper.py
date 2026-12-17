@@ -10,6 +10,7 @@
   clip                   给 `wl-paste --watch` 调用：剪贴板里是图片就进图库并输出路径，否则什么也不输出
   copy <文件>            把图片写进剪贴板，并记下来，免得 clip 又把它挂回绳上
   missing <文件>...      输出其中已经不存在的
+  missing-daemon         常驻检查：从 stdin 逐行读 JSON 路径数组，每行输出其中不存在的路径 JSON 数组
   load-state / save-state <路径>...   读写 state.json（与 Windows 版格式相同）
   run <命令>...          设好「父进程退出就跟着退出」再 exec 这个命令。监听进程都经它启动，
                          否则 Quickshell 被杀后 wl-paste / inotifywait 会变成孤儿继续导入
@@ -848,6 +849,30 @@ def cmd_missing(paths):
     for p in paths:
         if not os.path.exists(p):
             print(p)
+    return 0
+
+
+def cmd_missing_daemon():
+    """常驻检查路径是否存在：逐行读 JSON 路径数组，逐行输出不存在的路径 JSON 数组。"""
+    try:
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                paths = json.loads(raw)
+            except ValueError:
+                paths = []
+            if not isinstance(paths, list):
+                paths = []
+            missing = [p for p in paths if isinstance(p, str) and p and not os.path.exists(p)]
+            sys.stdout.write(json.dumps(missing, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    except BrokenPipeError:
+        return 0
     return 0
 
 
@@ -2087,6 +2112,8 @@ def main(argv):
             return cmd_copy(args[0])
         if cmd == "missing":
             return cmd_missing(args)
+        if cmd == "missing-daemon":
+            return cmd_missing_daemon()
         if cmd == "load-state":
             return cmd_load_state()
         if cmd == "save-state":

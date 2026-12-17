@@ -549,7 +549,7 @@ Item {
     FileView {
         id: accentQml
         path: engine.accentQmlPath
-        blockLoading: true
+        blockLoading: false
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
@@ -559,7 +559,7 @@ Item {
     FileView {
         id: accentState
         path: engine.accentStatePath
-        blockLoading: true
+        blockLoading: false
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
@@ -569,7 +569,7 @@ Item {
     FileView {
         id: schemeFile
         path: engine.stateDir + "/caelestia/scheme.json"
-        blockLoading: true
+        blockLoading: false
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
@@ -594,16 +594,17 @@ Item {
         stdout: SplitParser {
             onRead: name => { if (name === "kdeglobals") kdeGlobals.reload(); }
         }
+        onExited: if (engine.followKde) restartKdeWatch.start()
     }
 
+    onFollowKdeChanged: if (!followKde) restartKdeWatch.stop()
+
     Timer {
+        id: restartKdeWatch
         interval: 5000
-        running: true
-        repeat: true
+        repeat: false
         onTriggered: {
-            engine.reloadAccent();
-            schemeFile.reload();
-            if (engine.followKde && !kdeWatch.running) {
+            if (engine.followKde) {
                 kdeWatch.running = true;
                 kdeGlobals.reload();
             }

@@ -47,6 +47,41 @@ Scope {
     property int fallingCount: 0
     property bool restored: false
     property int libraryTick: 0
+    property int activeShelfCount: 0
+    readonly property bool shelfActive: activeShelfCount > 0 || gallery.visible
+    property bool pruneReady: false
+    property bool prunePending: false
+    property bool pruneQueued: false
+
+    onToggleRequested: checkMissing()
+    onPeekRequested: checkMissing()
+
+    function noteShelfVisible(visible) {
+        if (visible) {
+            activeShelfCount++;
+            checkMissing();
+            pruneTimer.restart();
+        } else {
+            activeShelfCount = Math.max(0, activeShelfCount - 1);
+        }
+    }
+
+    function checkMissing() {
+        if (!restored) return;
+        var paths = livePaths();
+        if (paths.length === 0) return;
+        if (!pruneProc.running) {
+            pruneQueued = true;
+            if (!restartPrune.running) pruneProc.running = true;
+            return;
+        }
+        if (!pruneReady || prunePending) {
+            pruneQueued = true;
+            return;
+        }
+        prunePending = true;
+        pruneProc.write(JSON.stringify(paths) + "\n");
+    }
 
     ListModel { id: lineModel }
     property alias line: lineModel
@@ -149,6 +184,7 @@ Scope {
         takeOff(i);
         version++;
         save();
+        checkMissing();
     }
 
     // 清空绳子（Windows 托盘「清空绳子」）。文件留在图库。
@@ -175,14 +211,15 @@ Scope {
         version++;
         save();
         log("换位置 → " + slot);
+        checkMissing();
     }
 
-    function copyFile(path) { Quickshell.execDetached([root.pythonBin, helper, "copy", path]); }
-    function openFile(path) { Quickshell.execDetached(["xdg-open", path]); }
-    function revealFile(path) { Quickshell.execDetached([root.pythonBin, helper, "reveal", path]); }
+    function copyFile(path) { checkMissing(); Quickshell.execDetached([root.pythonBin, helper, "copy", path]); }
+    function openFile(path) { checkMissing(); Quickshell.execDetached(["xdg-open", path]); }
+    function revealFile(path) { checkMissing(); Quickshell.execDetached([root.pythonBin, helper, "reveal", path]); }
 
     // 另存为：助手弹 zenity / kdialog 的保存对话框，复制一份过去（同 Windows GrabArea.SaveAs）
-    function saveAs(path) { saveAsJob.createObject(root, { file: path }); }
+    function saveAs(path) { checkMissing(); saveAsJob.createObject(root, { file: path }); }
 
     Component {
         id: saveAsJob
@@ -219,6 +256,7 @@ Scope {
     }
 
     function editFile(path) {
+        checkMissing();
         editJob.createObject(root, { file: path });
         if (editWatches[path]) { editWatches[path].restartLife(); return; }
         editWatches[path] = editWatch.createObject(root, { file: path });
@@ -292,6 +330,7 @@ Scope {
 
     function setFavorites(pairs) {
         if (!pairs || pairs.length === 0) return;
+        checkMissing();
         var first = pairs[0];
         favJob.createObject(root, {
             file: first.path,
@@ -302,19 +341,22 @@ Scope {
 
     function trashOwned(paths) {
         if (!paths || paths.length === 0) return;
+        checkMissing();
         trashJob.createObject(root, { file: paths[0], rest: paths.slice(1) });
     }
 
     // 挂回绳上。已经在绳上的跳过，最后统一展开一次。
     function hangBack(paths) {
         for (var i = 0; i < paths.length; i++) hang(paths[i], true);
+        checkMissing();
         peekRequested();
     }
 
     function openGallery() {
+        checkMissing();
         desktop.withFocusedScreen(screen => { if (screen) gallery.toggle(screen); });
     }
-    function showGallery(screen) { gallery.showOn(screen); }
+    function showGallery(screen) { checkMissing(); gallery.showOn(screen); }
     function closeGallery() { gallery.requestClose(); }
     // 设置是普通窗口，图库浮层在它上面一层，先关图库
     function openSettings() { gallery.requestClose("settings"); settingsWin.show(); }
@@ -674,32 +716,61 @@ Scope {
     Timer { id: restartClip; interval: 5000; onTriggered: { clipArmed.armed = false; clipArmed.restart(); clipWatch.running = true; } }
     Timer { id: clipArmed; property bool armed: false; interval: 2000; running: true; onTriggered: armed = true }
 
-    // ---- 文件被删或移走：从绳上取下 ----
+    // ---- 文件被删或移走：从绳上取下（常驻助手，展开或操作时立即查，隐藏时 60 秒兜底） ----
     Timer {
-        interval: 3000
+        id: pruneTimer
+        interval: root.shelfActive ? 3000 : 60000
         running: root.restored
         repeat: true
-        onTriggered: {
-            var paths = root.livePaths();
-            if (paths.length === 0) return;
-            pruneProc.command = [root.pythonBin, root.helper, "missing"].concat(paths);
-            pruneProc.running = true;
-        }
+        onTriggered: root.checkMissing()
     }
     Process {
         id: pruneProc
-        stdout: StdioCollector {
-            onStreamFinished: {
-                var gone = text.split("\n").filter(s => s.trim() !== "");
-                if (gone.length === 0) return;
-                for (var i = 0; i < gone.length; i++) {
-                    root.log("文件不见了，取下 " + gone[i]);
-                    root.takeOffPath(gone[i]);
+        running: root.restored
+        stdinEnabled: true
+        command: [root.pythonBin, root.helper, "run", root.pythonBin, root.helper, "missing-daemon"]
+        stdout: SplitParser {
+            onRead: line => {
+                root.prunePending = false;
+                var gone;
+                try {
+                    gone = JSON.parse(line);
+                } catch (e) {
+                    gone = [];
                 }
-                root.version++;
-                root.save();
+                if (Array.isArray(gone) && gone.length > 0) {
+                    for (var i = 0; i < gone.length; i++) {
+                        root.log("文件不见了，取下 " + gone[i]);
+                        root.takeOffPath(gone[i]);
+                    }
+                    root.version++;
+                    root.save();
+                }
+                if (root.pruneQueued) {
+                    root.pruneQueued = false;
+                    root.checkMissing();
+                }
             }
         }
+        onStarted: {
+            root.pruneReady = true;
+            root.prunePending = false;
+            if (root.pruneQueued) {
+                root.pruneQueued = false;
+                root.checkMissing();
+            }
+        }
+        onExited: {
+            root.pruneReady = false;
+            root.prunePending = false;
+            if (root.restored) restartPrune.start();
+        }
+    }
+    Timer {
+        id: restartPrune
+        interval: 5000
+        repeat: false
+        onTriggered: if (root.restored) pruneProc.running = true
     }
 
     // ---- 过期清理：同 Windows 版 Retention.cs，启动 1 分钟后一次，之后每 6 小时 ----

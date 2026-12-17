@@ -19,6 +19,7 @@ PanelWindow {
     property var hostScreen: Quickshell.screens.length > 0 ? Quickshell.screens[0] : null
     screen: hostScreen
     visible: false
+    onVisibleChanged: if (visible) shell.checkMissing()
     color: "transparent"
     aboveWindows: true
     focusable: visible
