@@ -72,6 +72,7 @@ public class ThemeSpecTests
         Assert.Equal(file.Frame, fallback.Frame);
         Assert.Equal(file.Hint, fallback.Hint);
         Assert.Equal(file.GalleryBg, fallback.GalleryBg);
+        Assert.Equal(file.Gallery, fallback.Gallery);
     }
 
     [Fact]
@@ -141,5 +142,122 @@ public class ThemeSpecTests
     public void IdValidation(string? id, bool ok)
     {
         Assert.Equal(ok, ThemeSpec.IsValidId(id));
+    }
+
+    [Fact]
+    public void LuminanceAndContrastHelpersMatchWcag()
+    {
+        var black = ThemeSpec.ParseColor("#000000");
+        var white = ThemeSpec.ParseColor("#FFFFFF");
+        Assert.Equal(0.0, ThemeSpec.RelativeLuminance(black), precision: 4);
+        Assert.Equal(1.0, ThemeSpec.RelativeLuminance(white), precision: 4);
+        Assert.Equal(21.0, ThemeSpec.ContrastRatio(white, black), precision: 4);
+
+        var caelestiaBg = ThemeSpec.ParseColor("#0C0E12");
+        Assert.True(ThemeSpec.RelativeLuminance(caelestiaBg) < ThemeSpec.DarkSurfaceThreshold);
+        Assert.InRange(ThemeSpec.ContrastRatio(ThemeSpec.ParseColor("#2E3440"), caelestiaBg), 1.5, 1.6);
+        Assert.InRange(ThemeSpec.ContrastRatio(ThemeSpec.ParseColor("#E1E5EF"), caelestiaBg), 15.2, 15.4);
+    }
+
+    [Theory]
+    [InlineData("polaroid-blue")]
+    [InlineData("graphite")]
+    [InlineData("linen")]
+    [InlineData("red-rope")]
+    public void LightThemesKeepExistingGalleryColors(string id)
+    {
+        var t = Load(id);
+        Assert.True(ThemeSpec.RelativeLuminance(t.GalleryBg) >= ThemeSpec.DarkSurfaceThreshold);
+        Assert.Equal(t.GalleryBg, t.Gallery.Bg);
+        Assert.Equal(ThemeSpec.ParseColor("#2E3440"), t.Gallery.Fg);
+        Assert.Equal(ThemeSpec.ParseColor("#B5302A"), t.Gallery.Link);
+        Assert.Equal(ThemeSpec.ParseColor("#8A8478"), t.Gallery.Muted);
+        Assert.Equal(ThemeSpec.ParseColor("#EFDDD6"), t.Gallery.SelectedBg);
+        Assert.Equal(ThemeSpec.ParseColor("#F0E9DC"), t.Gallery.HoverBg);
+        Assert.Equal(ThemeSpec.ParseColor("#E3DAC8"), t.Gallery.Rule);
+    }
+
+    [Fact]
+    public void CaelestiaResolvesHighContrastDarkGalleryPalette()
+    {
+        var t = Load("caelestia");
+        Assert.True(ThemeSpec.RelativeLuminance(t.GalleryBg) < ThemeSpec.DarkSurfaceThreshold);
+        Assert.Equal(ThemeSpec.ParseColor("#0C0E12"), t.Gallery.Bg);
+        Assert.Equal(ThemeSpec.ParseColor("#E1E5EF"), t.Gallery.Fg);
+        Assert.Equal(ThemeSpec.ParseColor("#AFC9EB"), t.Gallery.Link);
+        Assert.Equal(ThemeSpec.ParseColor("#B2B6BE"), t.Gallery.Muted);
+        Assert.Equal(ThemeSpec.ParseColor("#1F252E"), t.Gallery.HoverBg);
+        Assert.Equal(ThemeSpec.ParseColor("#262D38"), t.Gallery.SelectedBg);
+        Assert.Equal(ThemeSpec.ParseColor("#2B313B"), t.Gallery.Rule);
+
+        foreach (var surface in new[] { t.GalleryBg, t.Gallery.HoverBg, t.Gallery.SelectedBg, t.Frame.Paper })
+        {
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Fg, surface) >= 4.5);
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Link, surface) >= 4.5);
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Muted, surface) >= 4.5);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(AllThemes))]
+    public void EveryBuiltinThemeMeetsGalleryContrast(string id)
+    {
+        var t = Load(id);
+        Assert.Equal(t.GalleryBg, t.Gallery.Bg);
+        var isDark = ThemeSpec.RelativeLuminance(t.GalleryBg) < ThemeSpec.DarkSurfaceThreshold;
+        foreach (var surface in new[] { t.GalleryBg, t.Gallery.HoverBg, t.Gallery.SelectedBg, t.Frame.Paper })
+        {
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Fg, surface) >= 4.5, $"{id} Fg contrast failed");
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Link, surface) >= 4.5, $"{id} Link contrast failed");
+            if (isDark)
+                Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Muted, surface) >= 4.5, $"{id} Muted contrast failed");
+        }
+    }
+
+    [Fact]
+    public void CustomDarkThemeFallsBackWhenHintOrAccentHasLowContrast()
+    {
+        var json = """
+            {
+              "name": "Custom Dark Low Contrast",
+              "accent": "#3D6FE0",
+              "frame": { "paper": "#161A1F" },
+              "hint": { "bg": "#161A1F", "fg": "#2E3440", "border": "" },
+              "gallery": { "bg": "#101318" }
+            }
+            """;
+        var t = ThemeSpec.Parse("custom-dark-fallback", json, Json(ThemeSpec.DefaultId));
+        Assert.Equal(ThemeSpec.ParseColor("#E1E5EF"), t.Gallery.Fg);
+        Assert.Equal(ThemeSpec.ParseColor("#AFC9EB"), t.Gallery.Link);
+        Assert.Equal(ThemeSpec.ParseColor("#B2B6BE"), t.Gallery.Muted);
+        foreach (var surface in new[] { t.GalleryBg, t.Gallery.HoverBg, t.Gallery.SelectedBg, t.Frame.Paper })
+        {
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Fg, surface) >= 4.5);
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Link, surface) >= 4.5);
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Muted, surface) >= 4.5);
+        }
+    }
+
+    [Fact]
+    public void CustomDarkThemePreservesHighContrastHintAndAccent()
+    {
+        var json = """
+            {
+              "name": "Custom Dark High Contrast",
+              "accent": "#80CBC4",
+              "frame": { "paper": "#161A1F" },
+              "hint": { "bg": "#161A1F", "fg": "#F4F6FA", "border": "" },
+              "gallery": { "bg": "#101318" }
+            }
+            """;
+        var t = ThemeSpec.Parse("custom-dark-custom", json, Json(ThemeSpec.DefaultId));
+        Assert.Equal(ThemeSpec.ParseColor("#F4F6FA"), t.Gallery.Fg);
+        Assert.Equal(ThemeSpec.ParseColor("#80CBC4"), t.Gallery.Link);
+        foreach (var surface in new[] { t.GalleryBg, t.Gallery.HoverBg, t.Gallery.SelectedBg, t.Frame.Paper })
+        {
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Fg, surface) >= 4.5);
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Link, surface) >= 4.5);
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Muted, surface) >= 4.5);
+        }
     }
 }
