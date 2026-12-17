@@ -258,6 +258,7 @@ public partial class App : Application
         try
         {
             _line?.Save();
+            Library.FlushHashIndex();
             if (_instanceOwner != null) Log.Info("退出");
         }
         catch (Exception ex)

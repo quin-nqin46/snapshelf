@@ -37,7 +37,7 @@ internal static class Library
     public static bool RecoveryRequired { get; private set; }
 
     private static readonly object Gate = new();
-    private static readonly LibraryHashIndex HashIndex = new(Gate);
+    private static readonly LibraryHashIndex HashIndex = new(Gate, cachePath: () => AppPaths.HashIndexFile);
     private static readonly RecentShotImports RecentShots = new();
     private static readonly object WatchGate = new();
     private static readonly HashSet<string> PendingWatchPaths = new(StringComparer.OrdinalIgnoreCase);
@@ -76,6 +76,8 @@ internal static class Library
     }
 
     public static void ScanNow() => EnsureScan();
+
+    public static void FlushHashIndex() => HashIndex.FlushCache();
 
     public static string ImportBytes(byte[] png, LibrarySource source, DateTime? when = null)
     {
