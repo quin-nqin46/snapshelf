@@ -33,6 +33,14 @@ FloatingWindow {
     property string pendingDest: ""
     property bool askMove: false
 
+    onStatusChanged: if (status !== "") statusAnnouncer.announce(status)
+    onCleanResultChanged: if (cleanResult !== "") statusAnnouncer.announce(cleanResult)
+    onUiStatusChanged: if (uiStatus !== "") statusAnnouncer.announce(uiStatus)
+
+    A11yStatus {
+        id: statusAnnouncer
+    }
+
     function show() {
         status = "";
         uiStatus = "";
@@ -188,6 +196,7 @@ FloatingWindow {
         font.family: F.ui
         font.pixelSize: 16
         font.weight: Font.DemiBold
+        Accessible.role: Accessible.Heading
     }
 
     component Note: Text {
@@ -211,6 +220,8 @@ FloatingWindow {
         color: win.paletteTheme.galleryContainer
         border.width: 1
         border.color: win.paletteTheme.galleryOutline
+        Accessible.role: Accessible.Grouping
+        Accessible.name: section.title
 
         Heading {
             id: heading
@@ -239,6 +250,10 @@ FloatingWindow {
         hoverEnabled: true
         font.family: F.ui
         font.pixelSize: 13
+        Accessible.role: Accessible.RadioButton
+        Accessible.checkable: true
+        Accessible.checked: option.selected
+        Accessible.name: option.text
 
         background: Rectangle {
             radius: 10
@@ -308,6 +323,7 @@ FloatingWindow {
                 font.family: F.ui
                 font.pixelSize: 15
                 opacity: option.selected && option.swatch ? 1 : 0
+                Accessible.ignored: true
                 Behavior on opacity { NumberAnimation { duration: win.paletteTheme.galleryMotion } }
             }
         }
@@ -401,6 +417,7 @@ FloatingWindow {
                             font.pixelSize: 13
                             enabled: !win.busy
                             Accessible.name: "图库位置"
+                            Accessible.description: "输入图库文件夹的绝对路径，按回车应用"
                             onAccepted: win.changeLibrary(text)
                         }
                     }
@@ -505,8 +522,10 @@ FloatingWindow {
                             required property var modelData
                             variant: "chip"
                             implicitHeight: 34
+                            checkable: true
                             selected: win.info.retentionDays === modelData.days
                             text: (selected ? "✓  " : "") + modelData.label
+                            accessibleName: modelData.label
                             onClicked: if (!selected) win.setValue("RetentionDays", modelData.days)
                         }
                     }
@@ -577,8 +596,10 @@ FloatingWindow {
                                 required property var modelData
                                 width: (segments.width - 6) / 2
                                 variant: "text"
+                                checkable: true
                                 selected: win.info.ui === modelData.value
                                 text: (selected ? "✓  " : "") + modelData.label
+                                accessibleName: modelData.label
                                 onClicked: win.setValue("ui", modelData.value)
                             }
                         }

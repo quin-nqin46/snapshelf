@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
@@ -30,6 +31,8 @@ internal sealed class SoftShadow : Image
         Opacity = opacity;
         Resize(width, height, radius, blur);
     }
+
+    protected override AutomationPeer OnCreateAutomationPeer() => new DecorativePeer(this);
 
     public void Resize(double width, double height, double radius, double blur)
     {

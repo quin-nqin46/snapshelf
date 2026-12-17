@@ -5,6 +5,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -89,7 +91,7 @@ internal sealed class GalleryWindow : Window
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(16, 0, 16, 4),
         };
-        var settingsLink = new TextBlock
+        var settingsLink = new A11yTextBlock(owner => new ActionPeer(owner, () => SettingsWindow.ShowPage(SettingsPage.Library), () => "设置…"))
         {
             Text = "设置…",
             Foreground = Theme.RedBrush,
@@ -97,6 +99,7 @@ internal sealed class GalleryWindow : Window
             Margin = new Thickness(16, 0, 16, 16),
             Cursor = Cursors.Hand,
         };
+        A11y.SetName(settingsLink, "设置…");
         settingsLink.MouseLeftButtonUp += (_, _) => SettingsWindow.ShowPage(SettingsPage.Library);
 
         var side = new DockPanel { Width = 180, Background = ThemeStore.Brush(ThemeStore.Current.GalleryBg) };
@@ -291,6 +294,7 @@ internal sealed class GalleryWindow : Window
             FontWeight = FontWeights.SemiBold,
             Margin = new Thickness(8, 10, 8, 8),
         };
+        A11y.SetHeadingLevel(header, AutomationHeadingLevel.Level2);
         wrap = new WrapPanel();
         _headers[day] = header;
         _groups[day] = wrap;
@@ -319,6 +323,7 @@ internal sealed class GalleryWindow : Window
             card.ContextMenu = BuildMenu();
         };
         card.StarClicked += OnStarClicked;
+        card.SelectedByA11y += c => SelectOnly(c.Item.Path);
         if (_selected.Contains(item.Path)) card.SetSelected(true);
         return card;
     }
@@ -474,6 +479,8 @@ internal sealed class GalleryWindow : Window
             : _filter == LibrarySource.Drop ? "drop"
             : _filter == LibrarySource.File ? "file"
             : "all";
+        foreach (var (k, filterRow) in _filterRows)
+            filterRow.SetSelected(k == key);
         if (!_filterRows.TryGetValue(key, out var row)) return;
         row.UpdateLayout();
         _filterHost.UpdateLayout();
@@ -760,13 +767,19 @@ internal sealed class GalleryWindow : Window
 
     private sealed class FilterRow : Grid
     {
+        private readonly string _label;
+        private readonly Action _click;
         private readonly TextBlock _count;
         private readonly Border _hover;
+        private int _countValue;
+        private bool _selected;
 
         public FilterRow(string label, Action click)
         {
+            _label = label;
+            _click = click;
             Margin = new Thickness(8, 1, 8, 1);
-            _hover = new Border
+            _hover = new DecorativeBorder
             {
                 Background = Motion.WashBrush,
                 CornerRadius = new CornerRadius(8),
@@ -788,12 +801,34 @@ internal sealed class GalleryWindow : Window
             };
             Children.Add(_hover);
             Children.Add(content);
+            A11y.SetName(this, $"{_label} 0");
             MouseEnter += (_, _) => Motion.Fade(_hover, 1, 120);
             MouseLeave += (_, _) => Motion.Fade(_hover, 0, 120);
             MouseLeftButtonUp += (_, _) => click();
         }
 
-        public void SetCount(int n) => _count.Text = n.ToString();
+        protected override AutomationPeer OnCreateAutomationPeer() => new SelectableItemPeer(
+            this,
+            isSelected: () => _selected,
+            select: _click,
+            getName: () => $"{_label} {_countValue}",
+            controlType: AutomationControlType.RadioButton);
+
+        public void SetCount(int n)
+        {
+            _countValue = n;
+            _count.Text = n.ToString();
+            A11y.SetName(this, $"{_label} {n}");
+        }
+
+        public void SetSelected(bool selected)
+        {
+            if (_selected == selected) return;
+            var old = _selected;
+            _selected = selected;
+            if (UIElementAutomationPeer.FromElement(this) is SelectableItemPeer peer)
+                peer.NotifySelectedChanged(old, selected);
+        }
     }
 }
 
@@ -801,6 +836,7 @@ internal sealed class GalleryCard : Border
 {
     public LibraryItem Item { get; private set; }
     public event Action<GalleryCard>? StarClicked;
+    public event Action<GalleryCard>? SelectedByA11y;
 
     private readonly Image _image;
     private readonly Border _place;
@@ -841,7 +877,7 @@ internal sealed class GalleryCard : Border
             HorizontalAlignment = HorizontalAlignment.Center,
             Opacity = 0,
         };
-        _place = new Border
+        _place = new DecorativeBorder
         {
             Height = 120,
             Background = Theme.PlaceBrush,
@@ -865,7 +901,7 @@ internal sealed class GalleryCard : Border
             Background = Brushes.Transparent,
         };
 
-        _stroke = new Border
+        _stroke = new DecorativeBorder
         {
             BorderBrush = Theme.RedBrush,
             BorderThickness = new Thickness(2),
@@ -877,7 +913,7 @@ internal sealed class GalleryCard : Border
         _star = Motion.MakeStar(18, filled: item.Favorite);
         _star.RenderTransformOrigin = new Point(0.5, 0.5);
         _star.RenderTransform = _starScale;
-        _starDisk = new Border
+        _starDisk = new DecorativeBorder
         {
             Width = 26,
             Height = 26,
@@ -888,7 +924,11 @@ internal sealed class GalleryCard : Border
             Opacity = 0,
             IsHitTestVisible = false,
         };
-        _starHit = new Border
+        _starHit = new A11yBorder(owner => new TogglePeer(
+            owner,
+            isOn: () => _fav,
+            toggle: () => StarClicked?.Invoke(this),
+            getName: () => _fav ? "取消收藏" : "收藏"))
         {
             Width = 26,
             Height = 26,
@@ -898,6 +938,7 @@ internal sealed class GalleryCard : Border
             Margin = new Thickness(0, 4, 4, 0),
             Cursor = Cursors.Hand,
         };
+        A11y.SetName(_starHit, _fav ? "取消收藏" : "收藏");
         var starLayer = new Grid { Width = 26, Height = 26 };
         starLayer.Children.Add(_starDisk);
         starLayer.Children.Add(_star);
@@ -920,13 +961,21 @@ internal sealed class GalleryCard : Border
 
         MouseEnter += (_, _) => SetHover(true);
         MouseLeave += (_, _) => SetHover(false);
+        A11y.SetName(this, A11y.FormatGalleryCardName(item));
         ApplyStar(animate: false);
     }
+
+    protected override AutomationPeer OnCreateAutomationPeer() => new SelectableItemPeer(
+        this,
+        isSelected: () => _selected,
+        select: () => SelectedByA11y?.Invoke(this),
+        getName: () => A11y.FormatGalleryCardName(Item));
 
     public void Bind(LibraryItem item)
     {
         Item = item;
         _time.Text = item.Taken.ToString("HH:mm", CultureInfo.InvariantCulture);
+        A11y.SetName(this, A11y.FormatGalleryCardName(item));
         SetFavorite(item.Favorite, animate: true);
     }
 
@@ -940,14 +989,27 @@ internal sealed class GalleryCard : Border
     public void SetSelected(bool on)
     {
         if (_selected == on) return;
+        var old = _selected;
         _selected = on;
         Motion.Fade(_stroke, on ? 1 : 0, 120);
+        if (UIElementAutomationPeer.FromElement(this) is SelectableItemPeer peer)
+            peer.NotifySelectedChanged(old, on);
     }
 
     public void SetFavorite(bool fav, bool animate)
     {
-        if (_fav == fav && !animate) { ApplyStar(false); return; }
+        var old = _fav;
+        if (_fav == fav && !animate)
+        {
+            A11y.SetName(_starHit, _fav ? "取消收藏" : "收藏");
+            ApplyStar(false);
+            return;
+        }
         _fav = fav;
+        A11y.SetName(_starHit, _fav ? "取消收藏" : "收藏");
+        A11y.SetName(this, A11y.FormatGalleryCardName(Item));
+        if (UIElementAutomationPeer.FromElement(_starHit) is TogglePeer peer)
+            peer.NotifyToggleStateChanged(old, fav);
         ApplyStar(animate);
     }
 
@@ -963,8 +1025,11 @@ internal sealed class GalleryCard : Border
 
     public void SnapSelected()
     {
+        var old = _selected;
         _selected = true;
         Motion.Clear(_stroke, OpacityProperty, 1);
+        if (UIElementAutomationPeer.FromElement(this) is SelectableItemPeer peer)
+            peer.NotifySelectedChanged(old, true);
     }
 
     public void PlayLeave(Action done)
