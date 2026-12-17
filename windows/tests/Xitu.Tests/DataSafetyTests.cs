@@ -71,6 +71,102 @@ public sealed class DataSafetyTests : IDisposable
     }
 
     [Fact]
+    public void OwnedFilesMatchesIsOwnedWithConstantAttributeChecksPerFile()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(_sandbox, "owned-enum")).FullName;
+        var month1 = Directory.CreateDirectory(Path.Combine(root, "2000-01")).FullName;
+        var month2 = Directory.CreateDirectory(Path.Combine(root, "2000-02")).FullName;
+        var foreignDir = Directory.CreateDirectory(Path.Combine(root, "random-folder")).FullName;
+        var outside = Directory.CreateDirectory(Path.Combine(_sandbox, "outside-enum")).FullName;
+
+        var candidates = new List<string>();
+        const int ownedInMonth1 = 20;
+        const int ownedInMonth2 = 5;
+        for (var i = 1; i <= ownedInMonth1; i++)
+        {
+            var path = Path.Combine(month1, $"文件_20000101_010203_{i}.png");
+            File.WriteAllText(path, "owned");
+            candidates.Add(path);
+        }
+        for (var i = 1; i <= ownedInMonth2; i++)
+        {
+            var path = Path.Combine(month2, $"截图_20000201_010203_{i}.png");
+            File.WriteAllText(path, "owned");
+            candidates.Add(path);
+        }
+        for (var i = 1; i <= 5; i++)
+        {
+            var foreign = Path.Combine(month1, $"holiday_{i}.png");
+            File.WriteAllText(foreign, "foreign");
+            candidates.Add(foreign);
+        }
+        var foreignFolderFile = Path.Combine(foreignDir, ImageName);
+        File.WriteAllText(foreignFolderFile, "foreign-folder");
+        candidates.Add(foreignFolderFile);
+
+        // Directory with an owned PNG name must be rejected by IsOwnedLeaf
+        var dirNamedPng = Directory.CreateDirectory(Path.Combine(month1, "文件_20000101_010203_999.png")).FullName;
+        Assert.False(LibraryPaths.IsOwnedLeaf(dirNamedPng));
+        Assert.False(LibraryPaths.IsOwned(dirNamedPng, root));
+
+        var outsideFile = Path.Combine(outside, ImageName);
+        File.WriteAllText(outsideFile, "outside");
+        var junction = Path.Combine(root, LibraryPaths.FavoritesName);
+        if (OperatingSystem.IsWindows())
+        {
+            using var mklink = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c mklink /J \"{junction}\" \"{outside}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            })!;
+            mklink.WaitForExit();
+            Assert.Equal(0, mklink.ExitCode);
+        }
+        else Directory.CreateSymbolicLink(junction, outside);
+
+        var symlinkedFile = Path.Combine(month1, "文件_20000101_010203_888.png");
+        var createdFileSymlink = false;
+        if (!OperatingSystem.IsWindows())
+        {
+            File.CreateSymbolicLink(symlinkedFile, outsideFile);
+            candidates.Add(symlinkedFile);
+            createdFileSymlink = true;
+        }
+
+        try
+        {
+            candidates.Add(Path.Combine(junction, ImageName));
+
+            var expected = candidates
+                .Where(path => LibraryPaths.IsOwned(path, root))
+                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var attrCalls = 0;
+            var actual = LibraryPaths.OwnedFiles(root, path =>
+            {
+                attrCalls++;
+                return LibraryPaths.TryAttributes(path);
+            })
+                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            Assert.Equal(expected, actual);
+            Assert.Equal(ownedInMonth1 + ownedInMonth2, actual.Count);
+
+            // Count ancestor depth of root to verify O(1) attribute checks per matching file (no ancestor re-walks).
+            var rootDepth = 0;
+            for (string? cur = LibraryPaths.Normalize(root); cur != null; cur = Path.GetDirectoryName(cur))
+                rootDepth++;
+
+            var libraryFolderCount = 3; // 2000-01, 2000-02, 收藏 (junction/symlink)
+            var matchingPngCount = ownedInMonth1 + ownedInMonth2 + (createdFileSymlink ? 1 : 0);
+            Assert.Equal(rootDepth + libraryFolderCount + matchingPngCount, attrCalls);
+        }
+        finally { Directory.Delete(junction); }
+    }
+
+    [Fact]
     public void ReplayKeepsSourcesUntilCommitAndResumesFromJournal()
     {
         var (migration, entry, journal) = Begin();

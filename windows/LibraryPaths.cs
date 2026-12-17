@@ -61,6 +61,53 @@ internal static class LibraryPaths
         }
     }
 
+    public static bool IsOwnedLeaf(string path) => IsOwnedLeaf(path, TryAttributes);
+
+    internal static bool IsOwnedLeaf(string path, Func<string, FileAttributes?> getAttributes)
+    {
+        try
+        {
+            if (!NamePattern.IsMatch(Path.GetFileName(path))) return false;
+            return getAttributes(path) is FileAttributes attributes
+                && (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    public static IEnumerable<string> OwnedFiles(string root) => OwnedFiles(root, TryAttributes);
+
+    internal static IEnumerable<string> OwnedFiles(string root, Func<string, FileAttributes?> getAttributes)
+    {
+        if (!Directory.Exists(root)) yield break;
+        IEnumerable<string> dirs;
+        try
+        {
+            root = Normalize(root);
+            if (HasReparsePoint(root, getAttributes)) yield break;
+            dirs = Directory.GetDirectories(root);
+        }
+        catch { yield break; }
+        foreach (var dir in dirs)
+        {
+            if (!IsLibraryFolder(Path.GetFileName(dir))) continue;
+            IEnumerable<string> files;
+            try
+            {
+                if (getAttributes(dir) is not FileAttributes dirAttrs
+                    || (dirAttrs & FileAttributes.Directory) == 0
+                    || (dirAttrs & FileAttributes.ReparsePoint) != 0)
+                    continue;
+                files = Directory.GetFiles(dir, "*.png");
+            }
+            catch { continue; }
+            foreach (var file in files)
+                if (IsOwnedLeaf(file, getAttributes)) yield return file;
+        }
+    }
+
     public static FileAttributes? TryAttributes(string path)
     {
         try { return File.GetAttributes(path); }
@@ -68,11 +115,13 @@ internal static class LibraryPaths
         catch (DirectoryNotFoundException) { return null; }
     }
 
-    public static bool HasReparsePoint(string path)
+    public static bool HasReparsePoint(string path) => HasReparsePoint(path, TryAttributes);
+
+    internal static bool HasReparsePoint(string path, Func<string, FileAttributes?> getAttributes)
     {
         for (string? current = path; current != null; current = Path.GetDirectoryName(current))
         {
-            if (TryAttributes(current) is FileAttributes attributes
+            if (getAttributes(current) is FileAttributes attributes
                 && (attributes & FileAttributes.ReparsePoint) != 0)
                 return true;
         }
