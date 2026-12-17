@@ -1122,7 +1122,8 @@ def cmd_scan():
         except ValueError:
             continue
         try:
-            total += entry.stat(follow_symlinks=False).st_size
+            size = entry.stat(follow_symlinks=False).st_size
+            total += size
         except OSError:
             continue
         items.append({
@@ -1130,6 +1131,7 @@ def cmd_scan():
             "source": match.group(1),
             "time": f"{d[0:4]}-{d[4:6]}-{d[6:8]}T{t[0:2]}:{t[2:4]}:{t[4:6]}",
             "favorite": is_fav,
+            "size": size,
         })
     items.sort(key=lambda it: it["time"], reverse=True)
     json.dump({

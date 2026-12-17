@@ -43,6 +43,14 @@ def _is_owned(path, root):
         return False
 
 
+def _read_entries(entries):
+    """目录读取中断时保留已枚举的结果。"""
+    try:
+        yield from entries
+    except OSError:
+        return
+
+
 def iter_owned_entries(root):
     """单遍 scandir 枚举图库拥有的 PNG 文件，跳过任何符号链接根/目录/文件。"""
     root = Path(root)
@@ -57,7 +65,7 @@ def iter_owned_entries(root):
     except OSError:
         return
     with top_iter as folders:
-        for folder in folders:
+        for folder in _read_entries(folders):
             name = folder.name
             if name != FAVORITES and not MONTH_FOLDER.fullmatch(name):
                 continue
@@ -69,7 +77,9 @@ def iter_owned_entries(root):
                 continue
             is_fav = name == FAVORITES
             with sub_iter as files:
-                for entry in files:
+                for entry in _read_entries(files):
+                    if not entry.name.endswith(".png"):
+                        continue
                     match = NAME_PATTERN.fullmatch(entry.name)
                     if not match:
                         continue

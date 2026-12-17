@@ -35,10 +35,27 @@ def test_scan_lists_owned_files_newest_first(helper, library, capsys):
     assert data["items"][0]["source"] == "剪贴板"
     assert data["items"][0]["time"] == "2026-02-03T04:05:06"
     assert data["items"][0]["favorite"] is False
-    assert all("size" not in it for it in data["items"])
+    assert all("size" in it for it in data["items"])
+    assert data["items"][0]["size"] == new.stat().st_size
     assert data["occupied"] == old.stat().st_size + new.stat().st_size
     assert data["retention"] == "30 天"
     assert data["capture"] == "Ctrl+Shift+A"
+
+
+def test_uppercase_png_is_not_owned_scanned_or_swept(helper, library, capsys):
+    folder = library / "2020-01"
+    folder.mkdir(parents=True)
+    path = folder / "截图_20200101_000000.PNG"
+    path.write_bytes(make_image(color=(1, 2, 3)))
+    os.utime(path, (1, 1))
+
+    assert list(helper.owned_files(library)) == []
+    assert helper.cmd_scan() == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["items"] == []
+    assert data["occupied"] == 0
+    assert helper.cmd_sweep([]) == 0
+    assert path.exists()
 
 
 def test_scan_resolves_root_once_without_per_file_resolve(helper, library, monkeypatch, capsys):
