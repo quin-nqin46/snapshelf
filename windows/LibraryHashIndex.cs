@@ -222,7 +222,7 @@ internal sealed class LibraryHashIndex
             string full;
             try { full = Path.GetFullPath(raw).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
             catch { continue; }
-            if (IsLibraryFolderPath(full, normalizedRoot))
+            if (LibraryPaths.IsLibraryFolderPath(full, normalizedRoot))
             {
                 needFull = true;
                 break;
@@ -686,15 +686,6 @@ internal sealed class LibraryHashIndex
         {
             _hashToPath.Remove(hash);
         }
-    }
-
-    private static bool IsLibraryFolderPath(string fullPath, string normalizedRoot)
-    {
-        if (LibraryPaths.Same(fullPath, normalizedRoot)) return true;
-        var parent = Path.GetDirectoryName(fullPath);
-        return parent != null
-            && LibraryPaths.Same(parent, normalizedRoot)
-            && LibraryPaths.IsLibraryFolder(Path.GetFileName(fullPath));
     }
 
     private static string CanonicalPath(string path)

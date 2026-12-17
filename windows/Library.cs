@@ -40,6 +40,7 @@ internal static class Library
     private static readonly LibraryHashIndex HashIndex = new(Gate, cachePath: () => AppPaths.HashIndexFile);
     private static readonly RecentShotImports RecentShots = new();
     private static readonly object WatchGate = new();
+    private static readonly LibraryWatchGuard WatchGuard = new();
     private static readonly HashSet<string> PendingWatchPaths = new(StringComparer.OrdinalIgnoreCase);
     private static bool _pendingFullReconcile;
     private static bool _reconciling;
@@ -123,6 +124,8 @@ internal static class Library
             path = UniquePath(MonthDir(time), source, time);
             var directory = Path.GetDirectoryName(path)!;
             LibraryPaths.RequireDirectPath(directory);
+            if (!Directory.Exists(directory)) WatchGuard.Record(directory);
+            WatchGuard.Record(path);
             Directory.CreateDirectory(directory);
             LibraryPaths.RequireDirectPath(directory);
             AtomicFile.Write(path, file => file.Write(png), overwrite: false);
@@ -263,11 +266,14 @@ internal static class Library
             destDir = MonthDir(item.Taken);
         }
         LibraryPaths.RequireDirectPath(destDir);
+        if (!Directory.Exists(destDir)) WatchGuard.Record(destDir);
         Directory.CreateDirectory(destDir);
         LibraryPaths.RequireDirectPath(destDir);
         var dest = Path.Combine(destDir, Path.GetFileName(full));
         if (LibraryPaths.TryAttributes(dest) != null)
             dest = UniquePath(destDir, item.Source, item.Taken);
+        WatchGuard.Record(full);
+        WatchGuard.Record(dest);
         File.Move(full, dest);
         RelocateHash(full, dest);
         Log.Info((favorite ? "收藏 " : "取消收藏 ") + dest);
@@ -289,6 +295,7 @@ internal static class Library
         }
         try
         {
+            WatchGuard.Record(path);
             RecycleFile(path);
             if (LibraryPaths.TryAttributes(path) != null)
                 throw new IOException("回收站操作结束后文件仍在原处");
@@ -613,8 +620,9 @@ internal static class Library
         if (dispatcher == null) return;
         try
         {
-            Directory.CreateDirectory(Root);
-            var watcher = new FileSystemWatcher(Root)
+            var watchedRoot = Root;
+            Directory.CreateDirectory(watchedRoot);
+            var watcher = new FileSystemWatcher(watchedRoot)
             {
                 IncludeSubdirectories = true,
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime,
@@ -630,7 +638,7 @@ internal static class Library
             }
             FileSystemEventHandler onFileEvent = (_, e) =>
             {
-                if (!LibraryPaths.ShouldQueueEvent(e.ChangeType, e.FullPath)) return;
+                if (!WatchGuard.ShouldProcessFileEvent(e.ChangeType, e.FullPath, watchedRoot)) return;
                 QueueWatchPath(e.FullPath);
                 PokeDebounce(dispatcher);
             };
@@ -639,7 +647,9 @@ internal static class Library
             watcher.Changed += onFileEvent;
             watcher.Renamed += (_, e) =>
             {
-                QueueWatchPaths(e.OldFullPath, e.FullPath);
+                var (oldPath, newPath) = WatchGuard.FilterRenamedEvent(e.OldFullPath, e.FullPath, watchedRoot);
+                if (oldPath == null && newPath == null) return;
+                QueueWatchPaths(oldPath, newPath);
                 PokeDebounce(dispatcher);
             };
             watcher.Error += (_, _) =>
@@ -694,6 +704,7 @@ internal static class Library
 
     private static void ClearPendingWatch()
     {
+        WatchGuard.Clear();
         lock (WatchGate)
         {
             PendingWatchPaths.Clear();

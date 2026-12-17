@@ -15,6 +15,7 @@
     <Compile Include="..\..\LibraryHashIndex.cs" Link="Linked\LibraryHashIndex.cs" />
     <Compile Include="..\..\LibraryMigration.cs" Link="Linked\LibraryMigration.cs" />
     <Compile Include="..\..\LibraryPaths.cs" Link="Linked\LibraryPaths.cs" />
+    <Compile Include="..\..\LibraryWatchGuard.cs" Link="Linked\LibraryWatchGuard.cs" />
     <Compile Include="..\..\Log.cs" Link="Linked\Log.cs" />
     <Compile Include="..\..\NativeMethods.cs" Link="Linked\NativeMethods.cs" />
     <Compile Include="..\..\Settings.cs" Link="Linked\Settings.cs" />

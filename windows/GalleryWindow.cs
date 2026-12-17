@@ -293,18 +293,16 @@ internal sealed class GalleryWindow : Window
         });
     }
 
-    private List<LibraryItem> CurrentList()
+    private List<LibraryItem> CurrentList(IReadOnlyList<LibraryItem> all)
     {
-        var all = Library.List();
         IEnumerable<LibraryItem> view = all;
         if (_favoritesOnly) view = all.Where(i => i.Favorite);
         else if (_filter != null) view = all.Where(i => i.Source == _filter);
         return view.OrderByDescending(i => i.Taken).ToList();
     }
 
-    private void RefreshCounts()
+    private void RefreshCounts(IReadOnlyList<LibraryItem> all)
     {
-        var all = Library.List();
         foreach (var (key, _, source) in Filters())
         {
             int n;
@@ -313,7 +311,10 @@ internal sealed class GalleryWindow : Window
             else n = all.Count(i => i.Source == source);
             _filterRows[key].SetCount(n);
         }
-        _foot.Text = "保存 " + Retention.Label(AppSettings.Current.RetentionDays) + " · 占用 " + Library.FormatSize(Library.OccupiedBytes());
+        long occupiedBytes = 0;
+        for (var i = 0; i < all.Count; i++)
+            occupiedBytes += all[i].Bytes;
+        _foot.Text = "保存 " + Retention.Label(AppSettings.Current.RetentionDays) + " · 占用 " + Library.FormatSize(occupiedBytes);
         _empty.Text = "还没有图。截一张试试：" + AppSettings.Current.Capture.Format();
     }
 
@@ -323,8 +324,9 @@ internal sealed class GalleryWindow : Window
         _viewToken = _thumbs.NextGeneration();
         _busyLeave = false;
         _pendingIncremental = false;
-        RefreshCounts();
-        var list = CurrentList();
+        var all = Library.List();
+        RefreshCounts(all);
+        var list = CurrentList(all);
         _empty.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         _scroll.Visibility = list.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
 
@@ -572,8 +574,9 @@ internal sealed class GalleryWindow : Window
             _pendingIncremental = true;
             return;
         }
-        RefreshCounts();
-        var list = CurrentList();
+        var all = Library.List();
+        RefreshCounts(all);
+        var list = CurrentList(all);
         _empty.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         _scroll.Visibility = list.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
 

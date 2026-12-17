@@ -37,6 +37,15 @@ internal static class LibraryPaths
 
     public static bool IsLibraryFolder(string name) => name == FavoritesName || MonthFolder.IsMatch(name);
 
+    internal static bool IsLibraryFolderPath(string fullPath, string normalizedRoot)
+    {
+        if (Same(fullPath, normalizedRoot)) return true;
+        var parent = Path.GetDirectoryName(fullPath);
+        return parent != null
+            && Same(parent, normalizedRoot)
+            && IsLibraryFolder(Path.GetFileName(fullPath));
+    }
+
     // NTFS also reports a parent LastWrite change for each child write.
     internal static bool ShouldQueueEvent(WatcherChangeTypes change, string path) =>
         change != WatcherChangeTypes.Changed || NamePattern.IsMatch(Path.GetFileName(path));
