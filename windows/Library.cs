@@ -26,6 +26,7 @@ internal sealed class LibraryItem
     public required DateTime IngestedUtc { get; init; }
     public required bool Favorite { get; init; }
     public required long Bytes { get; init; }
+    public long LastWriteUtcTicks { get; init; }
 }
 
 /// 图库：文件系统是唯一数据源。绳子上挂的都是这里的副本。
@@ -202,6 +203,7 @@ internal static class Library
             IngestedUtc = RetentionRule.IngestedAt(info.CreationTimeUtc, filenameUtc),
             Favorite = favorite,
             Bytes = info.Exists ? info.Length : 0,
+            LastWriteUtcTicks = info.Exists ? info.LastWriteTimeUtc.Ticks : 0,
         };
     }
 
