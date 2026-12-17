@@ -19,7 +19,8 @@ internal sealed record ClipLook(
     double Above, double Below, Argb Border, bool Shadow);
 internal sealed record FrameLook(Argb Paper, double PadLeft, double PadTop, double PadRight, double PadBottom, double Radius, double PhotoRadius);
 internal sealed record HintLook(Argb Bg, Argb Fg, Argb Border);
-internal sealed record GalleryLook(Argb Bg, Argb Fg, Argb Link, Argb Muted, Argb SelectedBg, Argb HoverBg, Argb Rule);
+internal sealed record GalleryLook(Argb Bg, Argb Fg, Argb Link, Argb Muted, Argb SelectedBg, Argb HoverBg, Argb Rule,
+    Argb CardBg, Argb CardPlaceBg, Argb CardMuted);
 
 /// 主题解析完、颜色都算好的结果。字段和 shared/themes/README.md 一致。
 internal sealed record ThemeLook(
@@ -111,7 +112,8 @@ internal static class ThemeSpec
         var hint = new HintLook(C(sh, th, "bg"), C(sh, th, "fg"), C(sh, th, "border", allowEmpty: true));
         var galleryBg = C(sg, tg, "bg");
         if (galleryBg.IsTransparent) galleryBg = ParseColor("#F6F1E7");
-        var gallery = ResolveGallery(galleryBg, hint.Fg, accent);
+        var paper = C(sf, tf, "paper");
+        var gallery = ResolveGallery(galleryBg, hint.Fg, accent, paper);
 
         return new ThemeLook(
             id, name!.Trim(), accent, strong,
@@ -122,49 +124,56 @@ internal static class ThemeSpec
                 C(sc, tc, "highlight", allowEmpty: true), N(sc, tc, "highlightWidth"), N(sc, tc, "highlightHeight"),
                 N(sc, tc, "highlightRadius"), N(sc, tc, "highlightShift"),
                 N(sc, tc, "above"), N(sc, tc, "below"), C(sc, tc, "border", allowEmpty: true), shadow),
-            new FrameLook(C(sf, tf, "paper"), N(sf, tf, "padLeft"), N(sf, tf, "padTop"), N(sf, tf, "padRight"), N(sf, tf, "padBottom"),
+            new FrameLook(paper, N(sf, tf, "padLeft"), N(sf, tf, "padTop"), N(sf, tf, "padRight"), N(sf, tf, "padBottom"),
                 N(sf, tf, "radius"), N(sf, tf, "photoRadius")),
             hint,
             galleryBg,
             gallery);
     }
 
-    private static GalleryLook ResolveGallery(Argb bg, Argb hintFg, Argb accent)
+    private static GalleryLook ResolveGallery(Argb bg, Argb hintFg, Argb accent, Argb paper)
     {
-        if (RelativeLuminance(bg) >= DarkSurfaceThreshold)
+        var dark = RelativeLuminance(bg) < DarkSurfaceThreshold;
+        var hover = ParseColor(dark ? "#1F252E" : "#F0E9DC");
+        var selected = ParseColor(dark ? "#262D38" : "#EFDDD6");
+        var fallback = ParseColor(dark ? "#FFFFFF" : "#000000");
+
+        bool Readable(Argb c) => c.A == 255 && ContrastRatio(c, bg) >= 4.5
+            && ContrastRatio(c, hover) >= 4.5 && ContrastRatio(c, selected) >= 4.5;
+
+        Argb TextColor(Argb candidate, string standard)
         {
-            return new GalleryLook(
-                Bg: bg,
-                Fg: ParseColor("#2E3440"),
-                Link: ParseColor("#B5302A"),
-                Muted: ParseColor("#8A8478"),
-                SelectedBg: ParseColor("#EFDDD6"),
-                HoverBg: ParseColor("#F0E9DC"),
-                Rule: ParseColor("#E3DAC8"));
+            if (dark && Readable(candidate)) return candidate;
+            var color = ParseColor(standard);
+            return Readable(color) ? color : fallback;
         }
 
-        var hoverBg = ParseColor("#1F252E");
-        var selectedBg = ParseColor("#262D38");
-        var fgFallback = ParseColor("#E1E5EF");
-        var linkFallback = ParseColor("#AFC9EB");
+        var fg = TextColor(hintFg, dark ? "#E1E5EF" : "#2E3440");
+        var link = TextColor(accent, dark ? "#AFC9EB" : "#B5302A");
+        // 保留原版浅色画廊的次要文字色。自定义底色还要校验悬停和选中态。
+        var classic = bg == ParseColor("#F6F1E7");
+        var muted = classic ? ParseColor("#8A8478")
+            : TextColor(Argb.Transparent, dark ? "#B2B6BE" : "#655F55");
 
-        bool PassesDarkSurfaces(Argb c) =>
-            !c.IsTransparent && c.A == 255
-            && ContrastRatio(c, bg) >= 4.5
-            && ContrastRatio(c, hoverBg) >= 4.5
-            && ContrastRatio(c, selectedBg) >= 4.5;
+        // 卡纸可以和画廊明暗相反。半透明纸先叠到底色上，星标底盘也用同一表面。
+        var card = Over(paper, bg);
+        var darkCard = RelativeLuminance(card) < DarkSurfaceThreshold;
+        var cardMuted = ParseColor(darkCard ? "#B2B6BE" : "#655F55");
+        if (classic && (card == bg || card == ParseColor("#FFFFFF")))
+            cardMuted = muted;
+        else if (ContrastRatio(cardMuted, card) < 4.5)
+            cardMuted = ParseColor(darkCard ? "#FFFFFF" : "#000000");
 
-        var fg = PassesDarkSurfaces(hintFg) ? hintFg : fgFallback;
-        var link = PassesDarkSurfaces(accent) ? accent : linkFallback;
+        return new GalleryLook(bg, fg, link, muted, selected, hover,
+            ParseColor(dark ? "#2B313B" : "#E3DAC8"), card,
+            ParseColor(darkCard ? "#2B313B" : "#E8E0D4"), cardMuted);
+    }
 
-        return new GalleryLook(
-            Bg: bg,
-            Fg: fg,
-            Link: link,
-            Muted: ParseColor("#B2B6BE"),
-            SelectedBg: selectedBg,
-            HoverBg: hoverBg,
-            Rule: ParseColor("#2B313B"));
+    private static Argb Over(Argb paper, Argb bg)
+    {
+        byte Blend(byte front, byte back) =>
+            (byte)((front * paper.A + back * (255 - paper.A) + 127) / 255);
+        return new Argb(255, Blend(paper.R, bg.R), Blend(paper.G, bg.G), Blend(paper.B, bg.B));
     }
 
     /// WCAG 2.2 sRGB 相对亮度（0..1），和 linux/ThemeEngine.qml 的 relativeLuminance 一致。

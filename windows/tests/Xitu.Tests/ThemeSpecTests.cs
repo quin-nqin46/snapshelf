@@ -175,6 +175,9 @@ public class ThemeSpecTests
         Assert.Equal(ThemeSpec.ParseColor("#EFDDD6"), t.Gallery.SelectedBg);
         Assert.Equal(ThemeSpec.ParseColor("#F0E9DC"), t.Gallery.HoverBg);
         Assert.Equal(ThemeSpec.ParseColor("#E3DAC8"), t.Gallery.Rule);
+        Assert.Equal(t.Frame.Paper, t.Gallery.CardBg);
+        Assert.Equal(ThemeSpec.ParseColor("#E8E0D4"), t.Gallery.CardPlaceBg);
+        Assert.Equal(t.Gallery.Muted, t.Gallery.CardMuted);
     }
 
     [Fact]
@@ -189,8 +192,12 @@ public class ThemeSpecTests
         Assert.Equal(ThemeSpec.ParseColor("#1F252E"), t.Gallery.HoverBg);
         Assert.Equal(ThemeSpec.ParseColor("#262D38"), t.Gallery.SelectedBg);
         Assert.Equal(ThemeSpec.ParseColor("#2B313B"), t.Gallery.Rule);
+        Assert.Equal(t.Frame.Paper, t.Gallery.CardBg);
+        Assert.Equal(ThemeSpec.ParseColor("#2B313B"), t.Gallery.CardPlaceBg);
+        Assert.Equal(t.Gallery.Muted, t.Gallery.CardMuted);
+        Assert.True(ThemeSpec.ContrastRatio(t.Gallery.CardMuted, t.Frame.Paper) >= 4.5);
 
-        foreach (var surface in new[] { t.GalleryBg, t.Gallery.HoverBg, t.Gallery.SelectedBg, t.Frame.Paper })
+        foreach (var surface in new[] { t.GalleryBg, t.Gallery.HoverBg, t.Gallery.SelectedBg })
         {
             Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Fg, surface) >= 4.5);
             Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Link, surface) >= 4.5);
@@ -205,7 +212,7 @@ public class ThemeSpecTests
         var t = Load(id);
         Assert.Equal(t.GalleryBg, t.Gallery.Bg);
         var isDark = ThemeSpec.RelativeLuminance(t.GalleryBg) < ThemeSpec.DarkSurfaceThreshold;
-        foreach (var surface in new[] { t.GalleryBg, t.Gallery.HoverBg, t.Gallery.SelectedBg, t.Frame.Paper })
+        foreach (var surface in new[] { t.GalleryBg, t.Gallery.HoverBg, t.Gallery.SelectedBg })
         {
             Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Fg, surface) >= 4.5, $"{id} Fg contrast failed");
             Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Link, surface) >= 4.5, $"{id} Link contrast failed");
@@ -230,7 +237,7 @@ public class ThemeSpecTests
         Assert.Equal(ThemeSpec.ParseColor("#E1E5EF"), t.Gallery.Fg);
         Assert.Equal(ThemeSpec.ParseColor("#AFC9EB"), t.Gallery.Link);
         Assert.Equal(ThemeSpec.ParseColor("#B2B6BE"), t.Gallery.Muted);
-        foreach (var surface in new[] { t.GalleryBg, t.Gallery.HoverBg, t.Gallery.SelectedBg, t.Frame.Paper })
+        foreach (var surface in new[] { t.GalleryBg, t.Gallery.HoverBg, t.Gallery.SelectedBg })
         {
             Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Fg, surface) >= 4.5);
             Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Link, surface) >= 4.5);
@@ -253,11 +260,52 @@ public class ThemeSpecTests
         var t = ThemeSpec.Parse("custom-dark-custom", json, Json(ThemeSpec.DefaultId));
         Assert.Equal(ThemeSpec.ParseColor("#F4F6FA"), t.Gallery.Fg);
         Assert.Equal(ThemeSpec.ParseColor("#80CBC4"), t.Gallery.Link);
-        foreach (var surface in new[] { t.GalleryBg, t.Gallery.HoverBg, t.Gallery.SelectedBg, t.Frame.Paper })
+        foreach (var surface in new[] { t.GalleryBg, t.Gallery.HoverBg, t.Gallery.SelectedBg })
         {
             Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Fg, surface) >= 4.5);
             Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Link, surface) >= 4.5);
             Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Muted, surface) >= 4.5);
         }
+    }
+
+    [Theory]
+    [InlineData("#101318", "#FFFFFF", "#E8E0D4")]
+    [InlineData("#FFFFFF", "#161A1F", "#2B313B")]
+    [InlineData("#747474", "#767676", "#2B313B")]
+    [InlineData("#777777", "#787878", "#E8E0D4")]
+    public void CustomGalleryAndCardContrastFollowTheirOwnSurfaces(string bg, string paper, string placeholder)
+    {
+        var json = $$"""
+            {
+              "gallery": { "bg": "{{bg}}" },
+              "frame": { "paper": "{{paper}}" },
+              "hint": { "fg": "#80FFFFFF" },
+              "accent": "#80777777"
+            }
+            """;
+        var t = ThemeSpec.Parse("mixed", json, Json(ThemeSpec.DefaultId));
+        var g = t.Gallery;
+        Assert.Equal(ThemeSpec.ParseColor(bg), g.Bg);
+        Assert.Equal(t.Frame.Paper, g.CardBg);
+        Assert.Equal(ThemeSpec.ParseColor(placeholder), g.CardPlaceBg);
+        Assert.True(ThemeSpec.ContrastRatio(g.CardMuted, g.CardBg) >= 4.5);
+        foreach (var color in new[] { g.Fg, g.Link, g.Muted })
+        {
+            Assert.Equal(byte.MaxValue, color.A);
+            foreach (var surface in new[] { g.Bg, g.HoverBg, g.SelectedBg })
+                Assert.True(ThemeSpec.ContrastRatio(color, surface) >= 4.5);
+        }
+    }
+
+    [Fact]
+    public void TranslucentPaperUsesVisibleCardColor()
+    {
+        var json = """
+            { "gallery": { "bg": "#000000" }, "frame": { "paper": "#40FFFFFF" } }
+            """;
+        var t = ThemeSpec.Parse("translucent", json, Json(ThemeSpec.DefaultId));
+        Assert.Equal(ThemeSpec.ParseColor("#40FFFFFF"), t.Frame.Paper);
+        Assert.Equal(ThemeSpec.ParseColor("#404040"), t.Gallery.CardBg);
+        Assert.True(ThemeSpec.ContrastRatio(t.Gallery.CardMuted, t.Gallery.CardBg) >= 4.5);
     }
 }

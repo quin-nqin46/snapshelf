@@ -233,6 +233,7 @@ internal sealed class GalleryWindow : Window
         _filterHi.Background = ThemeStore.Brush(g.SelectedBg);
         _rule.Background = ThemeStore.Brush(g.Rule);
         foreach (var row in _filterRows.Values) row.ApplyTheme(g);
+        foreach (var card in _cards.Values) card.ApplyTheme();
     }
 
     private void OnThemeChanged()
@@ -793,7 +794,6 @@ internal sealed class GalleryWindow : Window
             Margin = new Thickness(8, 1, 8, 1);
             _hover = new Border
             {
-                Background = Motion.WashBrush,
                 CornerRadius = new CornerRadius(8),
                 Opacity = 0,
                 IsHitTestVisible = false,
@@ -802,7 +802,7 @@ internal sealed class GalleryWindow : Window
             grid.ColumnDefinitions.Add(new ColumnDefinition());
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
-            _count = new TextBlock { Foreground = Theme.MuteBrush, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+            _count = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
             Grid.SetColumn(_count, 1);
             grid.Children.Add(_count);
             var content = new Border
@@ -813,6 +813,7 @@ internal sealed class GalleryWindow : Window
             };
             Children.Add(_hover);
             Children.Add(content);
+            ApplyTheme(ThemeStore.Current.Gallery);
             MouseEnter += (_, _) => Motion.Fade(_hover, 1, 120);
             MouseLeave += (_, _) => Motion.Fade(_hover, 0, 120);
             MouseLeftButtonUp += (_, _) => click();
@@ -834,6 +835,7 @@ internal sealed class GalleryCard : Border
     public event Action<GalleryCard>? StarClicked;
 
     private readonly Image _image;
+    private readonly Border _paper;
     private readonly Border _place;
     private readonly Border _stroke;
     private readonly Border _starHit;
@@ -861,7 +863,7 @@ internal sealed class GalleryCard : Border
         ClipToBounds = false;
         RenderTransformOrigin = new Point(0.5, 0.5);
         RenderTransform = new TransformGroup { Children = { _scale, _hoverT, _flipT } };
-        // 白卡底画在内层，外层先垫预渲染投影（见 SoftShadow）；卡高要排版后才知道，尺寸变了再重画
+        // 卡底画在内层，外层先垫预渲染投影（见 SoftShadow）；卡高要排版后才知道，尺寸变了再重画
         _shadow = new SoftShadow(168, 1, 10, blur: 14, depth: 6, opacity: 0.18); // 先给 1 高，免得投影反过来把卡片撑高
         SizeChanged += (_, e) => _shadow.Resize(e.NewSize.Width, e.NewSize.Height, 10, 14);
 
@@ -875,14 +877,12 @@ internal sealed class GalleryCard : Border
         _place = new Border
         {
             Height = 120,
-            Background = Theme.PlaceBrush,
             CornerRadius = new CornerRadius(6),
             Child = _image,
         };
         _time = new TextBlock
         {
             Text = item.Taken.ToString("HH:mm", CultureInfo.InvariantCulture),
-            Foreground = Theme.MuteBrush,
             FontSize = 11,
             Margin = new Thickness(0, 6, 0, 0),
         };
@@ -913,7 +913,6 @@ internal sealed class GalleryCard : Border
             Width = 26,
             Height = 26,
             CornerRadius = new CornerRadius(13),
-            Background = Motion.StarDisk,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             Opacity = 0,
@@ -941,17 +940,28 @@ internal sealed class GalleryCard : Border
         root.Children.Add(body);
         root.Children.Add(_stroke);
         root.Children.Add(_starHit);
-        var card = new Border
+        _paper = new Border
         {
             CornerRadius = new CornerRadius(10),
-            Background = Theme.CardBrush,
             Child = root,
         };
-        Child = new Grid { Children = { _shadow, card } };
+        Child = new Grid { Children = { _shadow, _paper } };
 
         MouseEnter += (_, _) => SetHover(true);
         MouseLeave += (_, _) => SetHover(false);
+        ApplyTheme();
         ApplyStar(animate: false);
+    }
+
+    public void ApplyTheme()
+    {
+        var g = ThemeStore.Current.Gallery;
+        _paper.Background = ThemeStore.Brush(g.CardBg);
+        if (_image.Source is null) _place.Background = ThemeStore.Brush(g.CardPlaceBg);
+        _time.Foreground = ThemeStore.Brush(g.CardMuted);
+        _starDisk.Background = g.CardBg == new Argb(255, 255, 255, 255)
+            ? Motion.StarDisk : _paper.Background;
+        if (!_fav) _star.Stroke = _time.Foreground;
     }
 
     public void Bind(LibraryItem item)
@@ -1059,7 +1069,7 @@ internal sealed class GalleryCard : Border
         void Rest()
         {
             _star.Fill = Brushes.Transparent;
-            _star.Stroke = Theme.MuteBrush;
+            _star.Stroke = _time.Foreground;
             _star.StrokeThickness = 1.4;
             Motion.Clear(_starScale, ScaleTransform.ScaleXProperty, 1);
             Motion.Clear(_starScale, ScaleTransform.ScaleYProperty, 1);
