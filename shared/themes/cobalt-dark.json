@@ -1,0 +1,53 @@
+{
+  "name": "钴蓝（深）",
+  "accent": "#B5C4FF",
+  "rope": {
+    "color": "#B5C4FF",
+    "width": 3,
+    "shadowColor": "rgba(0,0,0,0.45)",
+    "shadowWidth": 4,
+    "shadowOffset": 2,
+    "texture": "none"
+  },
+  "ends": {
+    "style": "pin",
+    "inset": 40,
+    "pinColor": "#282A32",
+    "pinRing": "rgba(226,225,236,0.24)",
+    "dotColor": "#B5C4FF",
+    "radius": 8,
+    "dotRadius": 3.5
+  },
+  "clip": {
+    "color": "#B5C4FF",
+    "width": 12,
+    "height": 22,
+    "radius": 3,
+    "highlight": "rgba(255,255,255,0.35)",
+    "highlightWidth": 2,
+    "highlightHeight": 16,
+    "highlightRadius": 1,
+    "highlightShift": -2.5,
+    "above": 10,
+    "below": 12,
+    "border": "",
+    "shadow": true
+  },
+  "frame": {
+    "paper": "#1E1F27",
+    "padLeft": 7,
+    "padTop": 7,
+    "padRight": 7,
+    "padBottom": 22,
+    "radius": 4,
+    "photoRadius": 2
+  },
+  "hint": {
+    "bg": "#1E1F27",
+    "fg": "#E2E1EC",
+    "border": "#434654"
+  },
+  "gallery": {
+    "bg": "#11131A"
+  }
+}
