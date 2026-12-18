@@ -48,6 +48,15 @@
     "border": "#434654"
   },
   "gallery": {
-    "bg": "#11131A"
+    "bg": "#11131A",
+    "fg": "#E2E1EC",
+    "muted": "#C3C5D7",
+    "primary": "#B5C4FF",
+    "hover": "#1E1F27",
+    "selected": "#282A32",
+    "outline": "#434654",
+    "card": "#1E1F27",
+    "cardMuted": "#C3C5D7",
+    "danger": "#FFB4AB"
   }
 }

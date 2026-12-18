@@ -308,4 +308,100 @@ public class ThemeSpecTests
         Assert.Equal(ThemeSpec.ParseColor("#404040"), t.Gallery.CardBg);
         Assert.True(ThemeSpec.ContrastRatio(t.Gallery.CardMuted, t.Gallery.CardBg) >= 4.5);
     }
+
+    [Fact]
+    public void ExplicitGalleryRolesOverrideLightDerivation()
+    {
+        var json = """
+            {
+              "gallery": {
+                "bg": "#FAF8FF",
+                "fg": "#191B23",
+                "muted": "#434654",
+                "primary": "#2557D6",
+                "hover": "#F3F3FE",
+                "selected": "#E8E7F2",
+                "outline": "#C3C5D7",
+                "card": "#FFFFFF",
+                "cardMuted": "#434654",
+                "danger": "#BA1A1A"
+              }
+            }
+            """;
+        var t = ThemeSpec.Parse("roles", json, Json(ThemeSpec.DefaultId));
+        Assert.Equal(ThemeSpec.ParseColor("#191B23"), t.Gallery.Fg);
+        Assert.Equal(ThemeSpec.ParseColor("#434654"), t.Gallery.Muted);
+        Assert.Equal(ThemeSpec.ParseColor("#2557D6"), t.Gallery.Link);
+        Assert.Equal(ThemeSpec.ParseColor("#F3F3FE"), t.Gallery.HoverBg);
+        Assert.Equal(ThemeSpec.ParseColor("#E8E7F2"), t.Gallery.SelectedBg);
+        Assert.Equal(ThemeSpec.ParseColor("#C3C5D7"), t.Gallery.Rule);
+        Assert.Equal(ThemeSpec.ParseColor("#FFFFFF"), t.Gallery.CardBg);
+        Assert.Equal(ThemeSpec.ParseColor("#434654"), t.Gallery.CardMuted);
+        Assert.Equal(ThemeSpec.ParseColor("#BA1A1A"), t.Gallery.Danger);
+    }
+
+    [Fact]
+    public void TranslucentGalleryCardOverrideBlendsOverBackground()
+    {
+        var json = """
+            { "gallery": { "bg": "#000000", "card": "#40FFFFFF", "hover": "#80FFFFFF" } }
+            """;
+        var t = ThemeSpec.Parse("translucent-card", json, Json(ThemeSpec.DefaultId));
+        Assert.Equal(ThemeSpec.ParseColor("#404040"), t.Gallery.CardBg);
+        Assert.Equal(ThemeSpec.ParseColor("#808080"), t.Gallery.HoverBg);
+    }
+
+    [Fact]
+    public void LowContrastExplicitGalleryRolesFallBackToDerived()
+    {
+        var json = """
+            {
+              "gallery": {
+                "bg": "#FAF8FF",
+                "fg": "#FFFFFF",
+                "primary": "#FFFFFF",
+                "muted": "#FFFFFF",
+                "card": "#FFFFFF",
+                "cardMuted": "#FFFFFF",
+                "hover": "#FFFFFF",
+                "selected": "#FFFFFF"
+              }
+            }
+            """;
+        var t = ThemeSpec.Parse("bad-roles", json, Json(ThemeSpec.DefaultId));
+        Assert.Equal(ThemeSpec.ParseColor("#2E3440"), t.Gallery.Fg);
+        Assert.Equal(ThemeSpec.ParseColor("#B5302A"), t.Gallery.Link);
+        Assert.Equal(ThemeSpec.ParseColor("#655F55"), t.Gallery.Muted);
+        Assert.Equal(ThemeSpec.ParseColor("#655F55"), t.Gallery.CardMuted);
+    }
+
+    [Fact]
+    public void CobaltThemesCarryMaterialGalleryRoles()
+    {
+        var light = Load("cobalt");
+        Assert.Equal(ThemeSpec.ParseColor("#FAF8FF"), light.Gallery.Bg);
+        Assert.Equal(ThemeSpec.ParseColor("#191B23"), light.Gallery.Fg);
+        Assert.Equal(ThemeSpec.ParseColor("#434654"), light.Gallery.Muted);
+        Assert.Equal(ThemeSpec.ParseColor("#2557D6"), light.Gallery.Link);
+        Assert.Equal(ThemeSpec.ParseColor("#F3F3FE"), light.Gallery.HoverBg);
+        Assert.Equal(ThemeSpec.ParseColor("#E8E7F2"), light.Gallery.SelectedBg);
+        Assert.Equal(ThemeSpec.ParseColor("#C3C5D7"), light.Gallery.Rule);
+        Assert.Equal(ThemeSpec.ParseColor("#BA1A1A"), light.Gallery.Danger);
+
+        var dark = Load("cobalt-dark");
+        Assert.Equal(ThemeSpec.ParseColor("#11131A"), dark.Gallery.Bg);
+        Assert.Equal(ThemeSpec.ParseColor("#E2E1EC"), dark.Gallery.Fg);
+        Assert.Equal(ThemeSpec.ParseColor("#C3C5D7"), dark.Gallery.Muted);
+        Assert.Equal(ThemeSpec.ParseColor("#B5C4FF"), dark.Gallery.Link);
+        Assert.Equal(ThemeSpec.ParseColor("#1E1F27"), dark.Gallery.HoverBg);
+        Assert.Equal(ThemeSpec.ParseColor("#282A32"), dark.Gallery.SelectedBg);
+        Assert.Equal(ThemeSpec.ParseColor("#434654"), dark.Gallery.Rule);
+        Assert.Equal(ThemeSpec.ParseColor("#FFB4AB"), dark.Gallery.Danger);
+
+        foreach (var t in new[] { light, dark })
+        {
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.Danger, t.Gallery.Bg) >= 4.5);
+            Assert.True(ThemeSpec.ContrastRatio(t.Gallery.CardMuted, t.Gallery.CardBg) >= 4.5);
+        }
+    }
 }

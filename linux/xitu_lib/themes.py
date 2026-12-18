@@ -30,6 +30,8 @@ THEME_FALLBACK = {
     "gallery": {"bg": "#F6F1E7"},
 }
 _COLOR_TOKEN = ("accent", "accent-strong")
+# gallery 的可选角色色，缺省时由 ThemeEngine.qml / ThemeSpec.cs 按底色派生。
+GALLERY_ROLES = ("fg", "muted", "primary", "hover", "selected", "outline", "card", "cardMuted", "danger")
 _COLOR = re.compile(
     r"^(#[0-9A-Fa-f]{6}|#[0-9A-Fa-f]{8}|rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*(?:,\s*[0-9.]+\s*)?\))$"
 )
@@ -53,6 +55,17 @@ def _num(value, default):
     if n != n:
         return float(default)
     return n
+
+
+def _gallery(gallery, base):
+    out = {"bg": _color(gallery.get("bg"), base.get("bg") or "#F6F1E7")}
+    for key in GALLERY_ROLES:
+        value = _color(gallery.get(key), "")
+        if not value:
+            value = _color(base.get(key), "")
+        if value:
+            out[key] = value
+    return out
 
 
 def normalize_theme(data, template=None):
@@ -122,7 +135,5 @@ def normalize_theme(data, template=None):
             "fg": _color(hint.get("fg"), bh["fg"]),
             "border": _color(hint.get("border"), bh["border"], allow_empty=True),
         },
-        "gallery": {
-            "bg": _color(gallery.get("bg"), bg.get("bg") or "#F6F1E7"),
-        },
+        "gallery": _gallery(gallery, bg),
     }
