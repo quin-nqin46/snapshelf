@@ -52,11 +52,11 @@
 - 设计稿：卡片圆角 16px、缩略图 12px，间距 4/8 栅格，motion 120ms / 220ms / 160ms。
 - 代码：圆角在 QML/WPF 各处写死（8/10/12/13/18/20 等），Linux `galleryMotion: 150`、Windows `Motion.cs` 各自常量。
 
-**布局与交互（设计稿新增，代码目前没有）**
-- 224px 左侧分类导航栏（现有分类在底部/别处，没有独立 rail）。
-- 64px 顶部工具栏：搜索框、来源/日期筛选芯片、多选批量栏、主题切换按钮（当前无搜索/筛选，主题切换在设置/托盘）。
+**布局与交互（对照真机截图后的差异）**
+- 左侧分类导航（全部/截图/剪贴板/拖入/文件/收藏）、底部保存策略卡片与设置入口、按日期分组（今天）和右上角全选/关闭，现有图库已经具备，设计稿与之一致。
+- 64px 顶部工具栏里的搜索框、来源/日期筛选芯片、主题切换按钮目前没有（主题切换在设置/托盘）。
 - 300px 右侧详情抽屉（现有 `DrawerWindow` 是另一种抽屉，需要对齐）。
-- 按日期分组的自适应网格与卡片悬浮快捷操作（复制/打开/收藏目前有部分操作，但没有悬浮条）。
+- 卡片悬浮快捷操作条（复制/打开/收藏）目前部分操作有，但没有 hover 浮层。
 
 ## 4. 后续改动
 
@@ -69,4 +69,4 @@
 - `python -m pytest linux/tests -q`：309 passed（含新增的 gallery 角色字段归一化用例）。
 - `dotnet test windows/tests/Xitu.Tests`：256 passed（含显式角色覆盖、低对比度回退、透明叠色、cobalt 主题角色断言）。
 - 对比度复算：`cobalt.json` 的 `fg`/`muted`/`primary` 在 `#FAF8FF` / `#F3F3FE` / `#E8E7F2` 上最低 5.02；`cobalt-dark.json` 最低 8.37；`cardMuted` 9.36 / 9.60；`danger` 6.13 / 10.93。
-- 本机无 Qt/Quickshell，Linux QML 改动由 CI 的无头 Sway + Quickshell 冒烟覆盖。
+- 本机无 Qt/Quickshell；在 `quinn-linux` 用无头 Sway + Quickshell 跑了 `linux/tests/ui/drive.py`，切换 `cobalt` / `cobalt-dark` 截取图库，日志 QML 警告 0 行；浅色干净、深色无刺眼高亮，确认采用。
