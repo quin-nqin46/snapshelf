@@ -20,7 +20,7 @@ internal sealed record ClipLook(
 internal sealed record FrameLook(Argb Paper, double PadLeft, double PadTop, double PadRight, double PadBottom, double Radius, double PhotoRadius);
 internal sealed record HintLook(Argb Bg, Argb Fg, Argb Border);
 internal sealed record GalleryLook(Argb Bg, Argb Fg, Argb Link, Argb Muted, Argb SelectedBg, Argb HoverBg, Argb Rule,
-    Argb CardBg, Argb CardPlaceBg, Argb CardMuted);
+    Argb CardBg, Argb CardPlaceBg, Argb CardMuted, Argb Danger);
 
 /// 主题解析完、颜色都算好的结果。字段和 shared/themes/README.md 一致。
 internal sealed record ThemeLook(
@@ -113,7 +113,7 @@ internal static class ThemeSpec
         var galleryBg = C(sg, tg, "bg");
         if (galleryBg.IsTransparent) galleryBg = ParseColor("#F6F1E7");
         var paper = C(sf, tf, "paper");
-        var gallery = ResolveGallery(galleryBg, hint.Fg, accent, paper);
+        var gallery = ResolveGallery(galleryBg, hint.Fg, accent, paper, sg, tg);
 
         return new ThemeLook(
             id, name!.Trim(), accent, strong,
@@ -131,15 +131,30 @@ internal static class ThemeSpec
             gallery);
     }
 
-    private static GalleryLook ResolveGallery(Argb bg, Argb hintFg, Argb accent, Argb paper)
+    private static GalleryLook ResolveGallery(Argb bg, Argb hintFg, Argb accent, Argb paper, JsonElement? sg, JsonElement? tg)
     {
+        // 可选的 gallery 角色色。缺省或颜色无效时返回 null，继续走原来的派生逻辑。
+        Argb? Explicit(string key)
+        {
+            var raw = RawColor(Get(sg, key), "", false);
+            if (string.IsNullOrEmpty(raw)) raw = RawColor(Get(tg, key), "", false);
+            if (string.IsNullOrEmpty(raw)) return null;
+            return raw switch
+            {
+                "accent" => accent,
+                "accent-strong" => Strengthen(accent),
+                _ => ParseColor(raw),
+            };
+        }
+
         var dark = RelativeLuminance(bg) < DarkSurfaceThreshold;
-        var hover = ParseColor(dark ? "#1F252E" : "#F0E9DC");
-        var selected = ParseColor(dark ? "#262D38" : "#EFDDD6");
+        var hover = Explicit("hover") is { } ho ? Over(ho, bg) : ParseColor(dark ? "#1F252E" : "#F0E9DC");
+        var selected = Explicit("selected") is { } so ? Over(so, bg) : ParseColor(dark ? "#262D38" : "#EFDDD6");
+        var card = Explicit("card") is { } co ? Over(co, bg) : Over(paper, bg);
         var fallback = ParseColor(dark ? "#FFFFFF" : "#000000");
 
-        bool Readable(Argb c) => c.A == 255 && ContrastRatio(c, bg) >= 4.5
-            && ContrastRatio(c, hover) >= 4.5 && ContrastRatio(c, selected) >= 4.5;
+        bool ReadableOn(Argb c, Argb surface) => c.A == 255 && ContrastRatio(c, surface) >= 4.5;
+        bool Readable(Argb c) => ReadableOn(c, bg) && ReadableOn(c, hover) && ReadableOn(c, selected);
 
         Argb TextColor(Argb candidate, string standard)
         {
@@ -148,25 +163,28 @@ internal static class ThemeSpec
             return Readable(color) ? color : fallback;
         }
 
-        var fg = TextColor(hintFg, dark ? "#E1E5EF" : "#2E3440");
-        var link = TextColor(accent, dark ? "#AFC9EB" : "#B5302A");
+        var fg = Explicit("fg") is { } fo && Readable(fo) ? fo
+            : TextColor(hintFg, dark ? "#E1E5EF" : "#2E3440");
+        var link = Explicit("primary") is { } po && Readable(po) ? po
+            : TextColor(accent, dark ? "#AFC9EB" : "#B5302A");
         // 保留原版浅色画廊的次要文字色。自定义底色还要校验悬停和选中态。
         var classic = bg == ParseColor("#F6F1E7");
-        var muted = classic ? ParseColor("#8A8478")
+        var muted = Explicit("muted") is { } mo && Readable(mo) ? mo
+            : classic ? ParseColor("#8A8478")
             : TextColor(Argb.Transparent, dark ? "#B2B6BE" : "#655F55");
 
         // 卡纸可以和画廊明暗相反。半透明纸先叠到底色上，星标底盘也用同一表面。
-        var card = Over(paper, bg);
         var darkCard = RelativeLuminance(card) < DarkSurfaceThreshold;
-        var cardMuted = ParseColor(darkCard ? "#B2B6BE" : "#655F55");
-        if (classic && (card == bg || card == ParseColor("#FFFFFF")))
-            cardMuted = muted;
-        else if (ContrastRatio(cardMuted, card) < 4.5)
-            cardMuted = ParseColor(darkCard ? "#FFFFFF" : "#000000");
+        var cardMutedFallback = ParseColor(darkCard ? "#B2B6BE" : "#655F55");
+        var cardMuted = Explicit("cardMuted") is { } cmo && ReadableOn(cmo, card) ? cmo
+            : classic && (card == bg || card == ParseColor("#FFFFFF")) ? muted
+            : ReadableOn(cardMutedFallback, card) ? cardMutedFallback
+            : ParseColor(darkCard ? "#FFFFFF" : "#000000");
+        var rule = Explicit("outline") ?? ParseColor(dark ? "#2B313B" : "#E3DAC8");
+        var danger = Explicit("danger") ?? ParseColor(dark ? "#FFB4AB" : "#A52620");
 
-        return new GalleryLook(bg, fg, link, muted, selected, hover,
-            ParseColor(dark ? "#2B313B" : "#E3DAC8"), card,
-            ParseColor(darkCard ? "#2B313B" : "#E8E0D4"), cardMuted);
+        return new GalleryLook(bg, fg, link, muted, selected, hover, rule, card,
+            ParseColor(darkCard ? "#2B313B" : "#E8E0D4"), cardMuted, danger);
     }
 
     private static Argb Over(Argb paper, Argb bg)

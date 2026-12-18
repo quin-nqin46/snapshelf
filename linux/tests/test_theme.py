@@ -146,3 +146,41 @@ def test_theme_list_preview_colors_are_opt_in(helper, capsys):
     colors = {item["id"]: item.get("preview") for item in previews}
     assert len({colors[key] for key in ("polaroid-blue", "red-rope", "graphite", "linen")}) == 4
     assert colors["omarchy"] is None
+
+
+def test_normalize_keeps_gallery_role_overrides(helper):
+    gallery = {
+        "bg": "#FAF8FF", "fg": "#191B23", "muted": "#434654", "primary": "#2557D6",
+        "hover": "#F3F3FE", "selected": "#E8E7F2", "outline": "#C3C5D7",
+        "card": "#FFFFFF", "cardMuted": "#434654", "danger": "#BA1A1A",
+    }
+    spec = helper.normalize_theme({"gallery": gallery}, helper.THEME_FALLBACK)
+    assert spec["gallery"] == gallery
+
+
+def test_normalize_drops_bad_gallery_role_overrides(helper):
+    spec = helper.normalize_theme(
+        {"gallery": {"bg": "#FAF8FF", "fg": "white", "hover": 42, "primary": ""}},
+        helper.THEME_FALLBACK,
+    )
+    assert spec["gallery"] == {"bg": "#FAF8FF"}
+
+
+def test_normalize_gallery_roles_can_use_accent_tokens(helper):
+    spec = helper.normalize_theme(
+        {"gallery": {"bg": "#FAF8FF", "primary": "accent", "danger": "accent-strong"}},
+        helper.THEME_FALLBACK,
+    )
+    assert spec["gallery"]["primary"] == "accent"
+    assert spec["gallery"]["danger"] == "accent-strong"
+
+
+def test_cobalt_themes_carry_gallery_roles(helper):
+    light = helper.load_theme("cobalt")
+    assert light["gallery"]["fg"] == "#191B23"
+    assert light["gallery"]["primary"] == "#2557D6"
+    assert light["gallery"]["card"] == "#FFFFFF"
+    dark = helper.load_theme("cobalt-dark")
+    assert dark["gallery"]["bg"] == "#11131A"
+    assert dark["gallery"]["fg"] == "#E2E1EC"
+    assert dark["gallery"]["primary"] == "#B5C4FF"

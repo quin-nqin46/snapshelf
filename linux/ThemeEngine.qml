@@ -20,6 +20,16 @@ Item {
     property bool specReady: false
     property int rev: 0
 
+    // 主题 JSON 里可选的 gallery 角色色；空串表示缺省，走自动派生。
+    property string galleryFgOpt: ""
+    property string galleryMutedOpt: ""
+    property string galleryPrimaryOpt: ""
+    property string galleryHoverOpt: ""
+    property string gallerySelectedOpt: ""
+    property string galleryOutlineOpt: ""
+    property string galleryCardOpt: ""
+    property string galleryDangerOpt: ""
+
     property color accent: "#3D6FE0"
     property color accentStrong: "#2C62DD"
     property color scratch: "#3D6FE0"
@@ -116,25 +126,45 @@ Item {
     readonly property color galleryPaper: "#fffcf7"
     readonly property color galleryLightInk: "#fcfaff"
     readonly property color galleryDarkInk: "#171922"
-    readonly property color galleryFg: systemPalette ? schemeColor("onSurface")
+
+    readonly property color galleryFgOverrideColor: galleryFgOpt !== "" ? paint(galleryFgOpt) : "transparent"
+    readonly property color galleryMutedOverrideColor: galleryMutedOpt !== "" ? paint(galleryMutedOpt) : "transparent"
+    readonly property color galleryPrimaryOverrideColor: galleryPrimaryOpt !== "" ? paint(galleryPrimaryOpt) : "transparent"
+    readonly property color galleryHoverOverrideColor: galleryHoverOpt !== "" ? paint(galleryHoverOpt) : "transparent"
+    readonly property color gallerySelectedOverrideColor: gallerySelectedOpt !== "" ? paint(gallerySelectedOpt) : "transparent"
+    readonly property color galleryOutlineOverrideColor: galleryOutlineOpt !== "" ? paint(galleryOutlineOpt) : "transparent"
+    readonly property color galleryCardOverrideColor: galleryCardOpt !== "" ? paint(galleryCardOpt) : "transparent"
+    readonly property color galleryDangerOverrideColor: galleryDangerOpt !== "" ? paint(galleryDangerOpt) : "transparent"
+    readonly property bool galleryPrimaryExplicit: galleryReadable(galleryPrimaryOverrideColor)
+
+    readonly property color galleryFg: galleryReadable(galleryFgOverrideColor) ? galleryFgOverrideColor
+        : systemPalette ? schemeColor("onSurface")
         : galleryDark ? galleryLightInk : galleryDarkInk
-    readonly property color galleryFgDim: Qt.tint(gallerySurface, stateLayer(galleryFg, 0.78))
+    readonly property color galleryFgDim: galleryReadable(galleryMutedOverrideColor) ? galleryMutedOverrideColor
+        : Qt.tint(gallerySurface, stateLayer(galleryFg, 0.78))
     readonly property color galleryFgDisabled: stateLayer(galleryFg, 0.45)
     readonly property color galleryContainer: systemPalette ? schemeColor("surfaceContainer")
         : Qt.tint(gallerySurface, stateLayer(galleryFg, 0.05))
-    readonly property color galleryFrame: systemPalette ? schemeColor("viewSurface")
+    readonly property color galleryFrame: galleryCardOverrideColor.a > 0 ? Qt.tint(gallerySurface, galleryCardOverrideColor)
+        : systemPalette ? schemeColor("viewSurface")
         : Qt.tint(gallerySurface, stateLayer(galleryDark ? galleryLightInk : galleryPaper, galleryDark ? 0.09 : 0.75))
     readonly property color galleryCountBg: Qt.tint(galleryContainer, stateLayer(galleryFg, 0.08))
     readonly property color galleryPlaceholder: Qt.tint(galleryFrame, stateLayer(galleryFg, 0.06))
-    readonly property color galleryOutline: systemPalette ? schemeColor("outlineVariant")
+    readonly property color galleryOutline: galleryOutlineOverrideColor.a > 0 ? galleryOutlineOverrideColor
+        : systemPalette ? schemeColor("outlineVariant")
         : stateLayer(galleryFg, 0.18)
     readonly property color galleryControlOutline: stateLayer(galleryFg, 0.48)
-    readonly property color galleryAccent: systemPalette ? schemeColor("primary") : clipColor
-    readonly property color galleryPrimary: withContrast(
-        systemPalette ? galleryAccent : ropeColor, galleryContainer, 3.8)
-    readonly property color gallerySelected: Qt.tint(galleryContainer, stateLayer(galleryPrimary, 0.16))
-    readonly property color galleryHover: stateLayer(galleryFg, 0.08)
-    readonly property color galleryDangerFill: systemPalette ? schemeColor("error")
+    readonly property color galleryAccent: galleryPrimaryExplicit ? galleryPrimaryOverrideColor
+        : systemPalette ? schemeColor("primary") : clipColor
+    readonly property color galleryPrimary: galleryPrimaryExplicit
+        ? withContrast(galleryPrimaryOverrideColor, galleryContainer, 3.8)
+        : withContrast(systemPalette ? galleryAccent : ropeColor, galleryContainer, 3.8)
+    readonly property color gallerySelected: gallerySelectedOverrideColor.a > 0 ? gallerySelectedOverrideColor
+        : Qt.tint(galleryContainer, stateLayer(galleryPrimary, 0.16))
+    readonly property color galleryHover: galleryHoverOverrideColor.a > 0 ? galleryHoverOverrideColor
+        : stateLayer(galleryFg, 0.08)
+    readonly property color galleryDangerFill: galleryDangerOverrideColor.a > 0 ? galleryDangerOverrideColor
+        : systemPalette ? schemeColor("error")
         : galleryDark ? "#ffb4ab" : "#a52620"
     readonly property color galleryOnPrimary: contrastingInk(galleryPrimary)
     readonly property color galleryOnDanger: contrastingInk(galleryDangerFill)
@@ -149,6 +179,27 @@ Item {
 
     function stateLayer(color, opacity) {
         return Qt.rgba(color.r, color.g, color.b, opacity);
+    }
+
+    // 显式指定的角色色必须是实色且在各态底面上达到 4.5，否则退回自动派生。
+    function galleryReadable(color) {
+        if (color.a < 0.999)
+            return false;
+        if (contrastRatio(color, gallerySurface) < 4.5)
+            return false;
+        if (galleryHoverOverrideColor.a > 0
+                && contrastRatio(color, Qt.tint(gallerySurface, galleryHoverOverrideColor)) < 4.5)
+            return false;
+        if (gallerySelectedOverrideColor.a > 0
+                && contrastRatio(color, Qt.tint(gallerySurface, gallerySelectedOverrideColor)) < 4.5)
+            return false;
+        return true;
+    }
+
+    function contrastRatio(a, b) {
+        var la = relativeLuminance(a) + 0.05;
+        var lb = relativeLuminance(b) + 0.05;
+        return la > lb ? la / lb : lb / la;
     }
 
     function relativeLuminance(color) {
@@ -315,8 +366,17 @@ Item {
         hintFg = liveOmarchyPalette ? schemeColor("onSurface") : paint(s.hint.fg);
         hintBorderOn = liveOmarchyPalette || String(s.hint.border || "") !== "";
         hintBorder = liveOmarchyPalette ? schemeColor("outlineVariant") : hintBorderOn ? paint(s.hint.border) : "transparent";
-        var gbg = (s.gallery && s.gallery.bg) ? s.gallery.bg : "#F6F1E7";
+        var g = s.gallery || {};
+        var gbg = g.bg ? g.bg : "#F6F1E7";
         galleryBg = paint(gbg);
+        galleryFgOpt = String(g.fg || "");
+        galleryMutedOpt = String(g.muted || "");
+        galleryPrimaryOpt = String(g.primary || "");
+        galleryHoverOpt = String(g.hover || "");
+        gallerySelectedOpt = String(g.selected || "");
+        galleryOutlineOpt = String(g.outline || "");
+        galleryCardOpt = String(g.card || "");
+        galleryDangerOpt = String(g.danger || "");
         rev++;
     }
 

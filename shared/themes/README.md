@@ -45,6 +45,7 @@ qs ipc -p <系图 linux 目录> call xitu nextTheme
 - `frame.photoRadius`：照片圆角。
 - `hint.bg` / `fg` / `border`：绳子上没有照片时「截图会挂在这里」胶囊的底色、字色、描边。描边空字符串表示不描，有颜色时描 1 像素。
 - `gallery.bg`：图库浮动面板的底色。缺了就用 `#F6F1E7`（原来整窗的底色）。面板圆角、描边和投影不在主题里。
+- `gallery` 的可选角色色：`fg`（主文字）、`muted`（次要文字，Windows 的 `Muted`）、`primary`（强调/链接，Linux 同步用于选中态）、`hover`、`selected`、`outline`（描边/分隔线）、`card`（卡片底色，半透明会叠在 `gallery.bg` 上）、`cardMuted`（卡片上的次要文字，Windows）、`danger`（危险/删除色）。不写、颜色无效或文字色在 `gallery.bg`/`hover`/`selected` 上对比度不足 4.5 时，退回原来的自动派生配色；系统调色板（omarchy / caelestia / KDE）生效时，底色仍以系统 surface 为准，其余显式角色色优先。
 
 颜色字符串用 `#RRGGBB`、`#AARRGGBB`、`rgba(r,g,b,a)`、`"accent"` 或 `"accent-strong"`。`a` 是 0 到 1。
 
