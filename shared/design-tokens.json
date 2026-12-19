@@ -1,0 +1,21 @@
+{
+  "fonts": {
+    "display": "Alatsi",
+    "body": "Instrument Sans",
+    "mono": "Red Hat Mono"
+  },
+  "typography": {
+    "headline-lg": { "role": "display", "fontSize": 24, "fontWeight": 400, "lineHeight": 32, "letterSpacing": -0.25 },
+    "headline-sm": { "role": "display", "fontSize": 20, "fontWeight": 400, "lineHeight": 28, "letterSpacing": 0 },
+    "title-md": { "role": "body", "fontSize": 16, "fontWeight": 600, "lineHeight": 24, "letterSpacing": 0 },
+    "title-sm": { "role": "body", "fontSize": 14, "fontWeight": 600, "lineHeight": 20, "letterSpacing": 0.1 },
+    "body-md": { "role": "body", "fontSize": 14, "fontWeight": 400, "lineHeight": 20, "letterSpacing": 0.1 },
+    "body-sm": { "role": "body", "fontSize": 12, "fontWeight": 400, "lineHeight": 16, "letterSpacing": 0.2 },
+    "label-lg": { "role": "body", "fontSize": 14, "fontWeight": 500, "lineHeight": 20, "letterSpacing": 0.1 },
+    "label-md": { "role": "body", "fontSize": 12, "fontWeight": 500, "lineHeight": 16, "letterSpacing": 0.3 },
+    "label-sm": { "role": "mono", "fontSize": 12, "fontWeight": 500, "lineHeight": 16, "letterSpacing": 0.2 }
+  },
+  "rounded": { "sm": 4, "default": 8, "md": 12, "lg": 16, "xl": 24, "full": 9999 },
+  "spacing": { "xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 24, "2xl": 32 },
+  "motion": { "state-change": 120, "surface-enter": 220, "surface-exit": 160 }
+}

@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import "fonts.js" as F
 
 // 主题：内置 shared/themes/<id>.json（和 Windows 版共用），用户 ~/.local/share/Xitu/themes/<id>.json（同 id 用户优先）。
 // 颜色字面量在这里解析。"accent" 可以跟着一份外部 qml 里的 activeWorkspaceBackground，明暗看另一份
@@ -28,6 +29,7 @@ Item {
     property string gallerySelectedOpt: ""
     property string galleryOutlineOpt: ""
     property string galleryCardOpt: ""
+    property string galleryCardMutedOpt: ""
     property string galleryDangerOpt: ""
 
     property color accent: "#3D6FE0"
@@ -148,6 +150,10 @@ Item {
     readonly property color galleryFrame: galleryCardOverrideColor.a > 0 ? Qt.tint(gallerySurface, galleryCardOverrideColor)
         : systemPalette ? schemeColor("viewSurface")
         : Qt.tint(gallerySurface, stateLayer(galleryDark ? galleryLightInk : galleryPaper, galleryDark ? 0.09 : 0.75))
+    readonly property color galleryCardMutedOverrideColor: galleryCardMutedOpt !== "" ? paint(galleryCardMutedOpt) : "transparent"
+    readonly property color galleryCardMuted: galleryCardMutedOverrideColor.a >= 0.999
+        && contrastRatio(galleryCardMutedOverrideColor, galleryFrame) >= 4.5
+        ? galleryCardMutedOverrideColor : withContrast(galleryFgDim, galleryFrame, 4.5)
     readonly property color galleryCountBg: Qt.tint(galleryContainer, stateLayer(galleryFg, 0.08))
     readonly property color galleryPlaceholder: Qt.tint(galleryFrame, stateLayer(galleryFg, 0.06))
     readonly property color galleryOutline: galleryOutlineOverrideColor.a > 0 ? galleryOutlineOverrideColor
@@ -175,7 +181,24 @@ Item {
     readonly property color gallerySelectionFg: systemPalette ? schemeColor("onSelection") : galleryOnPrimary
     readonly property color galleryShadow: Qt.rgba(0, 0, 0, galleryDark ? 0.42 : 0.20)
     readonly property color galleryScrim: Qt.rgba(0, 0, 0, 0.32)
-    readonly property int galleryMotion: 150
+    // 首次 theme-current 异步返回之前也要能创建窗口。
+    readonly property var tokens: spec.designTokens || ({})
+    readonly property var spacing: tokens.spacing || ({ xs: 4, sm: 8, md: 12, lg: 16, xl: 24 })
+    readonly property var rounded: tokens.rounded || ({ "default": 8, md: 12, lg: 16 })
+    readonly property int galleryMotion: tokens.motion ? tokens.motion["state-change"] : 120
+    readonly property int surfaceEnter: tokens.motion ? tokens.motion["surface-enter"] : 220
+    readonly property int surfaceExit: tokens.motion ? tokens.motion["surface-exit"] : 160
+
+    function textFont(name) {
+        var style = tokens.typography && tokens.typography[name];
+        if (!style) return Qt.font({ family: F.ui, pixelSize: 14 });
+        return Qt.font({
+            family: F.family(tokens.fonts[style.role], style.role),
+            pixelSize: style.fontSize,
+            weight: style.fontWeight,
+            letterSpacing: style.letterSpacing
+        });
+    }
 
     function stateLayer(color, opacity) {
         return Qt.rgba(color.r, color.g, color.b, opacity);
@@ -376,6 +399,7 @@ Item {
         gallerySelectedOpt = String(g.selected || "");
         galleryOutlineOpt = String(g.outline || "");
         galleryCardOpt = String(g.card || "");
+        galleryCardMutedOpt = String(g.cardMuted || "");
         galleryDangerOpt = String(g.danger || "");
         rev++;
     }

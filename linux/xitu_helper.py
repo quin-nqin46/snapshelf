@@ -79,7 +79,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-from xitu_lib import omarchy_palette, settings as _settings
+from xitu_lib import design_tokens, omarchy_palette, settings as _settings
 from xitu_lib.gallery import (FAVORITES, LABELS, MONTH_FOLDER, NAME_PATTERN,
                               _is_owned, _stamp_of, iter_owned_entries,
                               unique_named, unique_path)
@@ -1849,7 +1849,7 @@ def cmd_theme_current():
     if spec is None:
         log(f"当前主题 {tid} 不可用，退回默认")
         spec = default_theme()
-    emit_theme(spec)
+    emit_theme({**spec, "designTokens": design_tokens.load()})
     return 0
 
 
@@ -1868,7 +1868,7 @@ def cmd_theme_set(tid):
         print(f"没有主题 {tid}", file=sys.stderr)
         return 1
     set_setting("Theme", tid)
-    emit_theme(spec)
+    emit_theme({**spec, "designTokens": design_tokens.load()})
     log(f"切换主题 {tid}")
     return 0
 

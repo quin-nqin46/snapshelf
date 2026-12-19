@@ -20,4 +20,10 @@ function pick(available) {
     return "sans-serif";
 }
 
-var ui = pick(typeof Qt !== "undefined" && Qt.fontFamilies ? Qt.fontFamilies() : []);
+var availableFamilies = typeof Qt !== "undefined" && Qt.fontFamilies ? Qt.fontFamilies() : [];
+var ui = pick(availableFamilies);
+
+function family(name, role) {
+    if (availableFamilies.indexOf(name) >= 0) return name;
+    return role === "mono" ? "monospace" : ui;
+}

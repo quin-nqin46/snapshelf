@@ -92,8 +92,8 @@ PanelWindow {
         { "key": "file", "label": "文件" },
         { "key": "fav", "label": "收藏" },
     ]
-    readonly property int gridInset: 14
-    readonly property int gap: 10
+    readonly property int gridInset: galleryTheme.spacing.lg
+    readonly property int gap: galleryTheme.spacing.md
     readonly property int usableW: Math.max(1, Math.floor(listView.width - 2 * gridInset))
     readonly property int colCount: Math.max(1, Math.floor((usableW + gap) / (148 + gap)))
     readonly property int cardW: Math.floor((usableW - gap * (colCount - 1)) / colCount)
@@ -538,14 +538,14 @@ PanelWindow {
             target: win
             property: "panelScale"
             to: 1
-            duration: 220
+            duration: win.galleryTheme.surfaceEnter
             easing.type: Easing.OutCubic
         }
         NumberAnimation {
             target: win
             property: "panelOpacity"
             to: 1
-            duration: 220
+            duration: win.galleryTheme.surfaceEnter
             easing.type: Easing.OutCubic
         }
     }
@@ -556,14 +556,14 @@ PanelWindow {
             target: win
             property: "panelScale"
             to: 0.96
-            duration: 160
+            duration: win.galleryTheme.surfaceExit
             easing.type: Easing.InCubic
         }
         NumberAnimation {
             target: win
             property: "panelOpacity"
             to: 0
-            duration: 160
+            duration: win.galleryTheme.surfaceExit
             easing.type: Easing.InCubic
         }
         onFinished: if (!win.open && !win.suppressHide) win.finishHide()
@@ -667,9 +667,7 @@ PanelWindow {
                         y: 16
                         text: "图库"
                         color: win.galleryTheme.galleryFg
-                        font.family: F.ui
-                        font.pixelSize: 22
-                        font.weight: Font.DemiBold
+                        font: win.galleryTheme.textFont("headline-lg")
                     }
 
                     Flickable {
@@ -687,7 +685,7 @@ PanelWindow {
                             id: filterCol
                             x: 10
                             width: side.width - 20
-                            spacing: 4
+                            spacing: win.galleryTheme.spacing.xs
 
                             Repeater {
                                 model: win.filterList
@@ -697,7 +695,7 @@ PanelWindow {
                                     readonly property bool current: win.filterKey === modelData.key
                                     width: filterCol.width
                                     height: 40
-                                    radius: 20
+                                    radius: height / 2
                                     color: current ? win.galleryTheme.gallerySelected
                                         : navMouse.containsMouse ? win.galleryTheme.galleryHover : "transparent"
                                     Accessible.role: Accessible.RadioButton
@@ -723,15 +721,14 @@ PanelWindow {
                                         anchors.verticalCenter: parent.verticalCenter
                                         width: Math.max(24, countText.implicitWidth + 14)
                                         height: 22
-                                        radius: 11
+                                        radius: height / 2
                                         color: win.galleryTheme.galleryCountBg
                                         Text {
                                             id: countText
                                             anchors.centerIn: parent
                                             text: win.countOf(filterPill.modelData.key)
                                             color: win.galleryTheme.galleryFg
-                                            font.family: F.ui
-                                            font.pixelSize: 11
+                                            font: win.galleryTheme.textFont("label-md")
                                         }
                                     }
 
@@ -753,12 +750,12 @@ PanelWindow {
                         anchors.right: parent.right
                         anchors.bottom: parent.bottom
                         anchors.margins: 12
-                        spacing: 8
+                        spacing: win.galleryTheme.spacing.sm
 
                         Rectangle {
                             width: parent.width
                             height: storageCol.implicitHeight + 20
-                            radius: 12
+                            radius: win.galleryTheme.rounded.md
                             color: win.galleryTheme.galleryCountBg
                             Column {
                                 id: storageCol
@@ -769,17 +766,14 @@ PanelWindow {
                                 Text {
                                     text: "保存策略 · 总占用"
                                     color: win.galleryTheme.galleryFgDim
-                                    font.family: F.ui
-                                    font.pixelSize: 11
+                                    font: win.galleryTheme.textFont("body-sm")
                                 }
                                 Text {
                                     width: parent.width
                                     text: win.retention + " · " + Format.formatSize(win.occupied)
                                     elide: Text.ElideRight
                                     color: win.galleryTheme.galleryFg
-                                    font.family: F.ui
-                                    font.pixelSize: 13
-                                    font.weight: Font.DemiBold
+                                    font: win.galleryTheme.textFont("title-sm")
                                 }
                             }
                         }
@@ -826,9 +820,7 @@ PanelWindow {
                                 text: win.filterList[win.filterIndex()].label
                                 elide: Text.ElideRight
                                 color: win.galleryTheme.galleryFg
-                                font.family: F.ui
-                                font.pixelSize: 17
-                                font.weight: Font.DemiBold
+                                font: win.galleryTheme.textFont("title-md")
                             }
                             Text {
                                 width: parent.width
@@ -836,8 +828,7 @@ PanelWindow {
                                     : win.order.length + " 张图片"
                                 elide: Text.ElideRight
                                 color: win.galleryTheme.galleryFgDim
-                                font.family: F.ui
-                                font.pixelSize: 12
+                                font: win.galleryTheme.textFont("body-sm")
                             }
                         }
 
@@ -846,7 +837,7 @@ PanelWindow {
                             anchors.right: parent.right
                             anchors.rightMargin: win.gridInset
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: 6
+                            spacing: win.galleryTheme.spacing.sm
                             M3Button {
                                 theme: win.galleryTheme
                                 visible: win.selectedCount === 0 && win.order.length > 0
@@ -933,9 +924,7 @@ PanelWindow {
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: visible ? galleryRow.modelData.text : ""
                                 color: win.galleryTheme.galleryFgDim
-                                font.family: F.ui
-                                font.pixelSize: 13
-                                font.weight: Font.Medium
+                                font: win.galleryTheme.textFont("title-sm")
                                 Accessible.role: Accessible.Heading
                             }
 
@@ -960,8 +949,7 @@ PanelWindow {
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
                         color: win.galleryTheme.galleryFgDim
-                        font.family: F.ui
-                        font.pixelSize: 14
+                        font: win.galleryTheme.textFont("body-md")
                         text: win.filterKey === "all" ? "还没有图。截一张试试：" + win.capture : "这个分类还没有图片"
                     }
                 }
@@ -988,7 +976,7 @@ PanelWindow {
                     y: win.menuY
                     width: 196
                     height: menuCol.implicitHeight + 12
-                    radius: 12
+                    radius: win.galleryTheme.rounded.md
                     color: win.galleryTheme.galleryContainer
                     border.width: 1
                     border.color: win.galleryTheme.galleryOutline
@@ -1112,9 +1100,7 @@ PanelWindow {
                         Text {
                             text: "删除图片"
                             color: win.galleryTheme.galleryFg
-                            font.family: F.ui
-                            font.pixelSize: 20
-                            font.weight: Font.DemiBold
+                            font: win.galleryTheme.textFont("headline-sm")
                         }
 
                         Text {
@@ -1122,13 +1108,12 @@ PanelWindow {
                             text: win.confirmText
                             wrapMode: Text.Wrap
                             color: win.galleryTheme.galleryFgDim
-                            font.family: F.ui
-                            font.pixelSize: 14
+                            font: win.galleryTheme.textFont("body-md")
                         }
 
                         Row {
                             anchors.right: parent.right
-                            spacing: 8
+                            spacing: win.galleryTheme.spacing.sm
                             M3Button {
                                 theme: win.galleryTheme
                                 variant: "outlined"
@@ -1165,7 +1150,7 @@ PanelWindow {
         signal triggered()
         width: parent ? parent.width : 184
         height: 34
-        radius: 8
+        radius: win.galleryTheme.rounded.default
         color: rowHit.containsMouse && enabledRow ? win.galleryTheme.galleryHover : "transparent"
         Accessible.role: Accessible.MenuItem
         Accessible.name: menuRow.label
@@ -1217,7 +1202,7 @@ PanelWindow {
 
         Rectangle {
             anchors.fill: parent
-            radius: 12
+            radius: win.galleryTheme.rounded.lg
             color: thumb.on ? win.galleryTheme.gallerySelected
                 : thumb.hover ? Qt.tint(win.galleryTheme.galleryFrame, win.galleryTheme.galleryHover)
                 : win.galleryTheme.galleryFrame
@@ -1232,11 +1217,11 @@ PanelWindow {
                 anchors.right: parent.right
                 anchors.top: parent.top
                 anchors.bottom: caption.top
-                anchors.leftMargin: 8
-                anchors.rightMargin: 8
-                anchors.topMargin: 8
-                anchors.bottomMargin: 5
-                radius: 8
+                anchors.leftMargin: win.galleryTheme.spacing.sm
+                anchors.rightMargin: win.galleryTheme.spacing.sm
+                anchors.topMargin: win.galleryTheme.spacing.sm
+                anchors.bottomMargin: win.galleryTheme.spacing.xs
+                radius: win.galleryTheme.rounded.md
                 color: win.galleryTheme.galleryPlaceholder
 
                 Image {
@@ -1264,22 +1249,21 @@ PanelWindow {
                 anchors.left: photoFrame.left
                 anchors.right: photoFrame.right
                 anchors.bottom: parent.bottom
-                anchors.bottomMargin: 7
+                anchors.bottomMargin: win.galleryTheme.spacing.sm
                 height: 20
 
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
                     text: String(thumb.item.time).slice(11, 16)
-                    color: win.galleryTheme.galleryFgDim
-                    font.family: F.ui
-                    font.pixelSize: 12
+                    color: win.galleryTheme.galleryCardMuted
+                    font: win.galleryTheme.textFont("label-sm")
                 }
 
                 Rectangle {
                     anchors.right: parent.right
                     width: sourceText.implicitWidth + 12
                     height: parent.height
-                    radius: 10
+                    radius: height / 2
                     color: win.galleryTheme.galleryCountBg
                     visible: sourceText.text !== ""
                     Text {
@@ -1287,8 +1271,7 @@ PanelWindow {
                         anchors.centerIn: parent
                         text: thumb.item.source || ""
                         color: win.galleryTheme.galleryFg
-                        font.family: F.ui
-                        font.pixelSize: 11
+                        font: win.galleryTheme.textFont("label-md")
                     }
                 }
             }
@@ -1296,14 +1279,14 @@ PanelWindow {
             Row {
                 anchors.top: photoFrame.top
                 anchors.right: photoFrame.right
-                anchors.margins: 4
-                spacing: 4
+                anchors.margins: win.galleryTheme.spacing.xs
+                spacing: win.galleryTheme.spacing.xs
                 z: 1
 
                 Rectangle {
                     width: 26
                     height: 26
-                    radius: 13
+                    radius: height / 2
                     visible: opacity > 0
                     opacity: thumb.on ? 1 : 0
                     color: win.galleryTheme.galleryPrimary
@@ -1322,7 +1305,7 @@ PanelWindow {
                 Rectangle {
                     width: 26
                     height: 26
-                    radius: 13
+                    radius: height / 2
                     visible: thumb.item.favorite || thumb.hover
                     color: thumb.item.favorite ? win.galleryTheme.galleryPrimary
                         : starMouse.containsMouse ? win.galleryTheme.gallerySelected : win.galleryTheme.galleryFrame

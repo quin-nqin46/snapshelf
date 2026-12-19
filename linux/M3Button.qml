@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Controls
-import "fonts.js" as F
 
 Button {
     id: control
@@ -41,12 +40,10 @@ Button {
     implicitHeight: 38
     implicitWidth: Math.max(implicitHeight, implicitContentWidth + leftPadding + rightPadding)
     padding: 0
-    leftPadding: 12
-    rightPadding: 12
+    leftPadding: control.theme.spacing.md
+    rightPadding: control.theme.spacing.md
     hoverEnabled: true
-    font.family: F.ui
-    font.pixelSize: 13
-    font.weight: Font.DemiBold
+    font: control.theme.textFont("label-lg")
 
     contentItem: Text {
         text: control.text
