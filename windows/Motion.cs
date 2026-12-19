@@ -7,7 +7,7 @@ using System.Windows.Shapes;
 namespace Clothesline;
 
 /// 界面动效。装饰性动画尊重系统「客户区动画」开关；静止时不留无限循环。
-internal static class Motion
+internal static partial class Motion
 {
     public static bool Enabled => SystemParameters.ClientAreaAnimation;
 

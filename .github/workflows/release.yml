@@ -20,6 +20,7 @@ on:
       - ".github/scripts/windows-smoke.ps1"
       - "windows/**"
       - "shared/themes/**"
+      - "shared/design-tokens.json"
   workflow_dispatch:
     inputs:
       tag:

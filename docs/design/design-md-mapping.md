@@ -42,15 +42,13 @@
 
 **颜色/主题结构**
 - 主题 JSON 现已覆盖图库主色与交互角色；`DESIGN.md` 的其余 M3 角色（secondary/tertiary/error 各容器、inverse-*）仍没有字段，也暂无使用场景。
-- `gallery.cardMuted` 只在 Windows 生效（Linux 卡片文字复用 `fg`/`muted`）。
+- `gallery.cardMuted` 已在 Linux 与 Windows 双端同步生效（显式值对比度 ≥ 4.5 优先，不足时回退自动派生）。
 
 **排版**
-- `DESIGN.md` 定义 9 级字阶（Alatsi / Instrument Sans / Red Hat Mono，`label-sm` 12px）。
-- Linux 用 `linux/fonts.js` 从系统中文字体里挑一个默认 UI 字体，字号在 QML 里写死 11–22px；Windows WPF 同理。没有跨端字阶。
+- `shared/design-tokens.json` 已收拢 `DESIGN.md` 的 9 级字阶（`Alatsi` / `Instrument Sans` / `Red Hat Mono`，`label-sm` 12px）与角色映射；Linux（`ThemeEngine.textFont` + `fonts.js` 字体可用性回退）与 Windows（`DesignTokens` + `GalleryText`）已接入图库主要文本。
 
 **圆角 / 间距 / 动效**
-- 设计稿：卡片圆角 16px、缩略图 12px，间距 4/8 栅格，motion 120ms / 220ms / 160ms。
-- 代码：圆角在 QML/WPF 各处写死（8/10/12/13/18/20 等），Linux `galleryMotion: 150`、Windows `Motion.cs` 各自常量。
+- `shared/design-tokens.json` 已统一卡片圆角 16px、缩略图 12px、4/8 间距栅格及动效时长（120ms / 220ms / 160ms）；Linux（`ThemeEngine.qml` / `GalleryWindow.qml` / `M3Button.qml`）与 Windows（`DesignTokens.cs` / `Motion.cs` / `GalleryWindow.cs`）已接入并替换图库核心写死常量。
 
 **布局与交互（对照真机截图后的差异）**
 - 左侧分类导航（全部/截图/剪贴板/拖入/文件/收藏）、底部保存策略卡片与设置入口、按日期分组（今天）和右上角全选/关闭，现有图库已经具备，设计稿与之一致。
@@ -61,12 +59,10 @@
 ## 4. 后续改动
 
 1. ~~P1 扩展主题 schema~~（已完成）：可选 `gallery` 角色字段与对比度兜底已接入 Linux / Windows，`cobalt.json`、`cobalt-dark.json` 已带全套角色色。
-2. **P2 共享设计 token**：新增 `shared/design-tokens.json` 收拢字阶、圆角、间距、动效时长，QML 与 WPF 各写一层映射，逐步替换写死常量。
-3. **P3 功能对齐设计稿**：搜索/筛选工具栏、左侧导航 rail、右侧详情抽屉，逐项单独提 PR，避免和主题体系改动混在一起。
+2. ~~P2 共享设计 token~~（已完成）：新增 `shared/design-tokens.json` 收拢字阶、圆角、间距、动效时长，Linux（`xitu_lib/design_tokens.py` + `ThemeEngine.qml`）与 Windows（`DesignTokens.cs` + `Motion.cs`）双端接入并替换图库核心写死常量，同时在 Linux 补齐 `gallery.cardMuted`。
+3. **P3 功能对齐设计稿**：搜索/筛选工具栏、卡片悬浮快捷操作条、300px 右侧详情抽屉，逐项单独提 PR，避免和主题/token 体系改动混在一起。
 
 ## 5. 验证记录
 
-- `python -m pytest linux/tests -q`：309 passed（含新增的 gallery 角色字段归一化用例）。
-- `dotnet test windows/tests/Xitu.Tests`：256 passed（含显式角色覆盖、低对比度回退、透明叠色、cobalt 主题角色断言）。
-- 对比度复算：`cobalt.json` 的 `fg`/`muted`/`primary` 在 `#FAF8FF` / `#F3F3FE` / `#E8E7F2` 上最低 5.02；`cobalt-dark.json` 最低 8.37；`cardMuted` 9.36 / 9.60；`danger` 6.13 / 10.93。
-- 本机无 Qt/Quickshell；在 `quinn-linux` 用无头 Sway + Quickshell 跑了 `linux/tests/ui/drive.py`，切换 `cobalt` / `cobalt-dark` 截取图库，日志 QML 警告 0 行；浅色干净、深色无刺眼高亮，确认采用。
+- P2 本地验证：`python -m pytest linux/tests -q` 共 319 passed（含 `test_design_tokens.py` 10 项，覆盖文件缺失、异常字段回退、主题切换、字体回退与 `gallery.cardMuted` 对比度）；本机无 `dotnet` / Qt / Quickshell，Windows `dotnet test windows/tests/Xitu.Tests` 与 Linux CI 交由 PR GitHub Actions 验证。
+- P1 历史验证：`python -m pytest linux/tests -q`（309 passed）、`dotnet test windows/tests/Xitu.Tests`（256 passed）、对比度复算与 `quinn-linux` 无头 Sway + Quickshell 实测（0 行 QML 警告）。

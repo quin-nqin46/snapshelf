@@ -23,6 +23,8 @@ linux/layout.js
 linux/ui-format.js
 linux/xitu_helper.py
 shared/themes
+shared/design-tokens.json
+linux/xitu_lib/design_tokens.py
 linux/xitu_lib/__init__.py
 linux/xitu_lib/gallery.py
 linux/xitu_lib/omarchy_palette.py

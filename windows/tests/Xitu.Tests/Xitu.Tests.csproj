@@ -10,6 +10,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="..\..\..\shared\design-tokens.json" LogicalName="design-tokens.json" />
+    <Compile Include="..\..\DesignTokens.cs" Link="Linked\DesignTokens.cs" />
     <Compile Include="..\..\AppPaths.cs" Link="Linked\AppPaths.cs" />
     <Compile Include="..\..\AtomicFile.cs" Link="Linked\AtomicFile.cs" />
     <Compile Include="..\..\LibraryHashIndex.cs" Link="Linked\LibraryHashIndex.cs" />
