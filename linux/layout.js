@@ -164,7 +164,7 @@ function spring(response, dampingFraction) {
     return { k: omega * omega, c: 2 * dampingFraction * omega };
 }
 
-// ArrayBuffer → base64。拖放里的 image/* 字节经助手 stdin 进图库，QML 写不了二进制文件。
+// ArrayBuffer → base64。拖放里的 image/* 字节经助手进图库，QML 写不了二进制文件。
 function base64(buffer) {
     var bytes = new Uint8Array(buffer);
     var table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -182,6 +182,13 @@ function base64(buffer) {
         out += "=";
     }
     return out;
+}
+
+function dropFormats(drop) {
+    if (!drop || !drop.formats) return "";
+    var out = [];
+    for (var i = 0; i < drop.formats.length; i++) out.push(String(drop.formats[i]));
+    return out.join(", ");
 }
 
 // 拖放数据里取地址和图像字节（DrawerWindow 和 Caelestia 的 xitu 抽屉共用）。log 是记日志的函数。

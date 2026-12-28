@@ -4,9 +4,7 @@ import Quickshell.Io
 import "layout.js" as L
 
 // 系图的后台：绳上条目、图库导入、截图文件夹与剪贴板监听、图库窗口、ipc。
-// 不建抽屉或绳子窗口；界面由外面的壳（本目录 shell.qml，或 Caelestia 外壳的 xitu 模块）
-// 接 popRequested / peekRequested / toggleRequested 自己决定在哪块屏上显示。
-// dir 是本目录的真实路径；经软链接加载时 Qt.resolvedUrl 指向链接处，由外面传进来。
+// 统一由单个常驻 Python worker 进程通过 JSON-lines RPC 与推送事件驱动，避免高频起解释器。
 Scope {
     id: root
 
@@ -24,10 +22,11 @@ Scope {
     signal popRequested(string path, var screen)   // 新图到达：指定屏或聚焦屏展开
     signal peekRequested()             // 挂回几张：聚焦屏展开一会儿
     signal toggleRequested()           // 快捷键
-    signal quitRequested()             // ipc quit：独立运行时退出；并进 Caelestia 时不理，免得把整个外壳关掉
+    signal quitRequested()             // ipc quit：独立运行时退出；并进 Caelestia 时不理
 
     ThemeEngine {
         id: themeEngine
+        shell: root
         helper: root.helper
         pythonBin: root.pythonBin
         home: root.home
@@ -36,26 +35,35 @@ Scope {
     }
     property alias theme: themeEngine
 
-    // 聚焦屏、全屏判断（Hyprland / Sway / KWin / 其他 wlroots 系 / 兜底），见 Desktop.qml
     Desktop { id: desktop }
     property alias desktop: desktop
-    // 测试用：XITU_DEBUG_REVEAL=1 时每次放下 / 因全屏不放下绳子都记一行日志（没法截屏的桌面靠它判断）
     readonly property bool debugReveal: Quickshell.env("XITU_DEBUG_REVEAL") === "1"
     Component.onCompleted: log("桌面后端：" + desktop.kind)
 
     property int version: 0
     property int fallingCount: 0
     property bool restored: false
+    property bool restoreInFlight: false
+    property bool depsChecked: false
     property int libraryTick: 0
     property int activeShelfCount: 0
     readonly property bool shelfActive: activeShelfCount > 0 || gallery.visible
-    property bool pruneReady: false
+
+    // ---- 常驻 worker RPC 状态 ----
+    property bool workerReady: false
+    property int workerDelay: 1000
+    property int rpcSeq: 0
+    property var pendingRpc: ({})
+    property var workerQueue: []
+
     property bool prunePending: false
     property bool pruneQueued: false
     property int pruneVersion: -1
-    property int pruneDelay: 1000
-    // 同一路径可能有多个并行收藏任务，每次退出只移除一项。
     property var movingPaths: []
+    property var pendingSavePaths: null
+    property bool saveInFlight: false
+    property bool sweepInFlight: false
+    property bool libRootInFlight: false
 
     onToggleRequested: checkMissing()
     onPeekRequested: checkMissing()
@@ -70,23 +78,106 @@ Scope {
         }
     }
 
+    function rpc(cmd, args, onOk, onErr) {
+        var id = ++rpcSeq;
+        pendingRpc[id] = { onOk: onOk || null, onErr: onErr || null };
+        var line = JSON.stringify({ id: id, cmd: cmd, args: args || {} }) + "\n";
+        if (workerReady && workerProc.running) {
+            workerProc.write(line);
+        } else {
+            workerQueue.push({ id: id, line: line });
+            if (!workerProc.running && !restartWorker.running) workerProc.running = true;
+        }
+        return id;
+    }
+
+    function flushWorkerQueue() {
+        if (!workerReady || !workerProc.running || workerQueue.length === 0) return;
+        var q = workerQueue;
+        workerQueue = [];
+        for (var i = 0; i < q.length; i++) workerProc.write(q[i].line);
+    }
+
+    function handleWorkerLine(line) {
+        var msg;
+        try { msg = JSON.parse(line); }
+        catch (e) {
+            root.log("常驻助手响应无效，重启助手");
+            workerReady = false;
+            workerProc.signal(9);
+            return;
+        }
+        if (!msg || typeof msg !== "object") return;
+        workerDelay = 1000;
+        if (msg.event === "hang") {
+            if (msg.path) root.hang(msg.path, false);
+            return;
+        }
+        if (msg.event === "log") {
+            if (msg.message) root.log(msg.message);
+            return;
+        }
+        if (msg.id === undefined || msg.id === null) return;
+        var cb = pendingRpc[msg.id];
+        delete pendingRpc[msg.id];
+        if (!cb) return;
+        if (msg.ok) {
+            if (cb.onOk) cb.onOk(msg.result);
+        } else {
+            if (cb.onErr) cb.onErr(msg.error || "");
+            else if (msg.error) root.log(msg.error);
+        }
+    }
+
     function checkMissing() {
         if (!restored) return;
         var paths = livePaths().filter(path => movingPaths.indexOf(path) < 0);
         if (paths.length === 0) return;
-        if (!pruneProc.running) {
+        if (!workerProc.running || !workerReady || prunePending) {
             pruneQueued = true;
-            if (!restartPrune.running) pruneProc.running = true;
-            return;
-        }
-        if (!pruneReady || prunePending) {
-            pruneQueued = true;
+            if (!workerProc.running && !restartWorker.running) workerProc.running = true;
             return;
         }
         pruneVersion = version;
         prunePending = true;
         pruneTimeout.restart();
-        pruneProc.write(JSON.stringify(paths) + "\n");
+        rpc("missing", { paths: paths }, gone => {
+            if (!root.prunePending) return;
+            pruneTimeout.stop();
+            root.prunePending = false;
+            if (!Array.isArray(gone)) {
+                root.log("缺失检查响应无效，重启助手");
+                root.workerReady = false;
+                root.pruneQueued = true;
+                workerProc.signal(9);
+                return;
+            }
+            if (root.pruneVersion !== root.version) {
+                root.pruneQueued = true;
+            } else {
+                var removed = false;
+                for (var i = 0; i < gone.length; i++) {
+                    if (root.movingPaths.indexOf(gone[i]) >= 0) continue;
+                    root.log("文件不见了，取下 " + gone[i]);
+                    root.takeOffPath(gone[i]);
+                    removed = true;
+                }
+                if (removed) {
+                    root.version++;
+                    root.save();
+                }
+            }
+            if (root.pruneQueued) {
+                root.pruneQueued = false;
+                root.checkMissing();
+            }
+        }, () => {
+            pruneTimeout.stop();
+            if (root.prunePending) {
+                root.prunePending = false;
+                root.pruneQueued = true;
+            }
+        });
     }
 
     ListModel { id: lineModel }
@@ -113,23 +204,20 @@ Scope {
     }
 
     // 单写者串行保存 state.json：合并连续触发的快照，保证最新状态原子落盘且不乱序。
-    property var pendingSavePaths: null
-    Process {
-        id: stateSaveProc
-        stderr: StdioCollector {
-            onStreamFinished: if (text.trim() !== "") root.log(text.trim())
-        }
-        onExited: {
-            if (root.pendingSavePaths !== null) root.flushSave();
-        }
-    }
-
     function flushSave() {
-        if (stateSaveProc.running || pendingSavePaths === null) return;
+        if (saveInFlight || pendingSavePaths === null) return;
         var snapshot = pendingSavePaths;
         pendingSavePaths = null;
-        stateSaveProc.command = [root.pythonBin, root.helper, "save-state"].concat(snapshot);
-        stateSaveProc.running = true;
+        saveInFlight = true;
+        rpc("save-state", { paths: snapshot }, () => {
+            root.saveInFlight = false;
+            if (root.pendingSavePaths !== null) root.flushSave();
+        }, err => {
+            root.saveInFlight = false;
+            if (err) root.log(err);
+            if (root.pendingSavePaths === null) root.pendingSavePaths = snapshot;
+            if (root.workerReady) root.flushSave();
+        });
     }
 
     function save() {
@@ -194,7 +282,6 @@ Scope {
         checkMissing();
     }
 
-    // 清空绳子（Windows 托盘「清空绳子」）。文件留在图库。
     function clear() {
         var live = livePaths();
         if (live.length === 0) return;
@@ -221,31 +308,19 @@ Scope {
         checkMissing();
     }
 
-    function copyFile(path) { checkMissing(); Quickshell.execDetached([root.pythonBin, helper, "copy", path]); }
+    function copyFile(path) { checkMissing(); rpc("copy", { path: path }); }
     function openFile(path) { checkMissing(); Quickshell.execDetached(["xdg-open", path]); }
-    function revealFile(path) { checkMissing(); Quickshell.execDetached([root.pythonBin, helper, "reveal", path]); }
+    function revealFile(path) { checkMissing(); rpc("reveal", { path: path }); }
 
-    // 另存为：助手弹 zenity / kdialog 的保存对话框，复制一份过去（同 Windows GrabArea.SaveAs）
-    function saveAs(path) { checkMissing(); saveAsJob.createObject(root, { file: path }); }
-
-    Component {
-        id: saveAsJob
-        Process {
-            id: saveProc
-            property string file
-            running: true
-            command: [root.pythonBin, root.helper, "save-as", file]
-            stdout: StdioCollector { onStreamFinished: if (text.trim() !== "") root.log("另存为 " + text.trim()) }
-            stderr: StdioCollector {
-                onStreamFinished: {
-                    var msg = text.trim();
-                    if (msg === "") return;
-                    root.log(msg);
-                    Quickshell.execDetached(["notify-send", "-a", "系图", "另存为", msg]);
-                }
-            }
-            onExited: saveProc.destroy()
-        }
+    function saveAs(path) {
+        checkMissing();
+        rpc("save-as", { path: path }, out => {
+            if (out) root.log("另存为 " + out);
+        }, msg => {
+            if (!msg) return;
+            root.log(msg);
+            Quickshell.execDetached(["notify-send", "-a", "系图", "另存为", msg]);
+        });
     }
 
     // ---- 编辑：同 Windows 长按 / 「用画图编辑」。编辑器存回原文件后刷新卡片缩略图 ----
@@ -264,25 +339,11 @@ Scope {
 
     function editFile(path) {
         checkMissing();
-        editJob.createObject(root, { file: path });
+        rpc("edit", { path: path }, name => { if (name) root.log("编辑器 " + name); });
         if (editWatches[path]) { editWatches[path].restartLife(); return; }
         editWatches[path] = editWatch.createObject(root, { file: path });
     }
 
-    Component {
-        id: editJob
-        Process {
-            id: editProc
-            property string file
-            running: true
-            command: [root.pythonBin, root.helper, "edit", file]
-            stdout: StdioCollector { onStreamFinished: if (text.trim() !== "") root.log("编辑器 " + text.trim()) }
-            stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") root.log(text.trim()) }
-            onExited: editProc.destroy()
-        }
-    }
-
-    // 盯着图片所在的文件夹（编辑器常先写临时文件再改名），名字对上就刷新。一小时后不再盯
     Component {
         id: editWatch
         Scope {
@@ -298,7 +359,6 @@ Scope {
                     onRead: line => { if (line === watchScope.baseName) settle.restart(); }
                 }
             }
-            // 编辑器一次保存可能连写几下，停 300 毫秒再刷新
             Timer { id: settle; interval: 300; onTriggered: root.bumpThumb(watchScope.file) }
             Timer {
                 id: life
@@ -312,7 +372,6 @@ Scope {
         }
     }
 
-    // 收藏移动之后绳上的路径要跟着改，否则卡片还指着旧文件。tick 为 false 时先不通知图库，一批做完再通知。
     function relocate(oldPath, newPath, tick, deferSave) {
         var changed = false;
         if (newPath && oldPath !== newPath) {
@@ -343,15 +402,64 @@ Scope {
             movingPaths.push(pairs[i].path);
             items.push({ path: pairs[i].path, want: !!pairs[i].want });
         }
-        favJob.createObject(root, { payload: JSON.stringify(items) });
+        function finish(results) {
+            var changed = false;
+            try {
+                if (Array.isArray(results)) {
+                    for (var i = 0; i < results.length; i++) {
+                        var item = results[i];
+                        if (item && item.ok && item["new"] && root.relocate(item.old, item["new"], false, true))
+                            changed = true;
+                        else if (item && !item.ok && item.error)
+                            root.log(item.error);
+                    }
+                }
+            } finally {
+                for (var j = 0; j < items.length; j++) {
+                    var index = root.movingPaths.indexOf(items[j].path);
+                    if (index >= 0) root.movingPaths.splice(index, 1);
+                }
+                if (changed) {
+                    root.version++;
+                    if (root.restored) root.save();
+                }
+                root.libraryTick++;
+            }
+        }
+        rpc("favorite-batch", { items: items }, finish, err => {
+            if (err) root.log("favorite-batch 失败：" + err);
+            finish(null);
+        });
     }
 
     function trashOwned(paths) {
         if (!paths || paths.length === 0) return;
-        trashJob.createObject(root, { payload: JSON.stringify(paths) });
+        function finish(results) {
+            var changed = false;
+            try {
+                if (Array.isArray(results)) {
+                    for (var i = 0; i < results.length; i++) {
+                        var item = results[i];
+                        if (item && item.ok && item.path && root.takeOffPath(item.path))
+                            changed = true;
+                        else if (item && !item.ok && item.error)
+                            root.log(item.error);
+                    }
+                }
+            } finally {
+                if (changed) {
+                    root.version++;
+                    root.save();
+                }
+                root.libraryTick++;
+            }
+        }
+        rpc("trash-batch", { paths: paths }, finish, err => {
+            if (err) root.log("trash-batch 失败：" + err);
+            finish(null);
+        });
     }
 
-    // 挂回绳上。已经在绳上的跳过，最后统一展开一次。
     function hangBack(paths) {
         for (var i = 0; i < paths.length; i++) hang(paths[i], true);
         checkMissing();
@@ -364,9 +472,7 @@ Scope {
     }
     function showGallery(screen) { checkMissing(); gallery.showOn(screen); }
     function closeGallery() { gallery.requestClose(); }
-    // 设置是普通窗口，图库浮层在它上面一层，先关图库
     function openSettings() { gallery.requestClose("settings"); settingsWin.show(); }
-
     function popNew(path, screen) { popRequested(path, screen || null); }
 
     Component {
@@ -385,32 +491,7 @@ Scope {
         }
     }
 
-    // 把一个文件交给助手进图库，成功后挂上
-    Component {
-        id: importJob
-        Process {
-            property string file
-            property string source
-            property bool fromFolder: false
-            property bool created: false
-            running: true
-            command: fromFolder ? [root.pythonBin, root.helper, "auto-import", file].concat(created ? ["--created"] : [])
-                          : [root.pythonBin, root.helper, "import", file, source]
-            stdout: StdioCollector {
-                onStreamFinished: {
-                    var p = text.trim();
-                    if (p !== "") root.hang(p, false);
-                }
-            }
-            stderr: StdioCollector {
-                onStreamFinished: if (text.trim() !== "") root.log(text.trim());
-            }
-            onExited: destroy()
-        }
-    }
-
     // ---- 自带截图：Ctrl+Shift+A 的桌面绑定调用 ipc capture ----
-    // 壳把 flyHandler 设成一个函数(shot, screen) → bool：接手飞行就返回 true，落地后自己调 hang
     property var flyHandler: null
     property bool capturePending: false
     property string captureScreenName: ""
@@ -538,50 +619,9 @@ Scope {
     }
 
     function importFile(file, source, fromFolder, created) {
-        importJob.createObject(root, { file: file, source: source, fromFolder: !!fromFolder, created: !!created });
-    }
-
-    Component {
-        id: fetchJob
-        Process {
-            property string url
-            running: true
-            command: [root.pythonBin, root.helper, "fetch", url]
-            stdout: StdioCollector {
-                onStreamFinished: {
-                    var p = text.trim();
-                    if (p !== "") root.hang(p, false);
-                }
-            }
-            stderr: StdioCollector {
-                onStreamFinished: if (text.trim() !== "") root.log(text.trim());
-            }
-            onExited: destroy()
-        }
-    }
-
-    Component {
-        id: b64Job
-        Process {
-            property string payload
-            stdinEnabled: true
-            running: true
-            command: [root.pythonBin, root.helper, "import-b64", "拖入"]
-            stdout: StdioCollector {
-                onStreamFinished: {
-                    var p = text.trim();
-                    if (p !== "") root.hang(p, false);
-                }
-            }
-            stderr: StdioCollector {
-                onStreamFinished: if (text.trim() !== "") root.log(text.trim());
-            }
-            onStarted: {
-                write(payload);
-                stdinEnabled = false;
-            }
-            onExited: destroy()
-        }
+        rpc("import", { path: file, source: source || "文件", auto: !!fromFolder, created: !!created }, p => {
+            if (p) root.hang(p, false);
+        });
     }
 
     function isImagePath(path) {
@@ -595,8 +635,8 @@ Scope {
     }
 
     // 拖进绳子的一批地址。有本地图片就只进那些；否则图片网址走 fetch；
-    // 都没有再收 image/* 字节。返回有没有收下一件。
-    function ingestDrop(urls, b64) {
+    // 都没有再惰性读取 image/* 字节（避免命中本地文件或图片网址时白做 Base64）。
+    function ingestDrop(urls, b64OrFn) {
         var files = [];
         var remote = [];
         var dataB64 = "";
@@ -627,20 +667,21 @@ Scope {
         if (imageRemote.length > 0) {
             for (var a = 0; a < imageRemote.length; a++) {
                 log("拖入网址 " + imageRemote[a]);
-                fetchJob.createObject(root, { url: imageRemote[a] });
+                rpc("fetch", { url: imageRemote[a] }, p => { if (p) root.hang(p, false); });
             }
             return true;
         }
+        var b64 = typeof b64OrFn === "function" ? b64OrFn() : (b64OrFn || "");
         var payload = b64 || dataB64;
         if (payload !== "") {
             log("拖入图像数据");
-            b64Job.createObject(root, { payload: payload });
+            rpc("import-b64", { source: "拖入", payload: payload }, p => { if (p) root.hang(p, false); });
             return true;
         }
         if (remote.length > 0) {
             for (var b = 0; b < remote.length; b++) {
                 log("拖入网址 " + remote[b]);
-                fetchJob.createObject(root, { url: remote[b] });
+                rpc("fetch", { url: remote[b] }, p => { if (p) root.hang(p, false); });
             }
             return true;
         }
@@ -648,136 +689,50 @@ Scope {
     }
 
     function openLibrary() {
-        if (libRoot.running) return;
-        libRoot.running = true;
+        if (libRootInFlight) return;
+        libRootInFlight = true;
+        rpc("library-root", {}, p => {
+            root.libRootInFlight = false;
+            if (p) Quickshell.execDetached(["sh", "-c", "mkdir -p \"$1\" && exec xdg-open \"$1\"", "sh", p]);
+        }, () => { root.libRootInFlight = false; });
     }
 
-    // ---- 启动：恢复上次绳上的照片 ----
+    // ---- 统一常驻助手（含截图目录与剪贴板监听 + 所有图库/状态/主题/设置 RPC） ----
     Process {
+        id: workerProc
         running: true
-        command: [root.pythonBin, root.helper, "load-state"]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                var lines = text.split("\n");
-                for (var i = 0; i < lines.length; i++)
-                    if (lines[i].trim() !== "") root.hang(lines[i], true);
-                root.restored = true;
-                root.log("恢复 " + root.livePaths().length + " 张");
-            }
-        }
-    }
-
-    // ---- 启动时查一遍依赖：缺必需的（wl-clipboard、inotify-tools 等）弹一次通知，见 xitu_helper.py check-deps ----
-    Process {
-        running: true
-        command: [root.pythonBin, root.helper, "check-deps", "--notify"]
-    }
-
-    // ---- 截图文件夹：新文件进图库并挂上 ----
-    Process {
-        id: folderWatch
-        running: true
-        // 文件夹由助手定（XITU_SCREENSHOT_DIR、XDG_SCREENSHOTS_DIR，或「图片」下的 Screenshots / 屏幕截图 和「图片」根目录），
-        // 只盯已有的，不替用户建文件夹。见 xitu_helper.py screenshot-dirs / watch-shots
-        command: [root.pythonBin, root.helper, "run", root.pythonBin, root.helper, "watch-shots"]
-        stdout: SplitParser {
-            onRead: line => {
-                // 走 auto-import：设置 Collect 为 own 时助手不收。
-                // 优先解析 JSON 事件 {"event","path"}，并兼容旧版 "EVENT\tpath" 或纯路径。
-                var event = "";
-                var path = line;
-                if (line.length > 0 && line.charAt(0) === "{") {
-                    try {
-                        var ev = JSON.parse(line);
-                        event = String(ev.event || "");
-                        path = String(ev.path || "");
-                    } catch (e) {
-                        return;
-                    }
-                } else {
-                    var sep = line.indexOf("\t");
-                    if (sep >= 0) {
-                        event = line.slice(0, sep);
-                        path = line.slice(sep + 1);
-                    }
-                }
-                if (/\.(png|jpe?g|webp)$/i.test(path)) root.importFile(path, "截图", true, event === "CREATE");
-            }
-        }
-        onExited: restartFolder.start()
-    }
-    Timer { id: restartFolder; interval: 5000; onTriggered: folderWatch.running = true }
-
-    // ---- 剪贴板：每次变化助手看一眼，是图片（且不是自己刚复制的、不带文字格式）才进图库 ----
-    Process {
-        id: clipWatch
-        running: true
-        command: [root.pythonBin, root.helper, "run", "wl-paste", "--watch", root.pythonBin, root.helper, "clip"]
-        stdout: SplitParser {
-            // wl-paste --watch 一启动就会对现有内容跑一次，那张不算新截图
-            onRead: line => { if (clipArmed.armed) root.hang(line, false); }
-        }
-        onExited: restartClip.start()
-    }
-    Timer { id: restartClip; interval: 5000; onTriggered: { clipArmed.armed = false; clipArmed.restart(); clipWatch.running = true; } }
-    Timer { id: clipArmed; property bool armed: false; interval: 2000; running: true; onTriggered: armed = true }
-
-    // ---- 文件被删或移走：从绳上取下（常驻助手，展开或操作时立即查，隐藏时 60 秒兜底） ----
-    Timer {
-        id: pruneTimer
-        interval: root.shelfActive ? 3000 : 60000
-        running: root.restored
-        repeat: true
-        onTriggered: root.checkMissing()
-    }
-    Process {
-        id: pruneProc
-        running: root.restored
         stdinEnabled: true
-        command: [root.pythonBin, root.helper, "run", root.pythonBin, root.helper, "missing-daemon"]
+        command: [root.pythonBin, root.helper, "worker", "--watch"]
         stdout: SplitParser {
-            onRead: line => {
-                if (!root.prunePending) return;
-                pruneTimeout.stop();
-                root.prunePending = false;
-                var gone;
-                try {
-                    gone = JSON.parse(line);
-                } catch (e) {
-                    gone = null;
-                }
-                if (!Array.isArray(gone)) {
-                    root.log("缺失检查响应无效，重启助手");
-                    root.pruneReady = false;
-                    root.pruneQueued = true;
-                    pruneProc.signal(9);
-                    return;
-                }
-                root.pruneDelay = 1000;
-                if (root.pruneVersion !== root.version) {
-                    root.pruneQueued = true;
-                } else {
-                    var removed = false;
-                    for (var i = 0; i < gone.length; i++) {
-                        if (root.movingPaths.indexOf(gone[i]) >= 0) continue;
-                        root.log("文件不见了，取下 " + gone[i]);
-                        root.takeOffPath(gone[i]);
-                        removed = true;
-                    }
-                    if (removed) {
-                        root.version++;
-                        root.save();
-                    }
-                }
-                if (root.pruneQueued) {
-                    root.pruneQueued = false;
-                    root.checkMissing();
-                }
-            }
+            onRead: line => root.handleWorkerLine(line)
+        }
+        stderr: StdioCollector {
+            onStreamFinished: if (text.trim() !== "") root.log(text.trim())
         }
         onStarted: {
-            root.pruneReady = true;
-            root.prunePending = false;
+            root.workerReady = true;
+            root.flushWorkerQueue();
+            if (!root.restored && !root.restoreInFlight) {
+                root.restoreInFlight = true;
+                root.rpc("load-state", {}, paths => {
+                    root.restoreInFlight = false;
+                    if (Array.isArray(paths)) {
+                        for (var i = 0; i < paths.length; i++)
+                            if (String(paths[i]).trim() !== "") root.hang(paths[i], true);
+                    }
+                    root.restored = true;
+                    root.log("恢复 " + root.livePaths().length + " 张");
+                }, err => {
+                    root.restoreInFlight = false;
+                    if (err) root.log("恢复状态失败：" + err);
+                    root.restored = true;
+                });
+            }
+            if (!root.depsChecked) {
+                root.depsChecked = true;
+                root.rpc("check-deps", { notify: true });
+            }
+            if (root.pendingSavePaths !== null) root.flushSave();
             if (root.pruneQueued) {
                 root.pruneQueued = false;
                 root.checkMissing();
@@ -785,16 +740,47 @@ Scope {
         }
         onExited: (exitCode, exitStatus) => {
             pruneTimeout.stop();
-            root.pruneReady = false;
-            if (root.prunePending) root.pruneQueued = true;
-            root.prunePending = false;
-            if (!root.restored) return;
-            root.log("缺失检查助手退出 (" + exitCode + "/" + exitStatus + ")，" + root.pruneDelay + " ms 后重试");
-            restartPrune.interval = root.pruneDelay;
-            restartPrune.restart();
-            root.pruneDelay = Math.min(60000, root.pruneDelay * 2);
+            root.workerReady = false;
+            if (root.prunePending) {
+                root.prunePending = false;
+                root.pruneQueued = true;
+            }
+            root.saveInFlight = false;
+            root.restoreInFlight = false;
+            root.sweepInFlight = false;
+            root.libRootInFlight = false;
+            var queuedIds = {};
+            for (var i = 0; i < root.workerQueue.length; i++) queuedIds[root.workerQueue[i].id] = true;
+            var stale = root.pendingRpc;
+            root.pendingRpc = {};
+            for (var id in stale) {
+                if (queuedIds[id]) {
+                    root.pendingRpc[id] = stale[id];
+                } else if (stale[id] && stale[id].onErr) {
+                    stale[id].onErr("常驻助手已重启");
+                }
+            }
+            root.log("常驻助手退出 (" + exitCode + "/" + exitStatus + ")，" + root.workerDelay + " ms 后重试");
+            restartWorker.interval = root.workerDelay;
+            restartWorker.restart();
+            root.workerDelay = Math.min(60000, root.workerDelay * 2);
         }
     }
+
+    Timer {
+        id: restartWorker
+        repeat: false
+        onTriggered: workerProc.running = true
+    }
+
+    Timer {
+        id: pruneTimer
+        interval: root.shelfActive ? 3000 : 60000
+        running: root.restored
+        repeat: true
+        onTriggered: root.checkMissing()
+    }
+
     Timer {
         id: pruneTimeout
         interval: 15000
@@ -802,16 +788,11 @@ Scope {
         onTriggered: {
             if (!root.prunePending) return;
             root.log("缺失检查超时，重启助手");
-            root.pruneReady = false;
+            root.workerReady = false;
             root.pruneQueued = true;
             root.prunePending = false;
-            pruneProc.signal(9);
+            workerProc.signal(9);
         }
-    }
-    Timer {
-        id: restartPrune
-        repeat: false
-        onTriggered: if (root.restored) pruneProc.running = true
     }
 
     // ---- 过期清理：同 Windows 版 Retention.cs，启动 1 分钟后一次，之后每 6 小时 ----
@@ -822,41 +803,23 @@ Scope {
         repeat: true
         onTriggered: {
             interval = 6 * 3600 * 1000;
-            if (sweepProc.running) return;
-            sweepProc.command = [root.pythonBin, root.helper, "sweep"].concat(root.livePaths());
-            sweepProc.running = true;
-        }
-    }
-    Process {
-        id: sweepProc
-        stdout: StdioCollector {
-            onStreamFinished: {
-                var n = parseInt(text.trim());
-                if (n > 0) {
-                    root.log("清理过期 " + n + " 张");
+            if (root.sweepInFlight) return;
+            root.sweepInFlight = true;
+            root.rpc("sweep", { keep: root.livePaths() }, n => {
+                root.sweepInFlight = false;
+                var count = parseInt(n) || 0;
+                if (count > 0) {
+                    root.log("清理过期 " + count + " 张");
                     root.libraryTick++;
                 }
-            }
-        }
-        stderr: StdioCollector {
-            onStreamFinished: if (text.trim() !== "") root.log(text.trim());
-        }
-    }
-
-    // 打开图库文件夹。Quickshell 0.3.2 的 SystemTray 只能显示别人的托盘项，发不出自己的。
-    Process {
-        id: libRoot
-        command: [root.pythonBin, root.helper, "library-root"]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                var p = text.trim();
-                if (p !== "") Quickshell.execDetached(["sh", "-c", "mkdir -p \"$1\" && exec xdg-open \"$1\"", "sh", p]);
-            }
+            }, err => {
+                root.sweepInFlight = false;
+                if (err) root.log(err);
+            });
         }
     }
 
-    // ---- 快捷键入口：qs ipc -p <本目录> call xitu toggle（并进 Caelestia 时 qs -c caelestia ipc call xitu toggle）----
-    // 托盘菜单做不了，展开 / 打开图库 / 退出由顶栏或速查表调这三个函数。
+    // ---- 快捷键入口 ----
     IpcHandler {
         target: "xitu"
         function toggle(): void { root.toggleRequested(); }
@@ -883,92 +846,5 @@ Scope {
     SettingsWindow {
         id: settingsWin
         shell: root
-    }
-
-    Component {
-        id: favJob
-        Process {
-            id: favProc
-            property string payload
-            stdinEnabled: true
-            running: true
-            command: [root.pythonBin, root.helper, "favorite-batch"]
-            stdout: StdioCollector {
-                onStreamFinished: {
-                    var changed = false;
-                    try {
-                        var results = JSON.parse(text);
-                        if (!Array.isArray(results)) return;
-                        for (var i = 0; i < results.length; i++) {
-                            var item = results[i];
-                            if (item && item.ok && item["new"] && root.relocate(item.old, item["new"], false, true))
-                                changed = true;
-                        }
-                    } catch (e) {
-                        root.log("favorite-batch 读不懂：" + e);
-                    } finally {
-                        var pairs = JSON.parse(favProc.payload);
-                        for (var j = 0; j < pairs.length; j++) {
-                            var index = root.movingPaths.indexOf(pairs[j].path);
-                            if (index >= 0) root.movingPaths.splice(index, 1);
-                        }
-                        if (changed) {
-                            root.version++;
-                            if (root.restored) root.save();
-                        }
-                        root.libraryTick++;
-                    }
-                }
-            }
-            stderr: StdioCollector {
-                onStreamFinished: if (text.trim() !== "") root.log(text.trim());
-            }
-            onStarted: {
-                write(payload);
-                stdinEnabled = false;
-            }
-            onExited: destroy()
-        }
-    }
-
-    Component {
-        id: trashJob
-        Process {
-            id: trashProc
-            property string payload
-            stdinEnabled: true
-            running: true
-            command: [root.pythonBin, root.helper, "trash-batch"]
-            stdout: StdioCollector {
-                onStreamFinished: {
-                    var changed = false;
-                    try {
-                        var results = JSON.parse(text);
-                        if (!Array.isArray(results)) return;
-                        for (var i = 0; i < results.length; i++) {
-                            var item = results[i];
-                            if (item && item.ok && item.path && root.takeOffPath(item.path))
-                                changed = true;
-                        }
-                    } catch (e) {
-                        root.log("trash-batch 读不懂：" + e);
-                    } finally {
-                        if (changed) {
-                            root.version++;
-                            root.save();
-                        }
-                        root.libraryTick++;
-                    }
-                }
-            }
-            stderr: StdioCollector {
-                onStreamFinished: if (text.trim() !== "") root.log(text.trim());
-            }
-            onStarted: {
-                write(payload);
-                stdinEnabled = false;
-            }
-            onExited: destroy()
-        }
     }
 }

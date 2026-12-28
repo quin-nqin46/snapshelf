@@ -74,6 +74,9 @@ internal static class ClipboardRule
         return collect == CollectMode.All ? ClipboardVerdict.CopiedImage : ClipboardVerdict.CopiedImageOff;
     }
 
+    public static TimeSpan FolderGrace(ClipboardVerdict verdict, bool watchingFolder) =>
+        verdict == ClipboardVerdict.Screenshot && watchingFolder ? TimeSpan.FromMilliseconds(500) : TimeSpan.Zero;
+
     public static bool Takes(ClipboardVerdict v) => v is ClipboardVerdict.Screenshot or ClipboardVerdict.CopiedImage or ClipboardVerdict.CopiedImageUrl;
 
     public static string Describe(ClipboardVerdict v) => v switch

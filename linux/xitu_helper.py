@@ -54,25 +54,19 @@
 文件名「来源_yyyyMMdd_HHmmss[_n].png」。只认这种文件，别的一概不碰。
 """
 
-import base64
 import hashlib
-import http.client
-import ipaddress
 import io
 import json
 import os
 import re
-import selectors
 import socket
 from stat import S_ISREG
 import struct
 import subprocess
 import sys
-import tempfile
+import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import warnings
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta
@@ -115,6 +109,9 @@ FETCH_MAX = 30 * 1024 * 1024
 MAX_IMAGE_PIXELS = 100_000_000
 MAX_IMAGE_DIM = 32_768
 _SUBPROCESS_RUN = subprocess.run
+_XDG_DIR_CACHE = {}
+_HASH_MEM = {"key": None, "cache": {}, "by_hash": {}}
+_DL_STATE = threading.local()
 
 
 def log(msg):
@@ -123,13 +120,33 @@ def log(msg):
         f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} [helper] {msg}\n")
 
 
-def pictures_dir():
+def _xdg_user_dir(kind):
+    env_key = (
+        kind,
+        str(HOME),
+        os.environ.get("XDG_CONFIG_HOME", ""),
+        os.environ.get("XDG_PICTURES_DIR", ""),
+        os.environ.get("XDG_SCREENSHOTS_DIR", ""),
+    )
+    use_cache = subprocess.run is _SUBPROCESS_RUN
+    if use_cache and env_key in _XDG_DIR_CACHE:
+        return _XDG_DIR_CACHE[env_key]
+    val = None
     try:
-        out = subprocess.run(["xdg-user-dir", "PICTURES"], capture_output=True, text=True, timeout=3).stdout.strip()
+        out = subprocess.run(["xdg-user-dir", kind], capture_output=True, text=True, timeout=3).stdout.strip()
         if out and out != str(HOME):
-            return Path(out)
+            val = Path(out)
     except Exception:
         pass
+    if use_cache:
+        _XDG_DIR_CACHE[env_key] = val
+    return val
+
+
+def pictures_dir():
+    found = _xdg_user_dir("PICTURES")
+    if found is not None:
+        return found
     for name in ("Pictures", "图片"):
         if (HOME / name).is_dir():
             return HOME / name
@@ -141,13 +158,7 @@ def _xdg_screenshots_dir():
     env = os.environ.get("XDG_SCREENSHOTS_DIR", "").strip()
     if env:
         return Path(env).expanduser()
-    try:
-        out = subprocess.run(["xdg-user-dir", "SCREENSHOTS"], capture_output=True, text=True, timeout=3).stdout.strip()
-        if out and out != str(HOME):
-            return Path(out)
-    except Exception:
-        pass
-    return None
+    return _xdg_user_dir("SCREENSHOTS")
 
 
 def _env_screenshot_dir():
@@ -256,6 +267,13 @@ def _validate_png_ihdr_dimensions(data):
         _validate_image_dimensions(width, height)
 
 
+def _rgba_digest(image):
+    rgba = image if image.mode == "RGBA" else image.convert("RGBA")
+    digest = hashlib.sha256(f"{rgba.width}x{rgba.height}:".encode("ascii"))
+    digest.update(rgba.tobytes())
+    return digest.hexdigest()
+
+
 def pixel_hash(data):
     """忽略编码、压缩和元数据，只比较尺寸与 RGBA 像素。"""
     try:
@@ -268,10 +286,7 @@ def pixel_hash(data):
             warnings.simplefilter("ignore", Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(data)) as image:
                 _validate_image_dimensions(*image.size)
-                rgba = image.convert("RGBA")
-                digest = hashlib.sha256(f"{rgba.width}x{rgba.height}:".encode("ascii"))
-                digest.update(rgba.tobytes())
-                return digest.hexdigest()
+                return _rgba_digest(image)
     except ImageDecodeError:
         raise
     except Image.DecompressionBombError as e:
@@ -366,12 +381,43 @@ def _file_sig(st):
     return f"{_identity(st)}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
 
 
-def load_hash_cache():
+def _rebuild_hash_index(cache):
+    by_hash = {}
+    for key, entry in cache.items():
+        if isinstance(entry, dict):
+            h = entry.get("hash")
+            if isinstance(h, str):
+                by_hash.setdefault(h, []).append(key)
+    return by_hash
+
+
+def _hash_cache_stat_key():
+    try:
+        st = HASH_CACHE.stat()
+        return (str(HASH_CACHE), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _load_hash_cache_state():
+    stat_key = _hash_cache_stat_key()
+    if stat_key is not None and _HASH_MEM["key"] == stat_key:
+        return dict(_HASH_MEM["cache"]), _HASH_MEM["by_hash"]
     try:
         data = json.loads(HASH_CACHE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        cache = data if isinstance(data, dict) else {}
     except Exception:
-        return {}
+        cache = {}
+    by_hash = _rebuild_hash_index(cache)
+    _HASH_MEM["key"] = stat_key
+    _HASH_MEM["cache"] = dict(cache)
+    _HASH_MEM["by_hash"] = by_hash
+    return cache, by_hash
+
+
+def load_hash_cache():
+    cache, _ = _load_hash_cache_state()
+    return cache
 
 
 def _save_hash_cache(cache):
@@ -379,6 +425,9 @@ def _save_hash_cache(cache):
     tmp = HASH_CACHE.with_suffix(".tmp")
     tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
     tmp.replace(HASH_CACHE)
+    _HASH_MEM["key"] = _hash_cache_stat_key()
+    _HASH_MEM["cache"] = dict(cache)
+    _HASH_MEM["by_hash"] = _rebuild_hash_index(cache)
 
 
 def _remember_hash_entry(path, digest):
@@ -441,11 +490,12 @@ def _flush_favorite_moves(moves):
 
 
 def find_by_hash(root, digest):
-    """图库里有没有内容相同的。按路径和文件签名缓存哈希，免得每次全量读。"""
-    cache = load_hash_cache()
+    """图库里有没有内容相同的。按路径和文件签名缓存哈希，并用反查索引 O(1) 命中。"""
+    cache, by_hash = _load_hash_cache_state()
     dirty = False
 
-    for key, entry in list(cache.items()):
+    for key in list(by_hash.get(digest, ())):
+        entry = cache.get(key)
         if not isinstance(entry, dict) or entry.get("hash") != digest:
             continue
         path = Path(key)
@@ -512,17 +562,18 @@ def find_by_hash(root, digest):
     return hit
 
 
-def to_png(data):
-    """有 Pillow 时完整解码，无 Pillow 时只接受有完整首尾且尺寸合法的原始 PNG。"""
+def _prepare_image(data, *, need_pixels=False):
+    """单次解码验证图片，按需复用像素算 pixel_hash 并规范为 PNG，避免二次解码。"""
     try:
         Image = _load_pil_image()
     except ImportError:
         if (len(data) >= 24
                 and data.startswith(PNG_SIGNATURE + b"\x00\x00\x00\x0dIHDR")
-                and data.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82")):
+                and data.endswith(PNG_IEND)):
             width, height = struct.unpack(">II", data[16:24])
             _validate_image_dimensions(width, height)
-            return data
+            digest = sha256_bytes(data)
+            return data, digest, digest if need_pixels else None
         raise ImageDecodeError("需要 Pillow 解码图片") from None
     try:
         with warnings.catch_warnings():
@@ -531,13 +582,15 @@ def to_png(data):
                 _validate_image_dimensions(*im.size)
                 im.load()
                 if (im.format or "").upper() == "PNG":
-                    return data
-                out = im
-                if out.mode not in ("1", "L", "LA", "RGB", "RGBA", "P"):
-                    out = out.convert("RGBA")
-                buf = io.BytesIO()
-                out.save(buf, "PNG")
-                return buf.getvalue()
+                    png = data
+                    px = _rgba_digest(im) if need_pixels else None
+                else:
+                    out = im if im.mode in ("1", "L", "LA", "RGB", "RGBA", "P") else im.convert("RGBA")
+                    px = _rgba_digest(out) if need_pixels else None
+                    buf = io.BytesIO()
+                    out.save(buf, "PNG")
+                    png = buf.getvalue()
+                return png, sha256_bytes(png), px
     except ImageDecodeError as e:
         log(f"图片解不开，不进图库：{e}")
         raise
@@ -550,6 +603,12 @@ def to_png(data):
         raise ImageDecodeError(str(e)) from e
 
 
+def to_png(data):
+    """有 Pillow 时完整解码，无 Pillow 时只接受有完整首尾且尺寸合法的原始 PNG。"""
+    png, _, _ = _prepare_image(data, need_pixels=False)
+    return png
+
+
 def is_owned(path):
     return _is_owned(Path(path), library_root())
 
@@ -559,20 +618,30 @@ def import_bytes(data, label, when=None):
     return path
 
 
+def _import_bytes_prepared(data, label, when=None, *, from_clipboard=False):
+    """在 import.lock 之外完成单次解码与哈希计算，缩短全局锁持有时间。"""
+    import fcntl
+    if label not in LABELS:
+        label = "其他"
+    need_pixels = from_clipboard or label == "截图"
+    try:
+        prepared = _prepare_image(data, need_pixels=need_pixels)
+    except ImageDecodeError as e:
+        return None, False, str(e), None
+    DATA.mkdir(parents=True, exist_ok=True)
+    with open(DATA / "import.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path, recent_match = _import_locked_prepared(prepared, label, when, from_clipboard)
+        return path, recent_match, None, prepared
+
+
 def _import_bytes_with_error(data, label, when=None, *, from_clipboard=False):
     """截图键会同时写文件夹和剪贴板，两路几乎同时进来；加锁，免得两边都以为图库里还没有而各存一份。
 
     解不开时返回 (None, False, error_message)，不写文件。
     """
-    import fcntl
-    DATA.mkdir(parents=True, exist_ok=True)
-    with open(DATA / "import.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            path, recent_match = _import_locked(data, label, when, from_clipboard)
-            return path, recent_match, None
-        except ImageDecodeError as e:
-            return None, False, str(e)
+    path, recent_match, err, _ = _import_bytes_prepared(data, label, when, from_clipboard=from_clipboard)
+    return path, recent_match, err
 
 
 def _import_bytes(data, label, when=None, *, from_clipboard=False):
@@ -580,19 +649,8 @@ def _import_bytes(data, label, when=None, *, from_clipboard=False):
     return path, recent_match
 
 
-def _emit_imported(path, error=None):
-    if path is None:
-        msg = f"图片解不开，不进图库：{error}" if error else "图片解不开，不进图库"
-        print(msg, file=sys.stderr)
-        return 1
-    print(path)
-    return 0
-
-
-def _import_locked(data, label, when, from_clipboard):
-    if label not in LABELS:
-        label = "其他"
-    png = to_png(data)
+def _import_locked_prepared(prepared, label, when, from_clipboard):
+    png, digest, px_digest = prepared
     root = library_root()
     recent = recent_imports(time.time())
     if from_clipboard:
@@ -601,13 +659,13 @@ def _import_locked(data, label, when, from_clipboard):
         candidates = {key: entry for key, entry in recent.items() if entry["source"] == "clipboard"}
     else:
         candidates = {}
-    px_digest = pixel_hash(png) if candidates or from_clipboard or label == "截图" else None
     if candidates:
+        if px_digest is None:
+            px_digest = pixel_hash(png)
         hit = find_recent_pixels(root, png, candidates, digest=px_digest)
         if hit:
             return hit, True
     source = "clipboard" if from_clipboard else label
-    digest = sha256_bytes(png)
     hit = find_by_hash(root, digest)
     if hit:
         _remember_recent_import(hit, recent, source, pixel_digest=px_digest)
@@ -633,9 +691,27 @@ def _remember_recent_import(path, recent, source, pixel_digest=None):
     _save_recent_imports(recent)
 
 
+def _file_has_complete_png_markers(path):
+    try:
+        with open(path, "rb") as f:
+            head = f.read(len(PNG_SIGNATURE))
+            if head != PNG_SIGNATURE:
+                return False
+            f.seek(0, os.SEEK_END)
+            if f.tell() < len(PNG_SIGNATURE) + len(PNG_IEND):
+                return False
+            f.seek(-len(PNG_IEND), os.SEEK_END)
+            return f.read(len(PNG_IEND)) == PNG_IEND
+    except OSError:
+        return False
+
+
 def wait_stable(path, deadline=3.0):
-    """截图工具可能还在写，等大小稳定（Windows 版每 150ms 读一次，最多 3 秒）。"""
+    """截图工具可能还在写，等大小稳定；若已是带完整 PNG 首尾的文件则立即放行（0ms 等待）。"""
+    if str(path).lower().endswith(".png") and _file_has_complete_png_markers(path):
+        return True
     last = -1
+    step = 0.04
     end = time.time() + deadline
     while time.time() < end:
         try:
@@ -645,18 +721,9 @@ def wait_stable(path, deadline=3.0):
         if size > 0 and size == last:
             return True
         last = size
-        time.sleep(0.15)
+        time.sleep(min(step, max(0.0, end - time.time())))
+        step = min(0.15, step * 2)
     return last > 0
-
-
-class _HttpOnlyRedirect(urllib.request.HTTPRedirectHandler):
-    """相对跳转照旧；跳到 file、ftp 这类协议就拒绝，不跟着走。"""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        scheme = urllib.parse.urlsplit(newurl).scheme
-        if scheme and scheme not in ("http", "https"):
-            raise urllib.error.URLError(f"拒绝跳转到 {scheme} 协议")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _read_bounded(stream, max_bytes, chunk_size=64 * 1024):
@@ -696,151 +763,53 @@ def _read_file_bounded(path, max_bytes=None):
     return data, st
 
 
-def cmd_import_b64(label):
-    raw = _read_bounded(sys.stdin.buffer, _b64_read_limit())
+def _emit_result(dest, err):
+    if err:
+        print(err, file=sys.stderr)
+        return 1
+    if dest:
+        print(dest)
+    return 0
+
+
+def cmd_import_b64(label, raw_bytes=None):
+    raw = _read_bounded(sys.stdin.buffer, _b64_read_limit()) if raw_bytes is None else raw_bytes
     if raw is None:
         print(_size_limit_message(), file=sys.stderr)
         log("import-b64 输入超过上限")
         return 1
-    try:
-        data = base64.b64decode(raw.strip(), validate=False)
-    except Exception as e:
-        print(f"图像数据解不开：{e}", file=sys.stderr)
-        return 1
-    if not data:
-        print("图像数据是空的", file=sys.stderr)
-        return 1
-    if len(data) > FETCH_MAX:
-        print(_size_limit_message(), file=sys.stderr)
-        return 1
-    dest, _, err = _import_bytes_with_error(data, label or "拖入")
-    return _emit_imported(dest, err)
+    return _emit_result(*_import_b64_result(label, raw))
+
+
+def _http_only_opener():
+    import urllib.error
+    import urllib.request
+
+    class _HttpOnlyRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            scheme = urllib.parse.urlsplit(newurl).scheme
+            if scheme and scheme not in ("http", "https"):
+                raise urllib.error.URLError(f"拒绝跳转到 {scheme} 协议")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    return urllib.request.build_opener(_HttpOnlyRedirect)
 
 
 def cmd_fetch(url):
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
-        print("只接受 http(s) 图片地址", file=sys.stderr)
-        log(f"拒绝的地址 {url}")
-        return 1
-    opener = urllib.request.build_opener(_HttpOnlyRedirect)
-    req = urllib.request.Request(url, headers={"User-Agent": "Xitu/1.0"})
-    try:
-        resp = opener.open(req, timeout=FETCH_TIMEOUT)
-    except Exception as e:
-        print(f"下载失败：{e}", file=sys.stderr)
-        log(f"下载失败 {url}：{e}")
-        return 1
-    tmp = None
-    try:
-        with resp:
-            final = resp.geturl()
-            if urllib.parse.urlsplit(final).scheme not in ("http", "https"):
-                print("拒绝跳转到非 http(s)", file=sys.stderr)
-                log(f"拒绝的最终地址 {final}")
-                return 1
-            ctype = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
-            if not ctype.startswith("image/"):
-                print(f"不是图片：{ctype or '无 Content-Type'}", file=sys.stderr)
-                log(f"不是图片 {url} Content-Type={ctype or '空'}")
-                return 1
-            declared = resp.headers.get("Content-Length")
-            if declared:
-                try:
-                    if int(declared) > FETCH_MAX:
-                        print(_size_limit_message(), file=sys.stderr)
-                        log(f"太大 {url} Content-Length={declared}")
-                        return 1
-                except ValueError:
-                    pass
-            chunks = []
-            got = 0
-            while True:
-                block = resp.read(64 * 1024)
-                if not block:
-                    break
-                got += len(block)
-                if got > FETCH_MAX:
-                    print(_size_limit_message(), file=sys.stderr)
-                    log(f"太大 {url} 已读 {got}")
-                    return 1
-                chunks.append(block)
-        data = b"".join(chunks)
-        if not data:
-            print("空的图片", file=sys.stderr)
-            return 1
-        # 存临时文件再走 import，去重和来源命名跟拖本地文件同一条路
-        tmp_dir = DATA / "fetch-tmp"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        tmp = tmp_dir / f"fetch_{time.time_ns()}.bin"
-        tmp.write_bytes(data)
-        return cmd_import(str(tmp), "拖入")
-    finally:
-        if tmp is not None:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    return _emit_result(*_fetch_result(url))
 
 
 def _is_complete_png_bytes(data):
     return data.startswith(PNG_SIGNATURE) and data.endswith(PNG_IEND)
 
 
-def cmd_auto_import(path, created=False):
+def cmd_auto_import(path, created=False, ready=False):
     """截图文件夹里的新文件。Collect 为 own 时不收，什么也不输出。"""
-    if collect_mode(load_settings()) == "own" or not is_screenshot_file(path):
-        return 0
-    if not created:
-        return cmd_import(path, "截图", auto=True)
-
-    # Omasnap 已经写完匿名临时文件，发布文件名时只有 CREATE。
-    # 普通文件也会先触发 CREATE。此时只接收已经写到 IEND 的 PNG，其余等 CLOSE_WRITE。
-    path = Path(path)
-    if path.suffix.lower() != ".png" or not path.is_file():
-        return 0
-    try:
-        data, st = _read_file_bounded(path)
-    except OSError:
-        return 0
-    if data is None:
-        log(f"太大 {path}")
-        print(_size_limit_message(), file=sys.stderr)
-        return 1
-    when = datetime.fromtimestamp(st.st_mtime)
-    if not _is_complete_png_bytes(data):
-        return 0
-    return _emit_auto_import(data, when)
+    return _emit_result(*_import_file_result(path, "截图", auto=True, created=created, ready=ready))
 
 
-def _emit_auto_import(data, when):
-    path, recent_match, err = _import_bytes_with_error(data, "截图", when)
-    return 0 if recent_match else _emit_imported(path, err)
-
-
-def cmd_import(path, label, *, auto=False):
-    path = Path(path)
-    if is_owned(path):
-        print(path.resolve())
-        return 0
-    if not wait_stable(path):
-        log(f"读不到稳定的文件 {path}")
-        return 1
-    try:
-        data, st = _read_file_bounded(path)
-    except OSError as e:
-        log(f"读不到文件 {path}：{e}")
-        print(f"读不到文件：{e}", file=sys.stderr)
-        return 1
-    if data is None:
-        log(f"太大 {path}")
-        print(_size_limit_message(), file=sys.stderr)
-        return 1
-    when = datetime.fromtimestamp(st.st_mtime)
-    if auto:
-        return _emit_auto_import(data, when)
-    dest, _, err = _import_bytes_with_error(data, label, when, from_clipboard=label == "剪贴板")
-    return _emit_imported(dest, err)
+def cmd_import(path, label, *, auto=False, ready=False):
+    return _emit_result(*_import_file_result(path, label, auto=auto, ready=ready))
 
 
 def clip_types():
@@ -997,6 +966,7 @@ def _terminate_proc(proc):
 
 
 def _read_clipboard_image(image_type, max_bytes=None, timeout=5):
+    import selectors
     limit = FETCH_MAX if max_bytes is None else max_bytes
     cmd = ["wl-paste", "--no-newline", "--type", image_type]
     if subprocess.run is not _SUBPROCESS_RUN:
@@ -1047,10 +1017,19 @@ def _read_clipboard_text(text_type, max_bytes=None, timeout=5):
     return ""
 
 
-_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_FAKE_IP_NET = None
+
+
+def _fake_ip_net():
+    global _FAKE_IP_NET
+    if _FAKE_IP_NET is None:
+        import ipaddress
+        _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+    return _FAKE_IP_NET
 
 
 def _is_ip_literal(host):
+    import ipaddress
     try:
         ipaddress.ip_address(host)
         return True
@@ -1059,6 +1038,7 @@ def _is_ip_literal(host):
 
 
 def _is_public_or_domain_fake_ip(ip, is_ip_literal):
+    import ipaddress
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
     if (ip.is_global and not ip.is_private and not ip.is_loopback and not ip.is_link_local
@@ -1066,10 +1046,11 @@ def _is_public_or_domain_fake_ip(ip, is_ip_literal):
         return True
     # 透明代理（Clash/Mihomo/sing-box 等）常把公网域名解析到 RFC 2544 FakeIP 段，
     # 仅放行域名解析结果，仍拒绝直接访问裸 IP。
-    return not is_ip_literal and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET
+    return not is_ip_literal and isinstance(ip, ipaddress.IPv4Address) and ip in _fake_ip_net()
 
 
 def _resolve_public_addresses(host, port):
+    import ipaddress
     is_literal = _is_ip_literal(host)
     addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     if not addresses:
@@ -1081,13 +1062,24 @@ def _resolve_public_addresses(host, port):
     return addresses
 
 
+def _dl_remaining():
+    deadline = getattr(_DL_STATE, "deadline", None)
+    if deadline is None:
+        return FETCH_TIMEOUT
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise _DownloadTimeoutError("图片下载超时")
+    return rem
+
+
 def _connect_public(address_pair, timeout, source_address=None):
     # 只连接本轮解析并逐个检查过的数字地址。HTTP Host、TLS SNI 和证书校验仍用原域名。
     addresses = _resolve_public_addresses(*address_pair)
+    rem = min(timeout, _dl_remaining())
     for family, socktype, proto, _, address in addresses:
         sock = socket.socket(family, socktype, proto)
         try:
-            sock.settimeout(timeout)
+            sock.settimeout(rem)
             sock.connect(address)
             return sock
         except TimeoutError:
@@ -1105,19 +1097,27 @@ class _DownloadTimeoutError(TimeoutError):
 
 @contextmanager
 def _download_timeout():
-    # clip 是独立命令。为整个请求链计时，覆盖 DNS 以及持续慢速发送的响应。
-    import signal
+    # 为整个请求链计时（覆盖 DNS 及慢速响应）；主线程叠加 SIGALRM，工作线程走线程本地截止时间。
+    prev_deadline = getattr(_DL_STATE, "deadline", None)
+    _DL_STATE.deadline = time.monotonic() + FETCH_TIMEOUT
+    use_alarm = threading.current_thread() is threading.main_thread()
+    previous = None
+    if use_alarm:
+        import signal
 
-    def expired(signum, frame):
-        raise _DownloadTimeoutError("图片下载超时")
+        def expired(signum, frame):
+            raise _DownloadTimeoutError("图片下载超时")
 
-    previous = signal.signal(signal.SIGALRM, expired)
-    try:
+        previous = signal.signal(signal.SIGALRM, expired)
         signal.setitimer(signal.ITIMER_REAL, FETCH_TIMEOUT)
+    try:
         yield
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        _DL_STATE.deadline = prev_deadline
+        if use_alarm:
+            import signal
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
 
 
 def _download_clipboard_image(url):
@@ -1134,8 +1134,11 @@ def _fetch_public_json(url):
 
 
 def _fetch_public(url, *, accept, limit, image=False):
+    import http.client
+    import ipaddress
     headers = {"User-Agent": "SnapShelf/1.0", "Accept": accept}
     for hop in range(6):
+        rem = _dl_remaining()
         parts = _http_parts(url)
         try:
             ipaddress.ip_address(parts.hostname)
@@ -1143,7 +1146,7 @@ def _fetch_public(url, *, accept, limit, image=False):
         except ValueError:
             host = parts.hostname.encode("idna").decode("ascii")
         cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-        with closing(cls(host, parts.port or cls.default_port, timeout=FETCH_TIMEOUT)) as conn:
+        with closing(cls(host, parts.port or cls.default_port, timeout=rem)) as conn:
             conn._create_connection = _connect_public
             target = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
             conn.request("GET", urllib.parse.quote(target, safe="/?%&=:+,;@!$'()*~-._"), headers=headers)
@@ -1162,6 +1165,7 @@ def _fetch_public(url, *, accept, limit, image=False):
                 length = response.getheader("Content-Length")
                 if length is not None and (not length.isdecimal() or int(length) > limit):
                     raise ValueError("响应长度无效或过大")
+                _dl_remaining()
                 data = _read_bounded(response, limit)
                 if not data or (length is not None and len(data) != int(length)):
                     raise ValueError("响应为空、过大或不完整")
@@ -1212,6 +1216,7 @@ def _extract_vxtwitter_photo_url(payload, index):
 
 
 def _download_x_photo(spec):
+    import http.client
     user, _, tweet_id, _, index = spec.split("/")
     sources = (("api.fxtwitter.com", _extract_fxtwitter_photo_url),
                ("api.vxtwitter.com", _extract_vxtwitter_photo_url))
@@ -1230,27 +1235,21 @@ def _download_x_photo(spec):
 
 
 def _import_clipboard_url(kind, value):
-    try:
-        if kind == "data":
-            data = base64.b64decode(value, validate=True)
-        elif kind == "x_photo":
-            data = _download_x_photo(value)
-        else:
-            data = _download_clipboard_image(value)
-        if not data or len(data) > FETCH_MAX:
-            raise ValueError("无效的图片长度")
-        path, recent_match, err = _import_bytes_with_error(data, "剪贴板", from_clipboard=True)
-        if err:
-            log("剪贴板链接图片解码失败：" + err)
-        elif path and not recent_match:
-            print(path)
-    except ValueError as exc:
-        # 仅记录内部安全短消息，不记录 URL 原文。
-        log(f"剪贴板图片链接导入失败：{exc}")
-    except (OSError, http.client.HTTPException) as exc:
-        # URL 可能带有签名或私密参数，日志不记录原文。
-        log(f"剪贴板图片链接导入失败：{type(exc).__name__}")
+    dest = _clip_import_url_result(kind, value)
+    if dest:
+        print(dest)
     return 0
+
+
+def _read_clipboard_bitmap_retry(image):
+    for attempt in range(2):
+        try:
+            return _read_clipboard_image(image, timeout=5)
+        except subprocess.TimeoutExpired:
+            if attempt == 0:
+                log("剪贴板读取超时，1 秒后重试")
+                time.sleep(1)
+    return "timeout", None
 
 
 def cmd_clip():
@@ -1260,18 +1259,7 @@ def cmd_clip():
     kind, image = source
     if kind != "bitmap":
         return _import_clipboard_url(kind, image)
-    # timeout 到了抛 TimeoutExpired，不会把半截 stdout 当成成功结果返回。
-    # 复制刚发生时读取偶尔会超时，隔一秒再试一次。
-    status = "timeout"
-    data = None
-    for attempt in range(2):
-        try:
-            status, data = _read_clipboard_image(image, timeout=5)
-            break
-        except subprocess.TimeoutExpired:
-            if attempt == 0:
-                log("剪贴板读取超时，1 秒后重试")
-                time.sleep(1)
+    status, data = _read_clipboard_bitmap_retry(image)
     if status == "too_large":
         log("剪贴板" + _size_limit_message())
         print(_size_limit_message(), file=sys.stderr)
@@ -1280,39 +1268,19 @@ def cmd_clip():
         log("剪贴板读取超时，放弃这次导入")
         print("剪贴板读取超时，放弃这次导入", file=sys.stderr)
         return 1
-    if not data:
-        return 0
-    try:
-        own = json.loads(OWN_CLIP.read_text(encoding="utf-8"))
-        if 0 <= time.time() - own.get("time", 0) < OWN_CLIP_SECONDS:
-            if own.get("hash") == sha256_bytes(data) or (own.get("pixels") and own["pixels"] == pixel_hash(data)):
-                return 0
-    except (OSError, ValueError, TypeError, AttributeError, ImageDecodeError):
-        pass
-    # 截图键会同时写文件夹和剪贴板；剪贴板这路先到时，按截图记，免得来源标成「剪贴板」
-    label = "剪贴板"
-    digest = sha256_bytes(data)
-    for shots, _ in screenshot_dirs():
-        try:
-            if any(f.suffix.lower() == ".png" and time.time() - f.stat().st_mtime < 5
-                   and f.stat().st_size == len(data)
-                   and sha256_bytes(f.read_bytes()) == digest for f in shots.iterdir()):
-                label = "截图"
-                break
-        except OSError:
-            pass
-    path, recent_match, err = _import_bytes_with_error(data, label, from_clipboard=True)
-    return 0 if recent_match else _emit_imported(path, err)
+    return _emit_result(*_clip_import_bitmap_data(data))
 
 
-def cmd_copy(path):
-    data = Path(path).read_bytes()
+def _copy_prepared(data, digest=None, pixels=None):
     DATA.mkdir(parents=True, exist_ok=True)
-    own = {"hash": sha256_bytes(data), "time": time.time()}
-    try:
-        own["pixels"] = pixel_hash(data)
-    except (OSError, ValueError, ImageDecodeError):
-        pass
+    own = {"hash": digest or sha256_bytes(data), "time": time.time()}
+    if pixels:
+        own["pixels"] = pixels
+    else:
+        try:
+            own["pixels"] = pixel_hash(data)
+        except (OSError, ValueError, ImageDecodeError):
+            pass
     OWN_CLIP.write_text(json.dumps(own), encoding="utf-8")
     # wl-copy 会留在后台提供剪贴板内容，不等它
     p = subprocess.Popen(["wl-copy", "--type", "image/png"], stdin=subprocess.PIPE,
@@ -1320,6 +1288,13 @@ def cmd_copy(path):
     p.stdin.write(data)
     p.stdin.close()
     return 0
+
+
+def cmd_copy(path):
+    return _copy_prepared(Path(path).read_bytes())
+
+
+_CMD_COPY = cmd_copy
 
 
 def cmd_missing(paths):
@@ -1353,18 +1328,22 @@ def cmd_missing_daemon():
     return 0
 
 
-def cmd_load_state():
+def _load_state_list():
     try:
         paths = json.loads(STATE_FILE.read_text(encoding="utf-8")).get("Paths", [])
     except Exception:
         paths = []
-    for p in paths:
-        if os.path.exists(p):
-            print(p)
+    return [p for p in paths if isinstance(p, str) and os.path.exists(p)]
+
+
+def cmd_load_state():
+    for p in _load_state_list():
+        print(p)
     return 0
 
 
 def cmd_save_state(paths):
+    import tempfile
     DATA.mkdir(parents=True, exist_ok=True)
     tmp_path = None
     try:
@@ -1400,20 +1379,24 @@ def _libc():
     return None
 
 
+def _set_pdeathsig():
+    import signal
+    libc = _libc()
+    if libc is not None:
+        libc.prctl(1, signal.SIGTERM)
+        return True
+    return False
+
+
 def cmd_run(args):
     """设好「父进程退出就跟着退出」再 exec。命令不存在时记日志、等 5 分钟再退出：
     界面那边退出 5 秒就重启监听，没装 wl-paste 时别一直刷（缺依赖由 check-deps 弹通知）。"""
     import shutil
-    import signal
     if not shutil.which(args[0]):
         log(f"没有 {args[0]}，5 分钟后再试")
         time.sleep(300)
         return 127
-    PR_SET_PDEATHSIG = 1
-    libc = _libc()
-    if libc is not None:
-        libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
-    else:
+    if not _set_pdeathsig():
         log("找不到 libc 的 prctl，父进程退出时监听进程不会跟着退出")
     os.execvp(args[0], args)
 
@@ -1459,7 +1442,7 @@ def _emit_watch_event(event, path):
     sys.stdout.flush()
 
 
-def _rescan_new_dir(directory, since_ts):
+def _rescan_new_dir(directory, since_ts, emit=_emit_watch_event):
     """新出现的截图目录里补扫自 since_ts 以来写入的图片文件。"""
     try:
         entries = sorted(directory.iterdir(), key=lambda p: p.stat().st_mtime)
@@ -1472,26 +1455,31 @@ def _rescan_new_dir(directory, since_ts):
             continue
         try:
             if entry.stat().st_mtime >= since_ts - 2.0:
-                _emit_watch_event("RESCAN", entry)
+                emit("RESCAN", entry)
         except OSError:
             continue
 
 
-def cmd_watch_shots():
-    """盯截图文件夹（含尚未创建目录的最近祖先），每行输出 JSON 事件 {"event","path"}。
-    当缺失的目标目录被首次创建时自动补扫新文件并重新挂载 inotifywait。"""
+def _watch_shots_loop(on_event, stop_event=None, proc_hook=None):
+    """盯截图文件夹（含尚未创建目录的最近祖先），把事件交给 on_event(event, path)。"""
     import shutil
     if not shutil.which("inotifywait"):
         log("没装 inotifywait（inotify-tools），截图文件夹不会自动挂上")
-        time.sleep(300)
+        if stop_event is not None:
+            stop_event.wait(300)
+        else:
+            time.sleep(300)
         return 0
 
-    while True:
+    while stop_event is None or not stop_event.is_set():
         active, missing, parents = _watch_plan()
         watch_dirs = [str(d) for d in active] + [str(p) for p in parents]
         if not watch_dirs:
             log("没有可盯的截图文件夹（可设 XITU_SCREENSHOT_DIR），60 秒后再看")
-            time.sleep(60)
+            if stop_event is not None:
+                stop_event.wait(60)
+            else:
+                time.sleep(60)
             continue
 
         active_resolved = {d.resolve() for d in active}
@@ -1502,11 +1490,16 @@ def cmd_watch_shots():
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            preexec_fn=_set_pdeathsig,
         )
+        if proc_hook is not None:
+            proc_hook(proc)
         need_rearm = False
         try:
             assert proc.stdout is not None
             for raw in proc.stdout:
+                if stop_event is not None and stop_event.is_set():
+                    break
                 line = raw.rstrip("\r\n")
                 sep = line.find("\t")
                 if sep < 0:
@@ -1516,14 +1509,12 @@ def cmd_watch_shots():
                 p = Path(file_path)
 
                 if missing_targets and ("ISDIR" in events or p.is_dir()):
-                    # 检查是否有缺失目录或其祖先刚被创建
                     newly_ready = [m for m in missing_targets if m.is_dir()]
                     if newly_ready:
                         for d in newly_ready:
-                            _rescan_new_dir(d, started_at)
+                            _rescan_new_dir(d, started_at, on_event)
                         need_rearm = True
                         break
-                    # 若只是中间祖先目录出现，也重挂以盯更近的父目录
                     try:
                         p_res = p.resolve()
                         if any(p_res in m.parents for m in missing_targets):
@@ -1549,8 +1540,10 @@ def cmd_watch_shots():
                     primary = "CREATE"
                 else:
                     primary = ev_str
-                _emit_watch_event(primary, file_path)
+                on_event(primary, file_path)
         finally:
+            if proc_hook is not None:
+                proc_hook(None)
             if proc.poll() is None:
                 proc.terminate()
                 try:
@@ -1561,6 +1554,14 @@ def cmd_watch_shots():
 
         if not need_rearm:
             return proc.returncode or 0
+    return 0
+
+
+def cmd_watch_shots():
+    """盯截图文件夹（含尚未创建目录的最近祖先），每行输出 JSON 事件 {"event","path"}。
+    当缺失的目标目录被首次创建时自动补扫新文件并重新挂载 inotifywait。"""
+    _set_pdeathsig()
+    return _watch_shots_loop(_emit_watch_event)
 
 
 # 启动时查一遍。(命令, 用途, 是否必需)。必需的缺了会弹一次通知。
@@ -1591,12 +1592,9 @@ def missing_dependencies(which=None):
     return missing
 
 
-def cmd_check_deps(notify=False):
-    """输出缺的依赖，每行「命令\t必需|可选\t用途」。notify 时必需的缺了就 notify-send 一次。退出码：缺必需的为 1。"""
+def _check_deps_run(notify=False):
     import shutil
     missing = missing_dependencies()
-    for name, use, required in missing:
-        print(f"{name}\t{'必需' if required else '可选'}\t{use}")
     needed = [m for m in missing if m[2]]
     if needed:
         msg = "缺少 " + "、".join(m[0] for m in needed) + "，" + "；".join(m[1] for m in needed) + " 用不了。运行 install.sh --check 看安装命令。"
@@ -1604,8 +1602,15 @@ def cmd_check_deps(notify=False):
         if notify and shutil.which("notify-send"):
             subprocess.Popen(["notify-send", "-a", "系图", "-u", "critical", "系图缺少依赖", msg],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        return 1
-    return 0
+    return missing, bool(needed)
+
+
+def cmd_check_deps(notify=False):
+    """输出缺的依赖，每行「命令\t必需|可选\t用途」。notify 时必需的缺了就 notify-send 一次。退出码：缺必需的为 1。"""
+    missing, has_needed = _check_deps_run(notify=notify)
+    for name, use, required in missing:
+        print(f"{name}\t{'必需' if required else '可选'}\t{use}")
+    return 1 if has_needed else 0
 
 
 def load_settings():
@@ -1616,7 +1621,7 @@ def load_settings():
         return {"_load_corrupted": True}
 
 
-def cmd_scan():
+def _scan_data():
     root = library_root()
     settings = load_settings()
     items = []
@@ -1641,12 +1646,16 @@ def cmd_scan():
             "size": size,
         })
     items.sort(key=lambda it: it["time"], reverse=True)
-    json.dump({
+    return {
         "retention": retention_label(settings),
         "occupied": total,
         "capture": capture_label(settings),
         "items": items,
-    }, sys.stdout, ensure_ascii=False)
+    }
+
+
+def cmd_scan():
+    json.dump(_scan_data(), sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
     return 0
 
@@ -1727,6 +1736,50 @@ def cmd_favorite(path, flag):
     return _with_import_lock(go)
 
 
+def _favorite_batch_run(items):
+    if not items:
+        return []
+
+    def go():
+        results = []
+        moves = []
+        for item in items:
+            if not isinstance(item, dict):
+                err = "favorite-batch 项必须是对象"
+                log(err)
+                results.append({"old": "", "new": "", "ok": False, "error": err})
+                continue
+            raw_path = item.get("path", "")
+            raw_want = item.get("want")
+            if isinstance(raw_want, bool):
+                want = raw_want
+            elif raw_want in ("0", "1"):
+                want = raw_want == "1"
+            else:
+                err = "favorite-batch 的 want 必须是布尔值或 0/1"
+                log(f"{err}: {raw_path}")
+                results.append({"old": str(raw_path) if raw_path is not None else "", "new": "", "ok": False, "error": err})
+                continue
+            if not isinstance(raw_path, str) or not raw_path:
+                err = "不是图库自己的文件，拒绝收藏"
+                log(f"{err}: {raw_path}")
+                results.append({"old": str(raw_path) if raw_path is not None else "", "new": "", "ok": False, "error": err})
+                continue
+            try:
+                dest, err = _favorite_one(raw_path, want, moves)
+            except OSError as e:
+                dest, err = None, str(e)
+            if err:
+                log(f"批量收藏失败 {raw_path}: {err}")
+                results.append({"old": raw_path, "new": "", "ok": False, "error": err})
+            else:
+                results.append({"old": raw_path, "new": dest, "ok": True, "error": ""})
+        _flush_favorite_moves(moves)
+        return results
+
+    return _with_import_lock(go)
+
+
 def cmd_favorite_batch(raw_input=None):
     text = sys.stdin.read() if raw_input is None else raw_input
     try:
@@ -1741,52 +1794,10 @@ def cmd_favorite_batch(raw_input=None):
         log(msg)
         print(msg, file=sys.stderr)
         return 1
-    if not items:
-        sys.stdout.write("[]\n")
-        return 0
-
-    def go():
-        results = []
-        moves = []
-        for item in items:
-            if not isinstance(item, dict):
-                err = "favorite-batch 项必须是对象"
-                log(err)
-                print(err, file=sys.stderr)
-                results.append({"old": "", "new": "", "ok": False, "error": err})
-                continue
-            raw_path = item.get("path", "")
-            raw_want = item.get("want")
-            if isinstance(raw_want, bool):
-                want = raw_want
-            elif raw_want in ("0", "1"):
-                want = raw_want == "1"
-            else:
-                err = "favorite-batch 的 want 必须是布尔值或 0/1"
-                log(f"{err}: {raw_path}")
-                print(err, file=sys.stderr)
-                results.append({"old": str(raw_path) if raw_path is not None else "", "new": "", "ok": False, "error": err})
-                continue
-            if not isinstance(raw_path, str) or not raw_path:
-                err = "不是图库自己的文件，拒绝收藏"
-                log(f"{err}: {raw_path}")
-                print(err, file=sys.stderr)
-                results.append({"old": str(raw_path) if raw_path is not None else "", "new": "", "ok": False, "error": err})
-                continue
-            try:
-                dest, err = _favorite_one(raw_path, want, moves)
-            except OSError as e:
-                dest, err = None, str(e)
-            if err:
-                log(f"批量收藏失败 {raw_path}: {err}")
-                print(f"{raw_path}: {err}", file=sys.stderr)
-                results.append({"old": raw_path, "new": "", "ok": False, "error": err})
-            else:
-                results.append({"old": raw_path, "new": dest, "ok": True, "error": ""})
-        _flush_favorite_moves(moves)
-        return results
-
-    results = _with_import_lock(go)
+    results = _favorite_batch_run(items)
+    for item in results:
+        if not item["ok"]:
+            print(f"{item['old']}: {item['error']}" if item["old"] else item["error"], file=sys.stderr)
     json.dump(results, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
     return 0
@@ -1868,24 +1879,9 @@ def cmd_trash(path):
     return 0
 
 
-def cmd_trash_batch(raw_input=None):
-    text = sys.stdin.read() if raw_input is None else raw_input
-    try:
-        paths = json.loads(text)
-    except ValueError as e:
-        msg = f"trash-batch 输入不是有效 JSON：{e}"
-        log(msg)
-        print(msg, file=sys.stderr)
-        return 1
-    if not isinstance(paths, list):
-        msg = "trash-batch 输入必须是 JSON 数组"
-        log(msg)
-        print(msg, file=sys.stderr)
-        return 1
+def _trash_batch_run(paths):
     if not paths:
-        sys.stdout.write("[]\n")
-        return 0
-
+        return []
     results = [None] * len(paths)
     valid_entries = []
     unique_srcs = []
@@ -1895,7 +1891,6 @@ def cmd_trash_batch(raw_input=None):
         if not isinstance(raw, str) or not raw or not is_owned(raw):
             err = "不是图库自己的文件，拒绝删除"
             log(f"批量删除拒绝 {raw}: {err}")
-            print(f"{raw}: {err}", file=sys.stderr)
             results[idx] = {"path": str(raw) if raw is not None else "", "ok": False, "error": err}
             continue
         try:
@@ -1903,13 +1898,11 @@ def cmd_trash_batch(raw_input=None):
         except (OSError, RuntimeError) as e:
             err = str(e)
             log(f"批量删除失败 {raw}: {err}")
-            print(f"{raw}: {err}", file=sys.stderr)
             results[idx] = {"path": raw, "ok": False, "error": err}
             continue
         if not is_owned(src) or not src.is_file():
             err = "不是图库自己的文件，拒绝删除"
             log(f"批量删除拒绝 {raw}: {err}")
-            print(f"{raw}: {err}", file=sys.stderr)
             results[idx] = {"path": raw, "ok": False, "error": err}
             continue
         src_str = str(src)
@@ -1927,25 +1920,41 @@ def cmd_trash_batch(raw_input=None):
             results[idx] = {"path": raw, "ok": True, "error": ""}
         else:
             err = errors.get(src_str, "无法放入回收站")
-            print(f"{raw}: {err}", file=sys.stderr)
             results[idx] = {"path": raw, "ok": False, "error": err}
+    return results
 
+
+def cmd_trash_batch(raw_input=None):
+    text = sys.stdin.read() if raw_input is None else raw_input
+    try:
+        paths = json.loads(text)
+    except ValueError as e:
+        msg = f"trash-batch 输入不是有效 JSON：{e}"
+        log(msg)
+        print(msg, file=sys.stderr)
+        return 1
+    if not isinstance(paths, list):
+        msg = "trash-batch 输入必须是 JSON 数组"
+        log(msg)
+        print(msg, file=sys.stderr)
+        return 1
+    results = _trash_batch_run(paths)
+    for item in results:
+        if not item["ok"]:
+            print(f"{item['path']}: {item['error']}", file=sys.stderr)
     json.dump(results, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
     return 0
 
 
-def cmd_sweep(keep):
-    """同 Windows 版 Retention.SweepNow。绳上的路径由调用方传进来。"""
+def _sweep_run(keep):
     settings = load_settings()
     if settings.get("_load_corrupted"):
         log("设置损坏，暂停自动清理")
-        print(0)
         return 0
     days = retention_days(settings)
     if days <= 0:
         log("保存时间为永久，跳过清理")
-        print(0)
         return 0
     cutoff = time.time() - timedelta(days=days).total_seconds()
     keep_set = set()
@@ -1973,38 +1982,44 @@ def cmd_sweep(keep):
     trashed, _errors = _trash_paths(expired)
     n = len(trashed)
     log(f"清理过期 {n} 张")
-    print(n)
+    return n
+
+
+def cmd_sweep(keep):
+    """同 Windows 版 Retention.SweepNow。绳上的路径由调用方传进来。"""
+    print(_sweep_run(keep))
     return 0
 
 
-def cmd_reveal(path):
+def _reveal_run(path):
     if not is_owned(path):
-        print("不是图库自己的文件", file=sys.stderr)
-        return 1
+        return False, "不是图库自己的文件"
     src = Path(path).resolve()
     if not src.is_file():
-        print("文件不存在", file=sys.stderr)
-        return 1
-    uri = src.as_uri()
+        return False, "文件不存在"
     result = subprocess.run(
         [
             "dbus-send", "--session", "--print-reply",
             "--dest=org.freedesktop.FileManager1",
             "/org/freedesktop/FileManager1",
             "org.freedesktop.FileManager1.ShowItems",
-            "array:string:" + uri,
+            "array:string:" + src.as_uri(),
             "string:",
         ],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
         log("文件管理器接口失败，改为打开所在文件夹: " + (result.stderr or "").strip())
-        subprocess.Popen(
-            ["xdg-open", str(src.parent)],
-            start_new_session=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        subprocess.Popen(["xdg-open", str(src.parent)], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True, ""
+
+
+def cmd_reveal(path):
+    ok, err = _reveal_run(path)
+    if not ok:
+        print(err, file=sys.stderr)
+        return 1
     return 0
 
 
@@ -2058,9 +2073,9 @@ def theme_file(tid):
     return None
 
 
-def load_theme(tid):
+def load_theme(tid, *, template=None):
     if tid == "omarchy":
-        spec = normalize_theme({"name": "跟随 Omarchy"})
+        spec = normalize_theme({"name": "跟随 Omarchy"}, template=template)
         spec["id"] = tid
         return spec
     path = theme_file(tid)
@@ -2074,16 +2089,16 @@ def load_theme(tid):
     if not isinstance(data, dict):
         log(f"主题 {tid} 不是对象，改用默认")
         return None
-    spec = normalize_theme(data)
+    spec = normalize_theme(data, template=template)
     spec["id"] = tid
     return spec
 
 
-def default_theme():
-    spec = load_theme("polaroid-blue")
+def default_theme(template=None):
+    spec = load_theme("polaroid-blue", template=template)
     if spec is not None:
         return spec
-    spec = normalize_theme(THEME_FALLBACK)
+    spec = normalize_theme(THEME_FALLBACK, template=template)
     spec["id"] = "polaroid-blue"
     return spec
 
@@ -2101,7 +2116,7 @@ def current_theme_id():
     return tid
 
 
-def theme_options(*, previews=False):
+def theme_options(*, previews=False, template=None):
     ids = []
     seen = set()
     for tid in ("polaroid-blue", "red-rope", "graphite", "linen"):
@@ -2121,9 +2136,10 @@ def theme_options(*, previews=False):
             if path.stem not in seen and THEME_ID.match(path.stem):
                 ids.append(path.stem)
                 seen.add(path.stem)
+    tmpl = _theme_template() if template is None else template
     out = []
     for tid in ids:
-        spec = load_theme(tid)
+        spec = load_theme(tid, template=tmpl)
         option = {"id": tid, "name": spec["name"] if spec else tid}
         if previews and spec and tid not in ("omarchy", "caelestia"):
             color = spec["rope"]["color"]
@@ -2145,13 +2161,26 @@ def emit_theme(spec):
     sys.stdout.flush()
 
 
-def cmd_theme_current():
+def _current_theme_spec(template=None):
     tid = current_theme_id()
-    spec = load_theme(tid)
+    spec = load_theme(tid, template=template)
     if spec is None:
         log(f"当前主题 {tid} 不可用，退回默认")
-        spec = default_theme()
-    emit_theme(spec)
+        spec = default_theme(template=template)
+    return spec
+
+
+def cmd_theme_current():
+    emit_theme(_current_theme_spec())
+    return 0
+
+
+def cmd_theme_init():
+    tmpl = _theme_template()
+    emit_theme({
+        "current": _current_theme_spec(template=tmpl),
+        "options": theme_options(previews=True, template=tmpl),
+    })
     return 0
 
 
@@ -2164,43 +2193,56 @@ def cmd_theme_list(*, as_json=False, previews=False):
     return 0
 
 
-def cmd_theme_set(tid):
+def _theme_set_run(tid):
     spec = load_theme(tid)
     if spec is None:
-        print(f"没有主题 {tid}", file=sys.stderr)
-        return 1
+        return None, f"没有主题 {tid}"
     set_setting("Theme", tid)
-    emit_theme(spec)
     log(f"切换主题 {tid}")
+    return spec, ""
+
+
+def _theme_next_run():
+    themes = list_themes()
+    if not themes:
+        return None, "没有主题"
+    ids = [tid for tid, _ in themes]
+    cur = current_theme_id()
+    return _theme_set_run(ids[(ids.index(cur) + 1) % len(ids)] if cur in ids else ids[0])
+
+
+def cmd_theme_set(tid):
+    spec, err = _theme_set_run(tid)
+    if err:
+        print(err, file=sys.stderr)
+        return 1
+    emit_theme(spec)
     return 0
 
 
 def cmd_theme_next():
-    themes = list_themes()
-    if not themes:
-        print("没有主题", file=sys.stderr)
+    spec, err = _theme_next_run()
+    if err:
+        print(err, file=sys.stderr)
         return 1
-    ids = [tid for tid, _ in themes]
-    cur = current_theme_id()
-    nxt = ids[(ids.index(cur) + 1) % len(ids)] if cur in ids else ids[0]
-    return cmd_theme_set(nxt)
+    emit_theme(spec)
+    return 0
 
 
 # ---- 设置窗口（同 Windows SettingsWindow.cs）----
 
-def cmd_settings_get():
-    """设置窗口打开时读一次：当前值、可选项、图库占用和张数。"""
+def _settings_get_data(*, include_themes=True):
     settings = load_settings()
     root = library_root()
     count, total = 0, 0
-    for f in owned_files(root):
+    for entry, _, _ in iter_owned_entries(root):
         try:
-            total += f.stat().st_size
+            total += entry.stat(follow_symlinks=False).st_size
             count += 1
         except OSError:
             pass
     days = retention_days(settings)
-    json.dump({
+    data = {
         "libraryPath": str(root),
         "defaultLibraryPath": str(pictures_dir() / "系图"),
         "retentionDays": days if days in [d for d, _ in RETENTION_OPTIONS] else 30,
@@ -2210,44 +2252,55 @@ def cmd_settings_get():
         "collectOptions": [{"value": v, "label": label} for v, label in COLLECT_OPTIONS],
         "ui": "rope" if settings.get("ui") == "rope" else "drawer",
         "theme": current_theme_id(),
-        "themes": theme_options(),
         "count": count,
         "occupied": total,
-    }, sys.stdout, ensure_ascii=False)
+    }
+    if include_themes:
+        data["themes"] = theme_options()
+    return data
+
+
+def cmd_settings_get():
+    """设置窗口打开时读一次：当前值、可选项、图库占用和张数。"""
+    json.dump(_settings_get_data(), sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
     return 0
 
 
-def cmd_settings_set(key, value):
-    """只改设置窗口管理的字段，其他字段原样保留。"""
+def _settings_set_run(key, value):
+    raw = str(value)
     if key == "RetentionDays":
         try:
-            parsed = int(value)
+            parsed = int(raw)
         except ValueError:
             parsed = None
         if parsed not in [d for d, _ in RETENTION_OPTIONS]:
-            print(f"RetentionDays 只能是 {', '.join(str(d) for d, _ in RETENTION_OPTIONS)}", file=sys.stderr)
-            return 1
+            return None, f"RetentionDays 只能是 {', '.join(str(d) for d, _ in RETENTION_OPTIONS)}"
     elif key == "Collect":
-        if value not in COLLECT_MODES:
-            print(f"Collect 只能是 {', '.join(COLLECT_MODES)}", file=sys.stderr)
-            return 1
-        parsed = value
+        if raw not in COLLECT_MODES:
+            return None, f"Collect 只能是 {', '.join(COLLECT_MODES)}"
+        parsed = raw
     elif key == "CollectImageUrls":
-        if value.lower() not in ("true", "false", "1", "0"):
-            print("CollectImageUrls 只能是 true、false、1 或 0", file=sys.stderr)
-            return 1
-        parsed = value.lower() in ("true", "1")
+        if raw.lower() not in ("true", "false", "1", "0"):
+            return None, "CollectImageUrls 只能是 true、false、1 或 0"
+        parsed = raw.lower() in ("true", "1")
     elif key == "ui":
-        if value not in ("drawer", "rope"):
-            print("ui 只能是 drawer 或 rope", file=sys.stderr)
-            return 1
-        parsed = value
+        if raw not in ("drawer", "rope"):
+            return None, "ui 只能是 drawer 或 rope"
+        parsed = raw
     else:
-        print(f"settings-set 不管 {key}", file=sys.stderr)
-        return 1
+        return None, f"settings-set 不管 {key}"
     set_setting(key, parsed)
     log(f"设置 {key} = {parsed}")
+    return parsed, ""
+
+
+def cmd_settings_set(key, value):
+    """只改设置窗口管理的字段，其他字段原样保留。"""
+    parsed, err = _settings_set_run(key, value)
+    if err:
+        print(err, file=sys.stderr)
+        return 1
     print(parsed)
     return 0
 
@@ -2259,23 +2312,18 @@ def _same_dir(a, b):
         return False
 
 
-def cmd_library_move(dest, move):
-    """换图库位置（同 Library.ChangeRoot）。move 为 1 时把系图自己的文件按原来的子文件夹搬过去，
-    重名另起 _n。别的文件不碰。输出一行 JSON：root 和 moved（[旧路径, 新路径] 列表），绳上路径按它改。"""
+def _library_move_run(dest, move):
     if move not in ("0", "1"):
-        print("library-move 的第二个参数是 0 或 1", file=sys.stderr)
-        return 1
+        return None, "library-move 的第二个参数是 0 或 1"
     target = Path(dest).expanduser()
     if not target.is_absolute():
-        print("图库位置要写绝对路径", file=sys.stderr)
-        return 1
+        return None, "图库位置要写绝对路径"
     import shutil
 
     def go():
         old_root = library_root()
         if old_root.is_dir() and old_root.resolve() in target.resolve().parents:
-            print("新位置不能放在原图库里面", file=sys.stderr)
-            return 1
+            return None, "新位置不能放在原图库里面"
         target.mkdir(parents=True, exist_ok=True)
         (target / FAVORITES).mkdir(exist_ok=True)
         new_root = target.resolve()
@@ -2299,25 +2347,42 @@ def cmd_library_move(dest, move):
             HASH_CACHE.unlink()
         except FileNotFoundError:
             pass
+        _HASH_MEM["key"] = None
         log(f"图库位置 {new_root}，搬了 {len(moved)} 张")
-        json.dump({"root": str(new_root), "moved": moved}, sys.stdout, ensure_ascii=False)
-        sys.stdout.write("\n")
-        return 0
+        return {"root": str(new_root), "moved": moved}, ""
 
     return _with_import_lock(go)
 
 
-def cmd_pick_folder(start):
-    """有 zenity 或 kdialog 就弹系统的选文件夹对话框，输出选中的路径；取消或都没有时什么也不输出。"""
+def cmd_library_move(dest, move):
+    """换图库位置（同 Library.ChangeRoot）。move 为 1 时把系图自己的文件按原来的子文件夹搬过去，
+    重名另起 _n。别的文件不碰。输出一行 JSON：root 和 moved（[旧路径, 新路径] 列表），绳上路径按它改。"""
+    out, err = _library_move_run(dest, move)
+    if err:
+        print(err, file=sys.stderr)
+        return 1
+    json.dump(out, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+    return 0
+
+
+def _pick_folder_run(start):
     import shutil
     if shutil.which("zenity"):
         cmd = ["zenity", "--file-selection", "--directory", "--title=选择图库位置", f"--filename={start}/"]
     elif shutil.which("kdialog"):
         cmd = ["kdialog", "--getexistingdirectory", start, "--title", "选择图库位置"]
     else:
-        print("没有 zenity 或 kdialog，直接在框里输入路径", file=sys.stderr)
-        return 3
-    out = subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+        return "", "没有 zenity 或 kdialog，直接在框里输入路径", 3
+    return subprocess.run(cmd, capture_output=True, text=True).stdout.strip(), "", 0
+
+
+def cmd_pick_folder(start):
+    """有 zenity 或 kdialog 就弹系统的选文件夹对话框，输出选中的路径；取消或都没有时什么也不输出。"""
+    out, err, code = _pick_folder_run(start)
+    if err:
+        print(err, file=sys.stderr)
+        return code
     if out:
         print(out)
     return 0
@@ -2361,19 +2426,25 @@ def editor_command(path, env=None, which=None):
     return "xdg-open", ["xdg-open", path]
 
 
-def cmd_edit(path):
-    """打开编辑器后马上返回，输出用的编辑器名字。只编辑系图自己的文件。"""
+def _edit_run(path):
     if not is_owned(path) or not Path(path).is_file():
-        print("不是图库自己的文件，拒绝编辑", file=sys.stderr)
-        return 1
+        return "", "不是图库自己的文件，拒绝编辑"
     name, cmd = editor_command(str(Path(path).resolve()))
     try:
         subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as e:
-        print(f"打不开编辑器 {name}：{e}", file=sys.stderr)
-        return 1
+        return "", f"打不开编辑器 {name}：{e}"
     log(f"编辑 {path}（{name}）")
+    return name, ""
+
+
+def cmd_edit(path):
+    """打开编辑器后马上返回，输出用的编辑器名字。只编辑系图自己的文件。"""
+    name, err = _edit_run(path)
+    if err:
+        print(err, file=sys.stderr)
+        return 1
     print(name)
     return 0
 
@@ -2473,6 +2544,7 @@ def capture_grim():
 
 
 def capture_spectacle():
+    import tempfile
     runtime = os.environ.get("XDG_RUNTIME_DIR", "")
     if not os.path.isabs(runtime):
         raise OSError("Spectacle 截图需要有效的 XDG_RUNTIME_DIR")
@@ -2631,6 +2703,7 @@ def cmd_capture_prepare(screen, x, y, w, h, dpr):
     from concurrent.futures import ThreadPoolExecutor
     import math
     import signal
+    import tempfile
     from shutil import which
 
     if not which("spectacle"):
@@ -2727,14 +2800,17 @@ def cmd_capture():
 
 
 def finish_capture(data, geometry, description):
-    dest = import_bytes(data, "截图")
+    dest, _, err, prepared = _import_bytes_prepared(data, "截图")
     if dest is None:
         print("截到的图解不开", file=sys.stderr)
         return 1
     log(f"截图 {description} {dest}")
     if copy_to_clipboard_enabled(load_settings()):
         try:
-            cmd_copy(str(dest))
+            if cmd_copy is _CMD_COPY and prepared is not None:
+                _copy_prepared(*prepared)
+            else:
+                cmd_copy(str(dest))
         except Exception as e:
             log(f"截图复制失败：{e}")
     out = {"path": str(Path(dest).resolve())}
@@ -2767,32 +2843,399 @@ def save_dialog_command(start, which=None):
     return None
 
 
-def cmd_save_as(path, dest=None):
-    """把系图自己的一张图复制一份到 dest；没给 dest 就弹对话框问。输出保存的位置，取消时不输出。
-    没加扩展名就补 .png。没有对话框工具时退出码 3。"""
+def _save_as_run(path, dest=None):
     import shutil
     if not is_owned(path) or not Path(path).is_file():
-        print("不是图库自己的文件", file=sys.stderr)
-        return 1
+        return "", "不是图库自己的文件", 1
     src = Path(path).resolve()
     if dest is None:
         cmd = save_dialog_command(pictures_dir() / src.name)
         if cmd is None:
-            print("没有 zenity 或 kdialog，弹不出保存对话框；可以右键「在文件管理器中显示」再复制", file=sys.stderr)
-            return 3
+            return "", "没有 zenity 或 kdialog，弹不出保存对话框；可以右键「在文件管理器中显示」再复制", 3
         dest = subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
         if not dest:
-            return 0
+            return "", "", 0
     out = Path(dest).expanduser()
     if out.suffix == "":
         out = out.with_suffix(".png")
     if out.exists() and out.resolve() == src:
-        print(out)
-        return 0
+        return str(out), "", 0
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, out)
     log(f"另存为 {out}")
-    print(out)
+    return str(out), "", 0
+
+
+def cmd_save_as(path, dest=None):
+    """把系图自己的一张图复制一份到 dest；没给 dest 就弹对话框问。输出保存的位置，取消时不输出。
+    没加扩展名就补 .png。没有对话框工具时退出码 3。"""
+    out, err, code = _save_as_run(path, dest)
+    if err:
+        print(err, file=sys.stderr)
+        return code
+    if out:
+        print(out)
+    return 0
+
+
+def _import_file_result(path, label, *, auto=False, created=False, ready=False):
+    if auto:
+        if collect_mode(load_settings()) == "own" or not is_screenshot_file(path):
+            return "", ""
+        if created:
+            p = Path(path)
+            if p.suffix.lower() != ".png" or not p.is_file():
+                return "", ""
+            try:
+                data, st = _read_file_bounded(p)
+            except OSError:
+                return "", ""
+            if data is None:
+                log(f"太大 {p}")
+                return "", _size_limit_message()
+            if not _is_complete_png_bytes(data):
+                return "", ""
+            dest, recent_match, err = _import_bytes_with_error(data, "截图", datetime.fromtimestamp(st.st_mtime))
+            if recent_match:
+                return "", ""
+            return (str(dest), "") if dest else ("", f"图片解不开，不进图库：{err}" if err else "图片解不开，不进图库")
+    p = Path(path)
+    if is_owned(p):
+        return str(p.resolve()), ""
+    if ready:
+        try:
+            if p.stat().st_size <= 0 and not wait_stable(p):
+                log(f"读不到稳定的文件 {p}")
+                return "", f"读不到稳定的文件 {p}"
+        except OSError:
+            if not wait_stable(p):
+                log(f"读不到稳定的文件 {p}")
+                return "", f"读不到稳定的文件 {p}"
+    elif not wait_stable(p):
+        log(f"读不到稳定的文件 {p}")
+        return "", f"读不到稳定的文件 {p}"
+    try:
+        data, st = _read_file_bounded(p)
+    except OSError as e:
+        log(f"读不到文件 {p}：{e}")
+        return "", f"读不到文件：{e}"
+    if data is None:
+        log(f"太大 {p}")
+        return "", _size_limit_message()
+    when = datetime.fromtimestamp(st.st_mtime)
+    dest, recent_match, err = _import_bytes_with_error(
+        data, "截图" if auto else label, when, from_clipboard=(not auto and label == "剪贴板")
+    )
+    if auto and recent_match:
+        return "", ""
+    if dest is None:
+        return "", f"图片解不开，不进图库：{err}" if err else "图片解不开，不进图库"
+    return str(dest), ""
+
+
+def _fetch_result(url):
+    import urllib.request
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        log(f"拒绝的地址 {url}")
+        return "", "只接受 http(s) 图片地址"
+    req = urllib.request.Request(url, headers={"User-Agent": "Xitu/1.0"})
+    try:
+        resp = _http_only_opener().open(req, timeout=FETCH_TIMEOUT)
+    except Exception as e:
+        log(f"下载失败 {url}：{e}")
+        return "", f"下载失败：{e}"
+    with resp:
+        final = resp.geturl()
+        if urllib.parse.urlsplit(final).scheme not in ("http", "https"):
+            log(f"拒绝的最终地址 {final}")
+            return "", "拒绝跳转到非 http(s)"
+        ctype = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if not ctype.startswith("image/"):
+            log(f"不是图片 {url} Content-Type={ctype or '空'}")
+            return "", f"不是图片：{ctype or '无 Content-Type'}"
+        declared = resp.headers.get("Content-Length")
+        if declared:
+            try:
+                if int(declared) > FETCH_MAX:
+                    log(f"太大 {url} Content-Length={declared}")
+                    return "", _size_limit_message()
+            except ValueError:
+                pass
+        data = _read_bounded(resp, FETCH_MAX)
+        if data is None:
+            log(f"太大 {url}")
+            return "", _size_limit_message()
+    if not data:
+        return "", "空的图片"
+    dest, _, err = _import_bytes_with_error(data, "拖入")
+    if dest is None:
+        return "", f"图片解不开，不进图库：{err}" if err else "图片解不开，不进图库"
+    return str(dest), ""
+
+
+def _import_b64_result(label, payload_text):
+    import base64
+    raw = payload_text.encode("ascii", "ignore") if isinstance(payload_text, str) else payload_text
+    if len(raw) > _b64_read_limit():
+        log("import-b64 输入超过上限")
+        return "", _size_limit_message()
+    try:
+        data = base64.b64decode(raw.strip(), validate=False)
+    except Exception as e:
+        return "", f"图像数据解不开：{e}"
+    if not data:
+        return "", "图像数据是空的"
+    if len(data) > FETCH_MAX:
+        return "", _size_limit_message()
+    dest, _, err = _import_bytes_with_error(data, label or "拖入")
+    if dest is None:
+        return "", f"图片解不开，不进图库：{err}" if err else "图片解不开，不进图库"
+    return str(dest), ""
+
+
+def _clip_import_bitmap_data(data):
+    if not data:
+        return "", ""
+    digest = sha256_bytes(data)
+    now = time.time()
+    try:
+        own = json.loads(OWN_CLIP.read_text(encoding="utf-8"))
+        if 0 <= now - own.get("time", 0) < OWN_CLIP_SECONDS:
+            if own.get("hash") == digest or (own.get("pixels") and own["pixels"] == pixel_hash(data)):
+                return "", ""
+    except (OSError, ValueError, TypeError, AttributeError, ImageDecodeError):
+        pass
+    label = "剪贴板"
+    data_len = len(data)
+    for shots, _ in screenshot_dirs():
+        try:
+            with os.scandir(shots) as entries:
+                for entry in entries:
+                    if not entry.name.lower().endswith(".png"):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if now - st.st_mtime < 5 and st.st_size == data_len and sha256_bytes(Path(entry.path).read_bytes()) == digest:
+                        label = "截图"
+                        break
+            if label == "截图":
+                break
+        except OSError:
+            pass
+    path, recent_match, err = _import_bytes_with_error(data, label, from_clipboard=True)
+    if recent_match:
+        return "", ""
+    if path is None:
+        return "", f"图片解不开，不进图库：{err}" if err else "图片解不开，不进图库"
+    return str(path), ""
+
+
+def _clip_import_url_result(kind, value):
+    import base64
+    import http.client
+    try:
+        if kind == "data":
+            data = base64.b64decode(value, validate=True)
+        elif kind == "x_photo":
+            data = _download_x_photo(value)
+        else:
+            data = _download_clipboard_image(value)
+        if not data or len(data) > FETCH_MAX:
+            raise ValueError("无效的图片长度")
+        path, recent_match, err = _import_bytes_with_error(data, "剪贴板", from_clipboard=True)
+        if err:
+            log("剪贴板链接图片解码失败：" + err)
+        elif path and not recent_match:
+            return str(path)
+    except ValueError as exc:
+        log(f"剪贴板图片链接导入失败：{exc}")
+    except (OSError, http.client.HTTPException) as exc:
+        log(f"剪贴板图片链接导入失败：{type(exc).__name__}")
+    return ""
+
+
+def _theme_init_data():
+    tmpl = _theme_template()
+    return {"current": _current_theme_spec(template=tmpl), "options": theme_options(previews=True, template=tmpl)}
+
+
+def _worker_dispatch(cmd, args):
+    a = args if isinstance(args, dict) else {}
+    table = {
+        "missing": lambda: ([p for p in (a.get("paths") or []) if isinstance(p, str) and p and not os.path.exists(p)], ""),
+        "load-state": lambda: (_load_state_list(), ""),
+        "save-state": lambda: (cmd_save_state(a.get("paths") or []) == 0, ""),
+        "scan": lambda: (_scan_data(), ""),
+        "favorite-batch": lambda: (_favorite_batch_run(a.get("items") or []), ""),
+        "trash-batch": lambda: (_trash_batch_run(a.get("paths") or []), ""),
+        "sweep": lambda: (_sweep_run(a.get("keep") or []), ""),
+        "copy": lambda: (cmd_copy(a["path"]) == 0, ""),
+        "reveal": lambda: _reveal_run(a["path"]),
+        "edit": lambda: _edit_run(a["path"]),
+        "save-as": lambda: _save_as_run(a["path"], a.get("dest"))[:2],
+        "pick-folder": lambda: _pick_folder_run(a.get("start") or str(HOME))[:2],
+        "library-root": lambda: (str(library_root()), ""),
+        "library-move": lambda: _library_move_run(a["dest"], "1" if a.get("move") else "0"),
+        "settings-get": lambda: (_settings_get_data(include_themes=bool(a.get("themes", False))), ""),
+        "settings-set": lambda: (lambda v, e: (None, e) if e else ({"key": a["key"], "value": v}, ""))(*_settings_set_run(a["key"], a["value"])),
+        "theme-init": lambda: (_theme_init_data(), ""),
+        "theme-current": lambda: (_current_theme_spec(), ""),
+        "theme-list": lambda: (theme_options(previews=bool(a.get("previews", True))), ""),
+        "theme-set": lambda: _theme_set_run(a.get("id") or ""),
+        "theme-next": _theme_next_run,
+        "import": lambda: _import_file_result(a["path"], a.get("source") or "文件",
+                                              auto=bool(a.get("auto")), created=bool(a.get("created")), ready=bool(a.get("ready"))),
+        "import-b64": lambda: _import_b64_result(a.get("source") or "拖入", a.get("payload") or ""),
+        "fetch": lambda: _fetch_result(a["url"]),
+        "check-deps": lambda: ([{"name": n, "use": u, "required": r} for n, u, r in _check_deps_run(notify=bool(a.get("notify")))[0]], ""),
+    }
+    fn = table.get(cmd)
+    return fn() if fn is not None else (None, f"不认识的命令 {cmd}")
+
+
+_WORKER_ASYNC_CMDS = frozenset({
+    "import", "import-b64", "fetch", "sweep", "library-move", "save-as", "pick-folder", "reveal", "check-deps"
+})
+
+
+def cmd_worker(watch=False):
+    """统一常驻助手：stdin 收 JSON-RPC 请求，stdout 发响应与后台监听推送，避免高频起解释器。"""
+    from concurrent.futures import ThreadPoolExecutor
+    import shutil
+
+    _set_pdeathsig()
+    emit_lock = threading.Lock()
+    stop_event = threading.Event()
+    child_procs = [None, None]
+    child_lock = threading.Lock()
+    pool = ThreadPoolExecutor(max_workers=4)
+
+    def emit(obj):
+        line = json.dumps(obj, ensure_ascii=False) + "\n"
+        with emit_lock:
+            try:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            except BrokenPipeError:
+                stop_event.set()
+
+    def set_proc(slot, proc):
+        with child_lock:
+            child_procs[slot] = proc
+
+    def emit_import(dest, err):
+        if dest:
+            emit({"event": "hang", "path": dest})
+        elif err:
+            emit({"event": "log", "message": err})
+
+    def handle_request(req_id, cmd, args):
+        try:
+            result, err = _worker_dispatch(cmd, args)
+            emit({"id": req_id, "ok": not err, "result": result, "error": err or ""})
+        except Exception as exc:
+            log(f"worker {cmd} 失败：{exc!r}")
+            emit({"id": req_id, "ok": False, "result": None, "error": str(exc)})
+
+    def shots_thread():
+        def on_shot(event, file_path):
+            if not re.search(r"\.(png|jpe?g|webp)$", str(file_path), re.I):
+                return
+            pool.submit(lambda: emit_import(*_import_file_result(
+                str(file_path), "截图", auto=True,
+                created=(event == "CREATE"), ready=(event in ("CLOSE_WRITE", "MOVED_TO")),
+            )))
+        while not stop_event.is_set():
+            try:
+                _watch_shots_loop(on_shot, stop_event=stop_event, proc_hook=lambda p: set_proc(0, p))
+            except Exception as exc:
+                log(f"截图监听异常：{exc!r}")
+            if not stop_event.is_set():
+                stop_event.wait(5)
+
+    def clip_thread():
+        if not shutil.which("wl-paste"):
+            log("没有 wl-paste，剪贴板自动收集停用")
+            return
+        while not stop_event.is_set():
+            armed_at = time.monotonic() + 2.0
+            proc = None
+            try:
+                proc = subprocess.Popen(["wl-paste", "--watch", "echo"], stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True, preexec_fn=_set_pdeathsig)
+                set_proc(1, proc)
+                for _ in proc.stdout:
+                    if stop_event.is_set():
+                        break
+                    if time.monotonic() < armed_at:
+                        continue
+                    try:
+                        source = _clip_source(clip_types(), load_settings())
+                    except Exception as exc:
+                        log(f"剪贴板检测失败：{exc!r}")
+                        continue
+                    if source is None:
+                        continue
+                    kind, value = source
+                    if kind == "bitmap":
+                        status, data = _read_clipboard_bitmap_retry(value)
+                        if status == "too_large":
+                            log("剪贴板" + _size_limit_message())
+                        elif data:
+                            pool.submit(lambda raw=data: emit_import(*_clip_import_bitmap_data(raw)))
+                    else:
+                        pool.submit(lambda k=kind, v=value: emit_import(_clip_import_url_result(k, v), ""))
+            except Exception as exc:
+                log(f"剪贴板监听异常：{exc!r}")
+            finally:
+                set_proc(1, None)
+                if proc is not None and proc.poll() is None:
+                    _terminate_proc(proc)
+            if not stop_event.is_set():
+                stop_event.wait(5)
+
+    if watch:
+        for name, target in (("xitu-shots", shots_thread), ("xitu-clip", clip_thread)):
+            threading.Thread(target=target, name=name, daemon=True).start()
+
+    try:
+        for line in sys.stdin:
+            if stop_event.is_set():
+                break
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                req = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(req, dict):
+                continue
+            req_id, cmd, args = req.get("id"), str(req.get("cmd") or ""), req.get("args") or {}
+            if cmd in _WORKER_ASYNC_CMDS:
+                pool.submit(handle_request, req_id, cmd, args)
+            else:
+                handle_request(req_id, cmd, args)
+    except BrokenPipeError:
+        pass
+    finally:
+        stop_event.set()
+        with child_lock:
+            for p in child_procs:
+                if p is not None and p.poll() is None:
+                    _terminate_proc(p)
+        pool.shutdown(wait=False)
+    return 0
+
+
+def _cli_omarchy_palette():
+    palette = omarchy_palette.read_palette(HOME)
+    if palette is None:
+        return 1
+    emit_theme(palette)
     return 0
 
 
@@ -2800,95 +3243,58 @@ def main(argv):
     if not argv:
         print(__doc__, file=sys.stderr)
         return 2
-    cmd, args = argv[0], argv[1:]
+    cmd, a = argv[0], argv[1:]
+    dispatch = {
+        "worker": lambda: cmd_worker(watch="--watch" in a),
+        "import": lambda: cmd_import(a[0], a[1] if len(a) > 1 else "文件", ready="--ready" in a[1:]),
+        "auto-import": lambda: cmd_auto_import(a[0], created="--created" in a[1:], ready="--ready" in a[1:]),
+        "import-b64": lambda: cmd_import_b64(a[0] if a else "拖入"),
+        "fetch": lambda: cmd_fetch(a[0]),
+        "clip": cmd_clip,
+        "copy": lambda: cmd_copy(a[0]),
+        "missing": lambda: cmd_missing(a),
+        "missing-daemon": cmd_missing_daemon,
+        "load-state": cmd_load_state,
+        "save-state": lambda: cmd_save_state(a),
+        "run": lambda: cmd_run(a),
+        "screenshot-dir": lambda: (print("\n".join(str(d) for d, _ in screenshot_dirs())) if screenshot_dirs() else None) or 0,
+        "watch-shots": cmd_watch_shots,
+        "check-deps": lambda: cmd_check_deps(notify="--notify" in a),
+        "library-root": lambda: print(library_root()) or 0,
+        "scan": cmd_scan,
+        "favorite": lambda: cmd_favorite(a[0], a[1] if len(a) > 1 else ""),
+        "favorite-batch": cmd_favorite_batch,
+        "trash": lambda: cmd_trash(a[0]),
+        "trash-batch": cmd_trash_batch,
+        "sweep": lambda: cmd_sweep(a),
+        "reveal": lambda: cmd_reveal(a[0]),
+        "omarchy-palette": _cli_omarchy_palette,
+        "watch-omarchy": lambda: (_set_pdeathsig(), omarchy_palette.watch(HOME, emit_theme))[1],
+        "theme-init": cmd_theme_init,
+        "theme-current": cmd_theme_current,
+        "theme-list": lambda: cmd_theme_list(as_json="--json" in a, previews="--previews" in a),
+        "theme-set": lambda: cmd_theme_set(a[0] if a else ""),
+        "theme-next": cmd_theme_next,
+        "save-as": lambda: cmd_save_as(a[0], a[1] if len(a) > 1 else None),
+        "capture": cmd_capture,
+        "capture-prepare": lambda: cmd_capture_prepare(*a),
+        "capture-crop": lambda: cmd_capture_crop(*a),
+        "edit": lambda: cmd_edit(a[0]),
+        "settings-get": cmd_settings_get,
+        "settings-set": lambda: cmd_settings_set(a[0], a[1]),
+        "library-move": lambda: cmd_library_move(a[0], a[1] if len(a) > 1 else ""),
+        "pick-folder": lambda: cmd_pick_folder(a[0] if a else str(HOME)),
+    }
+    fn = dispatch.get(cmd)
+    if fn is None:
+        print(f"不认识的命令 {cmd}", file=sys.stderr)
+        return 2
     try:
-        if cmd == "import":
-            return cmd_import(args[0], args[1] if len(args) > 1 else "文件")
-        if cmd == "auto-import":
-            return cmd_auto_import(args[0], created="--created" in args[1:])
-        if cmd == "import-b64":
-            return cmd_import_b64(args[0] if args else "拖入")
-        if cmd == "fetch":
-            return cmd_fetch(args[0])
-        if cmd == "clip":
-            return cmd_clip()
-        if cmd == "copy":
-            return cmd_copy(args[0])
-        if cmd == "missing":
-            return cmd_missing(args)
-        if cmd == "missing-daemon":
-            return cmd_missing_daemon()
-        if cmd == "load-state":
-            return cmd_load_state()
-        if cmd == "save-state":
-            return cmd_save_state(args)
-        if cmd == "run":
-            return cmd_run(args)
-        if cmd == "screenshot-dir":
-            for d, _ in screenshot_dirs():
-                print(d)
-            return 0
-        if cmd == "watch-shots":
-            return cmd_watch_shots()
-        if cmd == "check-deps":
-            return cmd_check_deps(notify="--notify" in args)
-        if cmd == "library-root":
-            print(library_root())
-            return 0
-        if cmd == "scan":
-            return cmd_scan()
-        if cmd == "favorite":
-            return cmd_favorite(args[0], args[1] if len(args) > 1 else "")
-        if cmd == "favorite-batch":
-            return cmd_favorite_batch()
-        if cmd == "trash":
-            return cmd_trash(args[0])
-        if cmd == "trash-batch":
-            return cmd_trash_batch()
-        if cmd == "sweep":
-            return cmd_sweep(args)
-        if cmd == "reveal":
-            return cmd_reveal(args[0])
-        if cmd == "omarchy-palette":
-            palette = omarchy_palette.read_palette(HOME)
-            if palette is None:
-                return 1
-            emit_theme(palette)
-            return 0
-        if cmd == "watch-omarchy":
-            return omarchy_palette.watch(HOME, emit_theme)
-        if cmd == "theme-current":
-            return cmd_theme_current()
-        if cmd == "theme-list":
-            return cmd_theme_list(as_json="--json" in args, previews="--previews" in args)
-        if cmd == "theme-set":
-            return cmd_theme_set(args[0] if args else "")
-        if cmd == "theme-next":
-            return cmd_theme_next()
-        if cmd == "save-as":
-            return cmd_save_as(args[0], args[1] if len(args) > 1 else None)
-        if cmd == "capture":
-            return cmd_capture()
-        if cmd == "capture-prepare":
-            return cmd_capture_prepare(*args)
-        if cmd == "capture-crop":
-            return cmd_capture_crop(*args)
-        if cmd == "edit":
-            return cmd_edit(args[0])
-        if cmd == "settings-get":
-            return cmd_settings_get()
-        if cmd == "settings-set":
-            return cmd_settings_set(args[0], args[1])
-        if cmd == "library-move":
-            return cmd_library_move(args[0], args[1] if len(args) > 1 else "")
-        if cmd == "pick-folder":
-            return cmd_pick_folder(args[0] if args else str(HOME))
+        return fn()
     except Exception as e:  # 记日志，别让 QML 那边卡住
         log(f"{cmd} 失败：{e!r}")
         print(f"{cmd} 失败：{e}", file=sys.stderr)
         return 1
-    print(f"不认识的命令 {cmd}", file=sys.stderr)
-    return 2
 
 
 if __name__ == "__main__":

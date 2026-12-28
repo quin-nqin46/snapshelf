@@ -152,6 +152,8 @@ public sealed class DataSafetyTests : IDisposable
                 .ToList();
 
             Assert.Equal(expected, actual);
+            Assert.Equal(expected, LibraryPaths.OwnedFileInfos(root)
+                .Select(file => file.FullName).OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToList());
             Assert.Equal(ownedInMonth1 + ownedInMonth2, actual.Count);
 
             // Count ancestor depth of root to verify O(1) attribute checks per matching file (no ancestor re-walks).

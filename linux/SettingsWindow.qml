@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import Quickshell
-import Quickshell.Io
 import "fonts.js" as F
 import "ui-format.js" as Format
 
@@ -29,6 +28,9 @@ FloatingWindow {
     property string uiStatus: ""
     property bool savingUi: false
     property string cleanResult: ""
+    property bool loading: false
+    property bool picking: false
+    property bool sweeping: false
     property bool busy: false
     property string pendingDest: ""
     property bool askMove: false
@@ -51,8 +53,18 @@ FloatingWindow {
     }
 
     function reload() {
-        if (getProc.running) return;
-        getProc.running = true;
+        if (loading) return;
+        loading = true;
+        win.shell.rpc("settings-get", {}, data => {
+            win.loading = false;
+            if (!data || typeof data !== "object") return;
+            win.info = data;
+            win.pathText = data.libraryPath || "";
+            win.loaded = true;
+        }, err => {
+            win.loading = false;
+            if (err) win.shell.log("settings-get 失败：" + err);
+        });
     }
 
     function setValue(key, value) {
@@ -61,7 +73,31 @@ FloatingWindow {
             savingUi = true;
             uiStatus = "";
         }
-        setJob.createObject(win, { key: key, value: String(value) });
+        win.shell.rpc("settings-set", { key: key, value: value }, res => {
+            if (key === "ui") win.savingUi = false;
+            var val = res ? res.value : value;
+            win.shell.log("设置 " + key + " = " + val);
+            var next = Object.assign({}, win.info);
+            if (key === "RetentionDays") next.retentionDays = val;
+            else if (key === "Collect") next.collect = val;
+            else if (key === "CollectImageUrls") next.collectImageUrls = !!val;
+            else if (key === "ui") {
+                next.ui = val;
+                win.uiStatus = win.shell.uiOverride !== ""
+                    ? "已保存。取消 XITU_UI 并重启系图后生效。"
+                    : "已保存。重启系图后生效。";
+            }
+            win.info = next;
+            if (key !== "ui") win.shell.libraryTick++;
+        }, err => {
+            if (key === "ui") {
+                win.savingUi = false;
+                win.uiStatus = err || "";
+            } else {
+                win.status = err || "";
+            }
+            win.reload();
+        });
     }
 
     // 「应用」：路径没变不做事；图库里有图时先问要不要搬，同 ChangePath
@@ -80,115 +116,20 @@ FloatingWindow {
         askMove = false;
         busy = true;
         status = move ? "正在搬图…" : "";
-        moveProc.command = [shell.pythonBin, shell.helper, "library-move", pendingDest, move ? "1" : "0"];
-        moveProc.running = true;
-    }
-
-    Process {
-        id: getProc
-        command: [win.shell.pythonBin, win.shell.helper, "settings-get"]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                try {
-                    win.info = JSON.parse(text);
-                    win.pathText = win.info.libraryPath;
-                    win.loaded = true;
-                } catch (e) {
-                    win.shell.log("settings-get 读不懂：" + e);
-                }
+        win.shell.rpc("library-move", { dest: pendingDest, move: !!move }, out => {
+            win.busy = false;
+            if (out && Array.isArray(out.moved)) {
+                for (var i = 0; i < out.moved.length; i++)
+                    win.shell.relocate(out.moved[i][0], out.moved[i][1], false);
+                win.shell.libraryTick++;
+                win.status = out.moved.length > 0 ? "已搬 " + out.moved.length + " 张到新位置" : "图库位置已更改";
             }
-        }
-        stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") win.shell.log(text.trim()) }
-    }
-
-    Component {
-        id: setJob
-        Process {
-            id: setProc
-            property string key
-            property string value
-            running: true
-            command: [win.shell.pythonBin, win.shell.helper, "settings-set", key, value]
-            stdout: StdioCollector {
-                onStreamFinished: {
-                    if (text.trim() !== "") {
-                        win.shell.log("设置 " + setProc.key + " = " + text.trim());
-                        if (setProc.key === "ui") {
-                            win.uiStatus = win.shell.uiOverride !== ""
-                                ? "已保存。取消 XITU_UI 并重启系图后生效。"
-                                : "已保存。重启系图后生效。";
-                        } else {
-                            win.shell.libraryTick++;
-                        }
-                    }
-                }
-            }
-            stderr: StdioCollector {
-                onStreamFinished: {
-                    if (text.trim() === "") return;
-                    if (setProc.key === "ui") win.uiStatus = text.trim();
-                    else win.status = text.trim();
-                }
-            }
-            onExited: {
-                if (key === "ui") win.savingUi = false;
-                win.reload();
-                setProc.destroy();
-            }
-        }
-    }
-
-    Process {
-        id: moveProc
-        stdout: StdioCollector {
-            onStreamFinished: {
-                win.busy = false;
-                if (text.trim() === "") return;
-                try {
-                    var out = JSON.parse(text);
-                    for (var i = 0; i < out.moved.length; i++)
-                        win.shell.relocate(out.moved[i][0], out.moved[i][1], false);
-                    win.shell.libraryTick++;
-                    win.status = out.moved.length > 0 ? "已搬 " + out.moved.length + " 张到新位置" : "图库位置已更改";
-                } catch (e) {
-                    win.shell.log("library-move 读不懂：" + e);
-                }
-                win.reload();
-            }
-        }
-        stderr: StdioCollector {
-            onStreamFinished: {
-                if (text.trim() === "") return;
-                win.busy = false;
-                win.status = text.trim();
-                win.pathText = win.info.libraryPath || "";
-            }
-        }
-    }
-
-    Process {
-        id: pickProc
-        stdout: StdioCollector {
-            onStreamFinished: {
-                var p = text.trim();
-                if (p !== "") { win.pathText = p; win.changeLibrary(p); }
-            }
-        }
-        stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") win.status = text.trim() }
-    }
-
-    Process {
-        id: sweepNow
-        stdout: StdioCollector {
-            onStreamFinished: {
-                win.busy = false;
-                var n = parseInt(text.trim()) || 0;
-                win.cleanResult = n === 0 ? "没有过期的图" : "已清理 " + n + " 张（进回收站）";
-                if (n > 0) win.shell.libraryTick++;
-                win.reload();
-            }
-        }
-        stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") { win.busy = false; win.cleanResult = text.trim(); } }
+            win.reload();
+        }, err => {
+            win.busy = false;
+            win.status = err || "";
+            win.pathText = win.info.libraryPath || "";
+        });
     }
 
     component Heading: Text {
@@ -425,11 +366,16 @@ FloatingWindow {
                     Action {
                         id: browse
                         text: "浏览"
-                        enabled: !win.busy && !pickProc.running
+                        enabled: !win.busy && !win.picking
                         onClicked: {
-                            pickProc.command = [win.shell.pythonBin, win.shell.helper, "pick-folder",
-                                win.info.libraryPath || win.shell.home];
-                            pickProc.running = true;
+                            win.picking = true;
+                            win.shell.rpc("pick-folder", { start: win.info.libraryPath || win.shell.home }, p => {
+                                win.picking = false;
+                                if (p) { win.pathText = p; win.changeLibrary(p); }
+                            }, err => {
+                                win.picking = false;
+                                if (err) win.status = err;
+                            });
                         }
                     }
                     Action {
@@ -532,14 +478,25 @@ FloatingWindow {
                 }
                 Note { text: "过期图片会移到回收站。已收藏或仍在抽屉或绳子上的图片会保留。"; width: parent.width }
                 Action {
-                    text: sweepNow.running ? "清理中…" : "立即清理过期"
+                    text: win.sweeping ? "清理中…" : "立即清理过期"
                     variant: "dangerOutline"
-                    enabled: !win.busy && !sweepNow.running
+                    enabled: !win.busy && !win.sweeping
                     onClicked: {
                         win.cleanResult = "";
                         win.busy = true;
-                        sweepNow.command = [win.shell.pythonBin, win.shell.helper, "sweep"].concat(win.shell.livePaths());
-                        sweepNow.running = true;
+                        win.sweeping = true;
+                        win.shell.rpc("sweep", { keep: win.shell.livePaths() }, n => {
+                            win.busy = false;
+                            win.sweeping = false;
+                            var count = parseInt(n) || 0;
+                            win.cleanResult = count === 0 ? "没有过期的图" : "已清理 " + count + " 张（进回收站）";
+                            if (count > 0) win.shell.libraryTick++;
+                            win.reload();
+                        }, err => {
+                            win.busy = false;
+                            win.sweeping = false;
+                            if (err) win.cleanResult = err;
+                        });
                     }
                 }
                 Note { text: win.cleanResult; visible: text !== ""; width: parent.width }

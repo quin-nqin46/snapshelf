@@ -14,9 +14,7 @@ internal sealed class ScreenshotWatcher : IDisposable
     private const string ShellFoldersKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
     private const string ScreenshotsGuid = "{B7BEDE81-DF94-4682-A7D8-57A52620B86F}";
 
-    private static readonly TimeSpan ReadInterval = TimeSpan.FromMilliseconds(150);
     private static readonly TimeSpan ReadDeadline = TimeSpan.FromSeconds(3);
-    private static readonly TimeSpan ClipboardGrace = TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan FolderPoll = TimeSpan.FromSeconds(2);
     private static readonly uint HtmlFormat = NativeMethods.RegisterClipboardFormat("HTML Format");
     private static readonly uint RtfFormat = NativeMethods.RegisterClipboardFormat("Rich Text Format");
@@ -36,9 +34,11 @@ internal sealed class ScreenshotWatcher : IDisposable
     private bool _listeningClipboard;
     private bool _disposed;
     private readonly CancellationTokenSource _shutdown = new();
+    private readonly SemaphoreSlim _folderReads = new(2);
     private readonly ConcurrentDictionary<string, byte> _downloading = new(StringComparer.Ordinal);
 
-    private readonly Dictionary<string, DispatcherTimer> _pendingClips = new(StringComparer.Ordinal);
+    // 仅在 Dispatcher 上读写。读取期间收到的事件合并成一次复查。
+    private readonly HashSet<string> _dirty = new(StringComparer.OrdinalIgnoreCase);
 
     public ScreenshotWatcher(Line line, Action peek, Dispatcher dispatcher)
     {
@@ -68,8 +68,6 @@ internal sealed class ScreenshotWatcher : IDisposable
         _shutdown.Dispose();
         _poll?.Stop();
         DetachFolderWatcher();
-        foreach (var pending in _pendingClips.Values) pending.Stop();
-        _pendingClips.Clear();
         if (_listeningClipboard && _clipboardWindow != null)
         {
             NativeMethods.RemoveClipboardFormatListener(_clipboardWindow.Handle);
@@ -203,93 +201,94 @@ internal sealed class ScreenshotWatcher : IDisposable
 
     private void ConsiderFolderFile(string path)
     {
-        if (_disposed || Library.RecoveryRequired || _inflight.Contains(path)) return;
-        var stamp = ReadStamp(path);
-        if (stamp != null && _seen.GetValueOrDefault(path) == stamp) return;
-        if (AppSettings.Current.Collect == CollectMode.Own)
+        if (_disposed || Library.RecoveryRequired) return;
+        if (!_inflight.Add(path))
         {
-            if (stamp != null) _seen[path] = stamp;
+            _dirty.Add(path);
             return;
         }
-        _inflight.Add(path);
-        ScheduleRead(path, Environment.TickCount64, stamp);
-    }
-
-    private void ScheduleRead(string path, long started, FileStamp? previous)
-    {
-        var timer = new DispatcherTimer { Interval = ReadInterval };
-        timer.Tick += (_, _) =>
+        var seen = _seen.GetValueOrDefault(path);
+        var token = _shutdown.Token;
+        var ownOnly = AppSettings.Current.Collect == CollectMode.Own;
+        _ = Task.Run(async () =>
         {
-            timer.Stop();
-            TryReadFolderFile(path, started, previous);
-        };
-        timer.Start();
-    }
-
-    private void TryReadFolderFile(string path, long started, FileStamp? previous)
-    {
-        if (_disposed || Library.RecoveryRequired)
-        {
-            _inflight.Remove(path);
-            return;
-        }
-
-        var stamp = ReadStamp(path);
-        if (stamp != null && stamp == previous)
-        {
+            FileStamp? completed = null;
             try
             {
-                if (_seen.GetValueOrDefault(path) == stamp)
+                await _folderReads.WaitAsync(token);
+                try { completed = await ReadFolderFileAsync(path, seen, ownOnly, token); }
+                finally { _folderReads.Release(); }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex) { Log.Error("截图读取或入库失败: " + ex.Message); }
+            finally
+            {
+                _ = _dispatcher.BeginInvoke(() =>
                 {
                     _inflight.Remove(path);
-                    return;
-                }
-                if (stamp.Length > ImageLimits.MaxEncodedBytes)
+                    if (_disposed) return;
+                    if (completed != null) _seen[path] = completed;
+                    if (_dirty.Remove(path)) ConsiderFolderFile(path);
+                });
+            }
+        });
+    }
+
+    private async Task<FileStamp?> ReadFolderFileAsync(string path, FileStamp? seen, bool ownOnly, CancellationToken token)
+    {
+        var deadline = Environment.TickCount64 + (long)ReadDeadline.TotalMilliseconds;
+        var delay = 40;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var stamp = ReadStamp(path);
+            if (ownOnly || AppSettings.Current.Collect == CollectMode.Own || Library.RecoveryRequired) return stamp;
+            if (stamp != null && stamp == seen) return stamp;
+            if (stamp is { Length: > 0 })
+            {
+                (byte[] Png, string? Digest)? prepared = null;
+                try
                 {
-                    Log.Info($"跳过过大的截图文件 {path}（{stamp.Length} 字节）");
-                    _seen[path] = stamp;
-                    _inflight.Remove(path);
-                    return;
-                }
-                if (stamp.Length > 0)
-                {
-                    var bytes = ImageLimits.ReadBoundedFile(path);
-                    if (bytes.LongLength == stamp.Length && ReadStamp(path) == stamp)
+                    ImageLimits.EnsureValidByteCount(stamp.Length);
+                    // 不与写句柄共享，避免解码仍在写入的文件。
+                    byte[] bytes;
+                    using (var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
                     {
-                        if (AppSettings.Current.Collect != CollectMode.Own)
-                        {
-                            var digest = Library.PixelDigest(Library.Decode(bytes));
-                            var lib = Library.ImportShot(bytes, LibrarySource.Screenshot, stamp.ModifiedUtc.ToLocalTime(), digest);
-                            CancelPendingClip(digest);
-                            if (_line.Hang(lib)) _peek();
-                        }
-                        _seen[path] = stamp;
-                        _inflight.Remove(path);
-                        return;
+                        ImageLimits.EnsureValidByteCount(stream.Length);
+                        bytes = new byte[checked((int)stream.Length)];
+                        stream.ReadExactly(bytes);
+                    }
+                    if (bytes.Length == stamp.Length && ReadStamp(path) == stamp)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        prepared = Library.PrepareImage(bytes, needPixelDigest: true);
                     }
                 }
+                catch (ImageLimitExceededException ex)
+                {
+                    Log.Info($"跳过超限的截图文件 {path}: {ex.Message}");
+                    return stamp;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException
+                    or FormatException or System.Runtime.InteropServices.COMException)
+                {
+                    if (Environment.TickCount64 >= deadline) throw;
+                }
+                if (prepared is { } image && ReadStamp(path) == stamp)
+                {
+                    ImportAndHang(image.Png, image.Digest, LibrarySource.Screenshot, stamp.ModifiedUtc.ToLocalTime(), token);
+                    return stamp;
+                }
             }
-            catch (ImageLimitExceededException ex)
+            var remaining = deadline - Environment.TickCount64;
+            if (remaining <= 0)
             {
-                Log.Info($"跳过超限的截图文件 {path}: {ex.Message}");
-                _seen[path] = stamp;
-                _inflight.Remove(path);
-                return;
+                Log.Error("3 秒内没有读完 " + path);
+                return null;
             }
-            catch (Exception ex)
-            {
-                if (Environment.TickCount64 - started >= ReadDeadline.TotalMilliseconds)
-                    Log.Error("截图读取或入库失败: " + ex.Message);
-            }
+            await Task.Delay((int)Math.Min(delay, remaining), token).ConfigureAwait(false);
+            delay = Math.Min(delay * 2, 150);
         }
-
-        if (Environment.TickCount64 - started >= ReadDeadline.TotalMilliseconds)
-        {
-            _inflight.Remove(path);
-            Log.Error("3 秒内没有读完 " + path);
-            return;
-        }
-        ScheduleRead(path, started, stamp);
     }
 
     private static FileStamp? ReadStamp(string path)
@@ -374,33 +373,54 @@ internal sealed class ScreenshotWatcher : IDisposable
 
         try
         {
-            var digest = Library.PixelDigest(image);
-            if (_pendingClips.ContainsKey(digest)) return;
-
-            var png = Library.EncodePng(image);
+            var width = image.PixelWidth;
+            var height = image.PixelHeight;
+            var dpiX = image.DpiX;
+            var dpiY = image.DpiY;
             var arrival = DateTime.Now;
-            var timer = new DispatcherTimer { Interval = ClipboardGrace };
-            timer.Tick += (_, _) =>
+            var grace = ClipboardRule.FolderGrace(verdict, _watcher != null);
+            var token = _shutdown.Token;
+            // InteropBitmap 不一定能冻结，只将独立像素和标量传给工作线程。
+            var pixels = Library.CopyBgra(image);
+            _ = Task.Run(async () =>
             {
-                CancelPendingClip(digest);
-                if (_disposed || AppSettings.Current.Collect == CollectMode.Own) return;
                 try
                 {
-                    var path = Library.ImportEncodedPng(png, LibrarySource.Clipboard, arrival, digest);
-                    if (_line.Hang(path)) _peek();
+                    token.ThrowIfCancellationRequested();
+                    var wait = Task.Delay(grace, token);
+                    var digest = Library.PixelDigest(width, height, pixels);
+                    await wait.ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    if (grace > TimeSpan.Zero && Library.HasRecentScreenshot(digest)) return;
+                    var png = Library.EncodeBgra(pixels, width, height, dpiX, dpiY);
+                    if (verdict == ClipboardVerdict.CopiedImage && AppSettings.Current.Collect != CollectMode.All) return;
+                    ImportAndHang(png, digest, LibrarySource.Clipboard, arrival, token);
                 }
-                catch (Exception ex)
-                {
-                    Log.Error("写入图库失败: " + ex.Message);
-                }
-            };
-            _pendingClips.Add(digest, timer);
-            timer.Start();
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+                catch (Exception ex) { Log.Error("剪贴板图片入库失败: " + ex.Message); }
+            });
         }
         catch (Exception ex)
         {
-            Log.Error("读取剪贴板像素或编码失败: " + ex.Message);
+            Log.Error("读取剪贴板像素失败: " + ex.Message);
         }
+    }
+
+    private void ImportAndHang(byte[] png, string? digest, LibrarySource source, DateTime when, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (Library.RecoveryRequired || AppSettings.Current.Collect == CollectMode.Own) return;
+        var path = Library.ImportEncodedPng(png, source, when, digest, token);
+        token.ThrowIfCancellationRequested();
+        var root = Library.Root;
+        if (!LibraryPaths.HasOwnedName(path, LibraryPaths.Normalize(root))) return;
+        var thumb = Library.TryDecodeThumbnail(path, 480);
+        if (thumb == null) return;
+        _dispatcher.BeginInvoke(() =>
+        {
+            if (!_disposed && !Library.RecoveryRequired && LibraryPaths.Same(root, Library.Root)
+                && _line.Hang(path, thumb)) _peek();
+        });
     }
 
     private async Task CollectUrlAsync(ParsedImageUrl url, DateTime when, CancellationToken token)
@@ -419,14 +439,9 @@ internal sealed class ScreenshotWatcher : IDisposable
                 return;
             }
             token.ThrowIfCancellationRequested();
-            var (png, digest) = Library.PrepareClipboardImage(bytes);
-            await _dispatcher.InvokeAsync(() =>
-            {
-                if (_disposed || Library.RecoveryRequired || AppSettings.Current.Collect != CollectMode.All
-                    || !AppSettings.Current.CollectImageUrls) return;
-                var path = Library.ImportEncodedPng(png, LibrarySource.Clipboard, when, digest);
-                if (_line.Hang(path)) _peek();
-            }, DispatcherPriority.Background, token);
+            var (png, digest) = Library.PrepareImage(bytes, needPixelDigest: true);
+            if (AppSettings.Current.Collect == CollectMode.All && AppSettings.Current.CollectImageUrls)
+                ImportAndHang(png, digest, LibrarySource.Clipboard, when, token);
         }
         catch (OperationCanceledException)
         {
@@ -475,11 +490,6 @@ internal sealed class ScreenshotWatcher : IDisposable
             Log.Info("读取剪贴板 HTML 失败: " + ex.Message);
             return "";
         }
-    }
-
-    private void CancelPendingClip(string digest)
-    {
-        if (_pendingClips.Remove(digest, out var timer)) timer.Stop();
     }
 
     private sealed record FileStamp(DateTime CreatedUtc, DateTime ModifiedUtc, long Length);

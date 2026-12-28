@@ -82,30 +82,13 @@ internal static class Library
 
     public static string ImportBytes(byte[] png, LibrarySource source, DateTime? when = null)
     {
-        ImageLimits.EnsureValidByteCount(png.Length);
-        string? digest;
-        if (source is LibrarySource.Screenshot or LibrarySource.Clipboard)
-        {
-            digest = PixelDigest(Decode(png));
-        }
-        else
-        {
-            ValidateImageHeader(png);
-            digest = null;
-        }
-        return ImportEncodedPng(png, source, when, digest);
-    }
-
-    // 解码、取像素和编码在同一工作线程完成，只有字节和摘要交给 UI 线程。
-    internal static (byte[] Png, string Digest) PrepareClipboardImage(byte[] bytes)
-    {
-        var image = Decode(bytes);
-        var digest = PixelDigest(image);
-        return (LooksPng(bytes) ? bytes : EncodePng(image), digest);
+        var prepared = PrepareImage(png, source is LibrarySource.Screenshot or LibrarySource.Clipboard);
+        return ImportEncodedPng(prepared.Png, source, when, prepared.Digest);
     }
 
     // 仅接收已验证或本地编码的 PNG。
-    internal static string ImportEncodedPng(byte[] png, LibrarySource source, DateTime? when, string? digest)
+    internal static string ImportEncodedPng(byte[] png, LibrarySource source, DateTime? when, string? digest,
+        CancellationToken token = default, bool verifyDisk = false)
     {
         if (RecoveryRequired) throw new IOException("请重启系图以恢复图库迁移");
         EnsureScan();
@@ -114,14 +97,16 @@ internal static class Library
         string path;
         lock (Gate)
         {
+            if (RecoveryRequired) throw new IOException("请重启系图以恢复图库迁移");
+            token.ThrowIfCancellationRequested();
             var now = Environment.TickCount64;
             if (digest != null && RecentShots.Find(digest, clipboard, now) is { } recent
-                && MatchesBytes(recent.Path, recent.ByteHash))
+                && MatchesBytes(recent.Path, recent.ByteHash, verifyDisk))
             {
                 Log.Info("复用另一收集来源的同像素截图 " + recent.Path);
                 return recent.Path;
             }
-            if (HashIndex.TryGetPath(hash, out var existing) && MatchesBytes(existing, hash))
+            if (HashIndex.TryGetPath(hash, out var existing) && MatchesBytes(existing, hash, verifyDisk))
             {
                 if (digest != null) RecentShots.Remember(digest, clipboard, existing, hash, now);
                 Log.Info("图库已有相同内容，复用 " + existing);
@@ -143,26 +128,30 @@ internal static class Library
         return path;
     }
 
-    private static bool MatchesBytes(string path, string hash)
+    internal static bool HasRecentScreenshot(string digest)
+    {
+        lock (Gate)
+            return RecentShots.Find(digest, true, Environment.TickCount64) is { } recent
+                && MatchesBytes(recent.Path, recent.ByteHash);
+    }
+
+    private static bool MatchesBytes(string path, string hash, bool verifyDisk = false)
     {
         if (!IsOwned(path)) return false;
         try
         {
+            var indexed = HashIndex.TryGetEntry(path, out var entry)
+                && string.Equals(entry.Hash, hash, StringComparison.OrdinalIgnoreCase);
+            if (!verifyDisk && indexed && LibraryHashIndex.TryReadStamp(path) is { } stamp
+                && stamp == (entry.Length, entry.LastWriteUtcTicks)) return true;
             if (LibraryMigration.Fingerprint.Read(path).Sha256 == hash) return true;
-            // A recent shot may refer to an older version of an already reindexed path.
-            if (HashIndex.TryGetEntry(path, out var entry)
-                && string.Equals(entry.Hash, hash, StringComparison.OrdinalIgnoreCase))
+            // 旧截图记录不能清除同路径下已重新索引的新版本。
+            if (indexed)
                 Forget(path);
             return false;
         }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
-    }
-
-    internal static string ImportShot(byte[] bytes, LibrarySource source, DateTime when, string digest)
-    {
-        ImageLimits.EnsureValidByteCount(bytes.Length);
-        return ImportEncodedPng(LooksPng(bytes) ? bytes : EncodePng(Decode(bytes)), source, when, digest);
     }
 
     public static string ImportFile(string file, LibrarySource source)
@@ -177,12 +166,6 @@ internal static class Library
             Log.Error("读原文件失败: " + ex.Message);
             throw;
         }
-        if (!LooksPng(bytes))
-        {
-            var image = Decode(bytes);
-            var digest = source is LibrarySource.Screenshot or LibrarySource.Clipboard ? PixelDigest(image) : null;
-            return ImportEncodedPng(EncodePng(image), source, File.GetLastWriteTime(full), digest);
-        }
         return ImportBytes(bytes, source, File.GetLastWriteTime(full));
     }
 
@@ -194,7 +177,7 @@ internal static class Library
         var root = Root;
         if (!Directory.Exists(root)) return Array.Empty<LibraryItem>();
         var items = new List<LibraryItem>();
-        foreach (var file in OwnedFiles(root))
+        foreach (var file in LibraryPaths.OwnedFileInfos(root))
         {
             try { items.Add(Parse(file)); }
             catch { /* 跳过读不出的 */ }
@@ -202,10 +185,11 @@ internal static class Library
         return items;
     }
 
-    public static LibraryItem Parse(string file)
+    public static LibraryItem Parse(string file) => Parse(new FileInfo(file));
+
+    private static LibraryItem Parse(FileInfo info)
     {
-        var full = Path.GetFullPath(file);
-        var info = new FileInfo(full);
+        var full = info.FullName;
         var favorite = IsFavorite(full);
         var name = Path.GetFileName(full);
         var match = LibraryPaths.NamePattern.Match(name);
@@ -252,7 +236,22 @@ internal static class Library
         catch { return false; }
     }
 
-    public static string SetFavorite(string path, bool favorite)
+    public static void ToggleFavorites(IEnumerable<string> paths, Action<string, string> relocate)
+    {
+        var changed = false;
+        try
+        {
+            foreach (var path in paths)
+            {
+                var next = SetFavorite(path, !IsFavorite(path), notify: false);
+                changed |= !LibraryPaths.Same(path, next);
+                relocate(path, next);
+            }
+        }
+        finally { if (changed) RaiseChanged(); }
+    }
+
+    public static string SetFavorite(string path, bool favorite, bool notify = true)
     {
         var full = Path.GetFullPath(path);
         if (!IsOwned(full) || RecoveryRequired)
@@ -284,7 +283,7 @@ internal static class Library
             ScheduleReconcile(_dispatcher);
         });
         Log.Info((favorite ? "收藏 " : "取消收藏 ") + dest);
-        RaiseChanged();
+        if (notify) RaiseChanged();
         return dest;
     }
 
@@ -293,7 +292,14 @@ internal static class Library
 
     public static bool IsOwned(string path) => LibraryPaths.IsOwned(path, Root);
 
-    public static bool Recycle(string path)
+    public static List<string> RecycleMany(IEnumerable<string> paths)
+    {
+        var recycled = paths.Where(path => Recycle(path, notify: false)).ToList();
+        if (recycled.Count > 0) RaiseChanged();
+        return recycled;
+    }
+
+    public static bool Recycle(string path, bool notify = true)
     {
         if (RecoveryRequired || !IsOwned(path))
         {
@@ -310,7 +316,7 @@ internal static class Library
             });
             Forget(path);
             Log.Info("图库进回收站 " + path);
-            PostToDispatcher(_dispatcher, RaiseChanged);
+            if (notify) PostToDispatcher(_dispatcher, RaiseChanged);
             return true;
         }
         catch (Exception ex)
@@ -324,9 +330,9 @@ internal static class Library
     {
         if (!Directory.Exists(Root)) return 0;
         long sum = 0;
-        foreach (var file in OwnedFiles(Root))
+        foreach (var file in LibraryPaths.OwnedFileInfos(Root))
         {
-            try { sum += new FileInfo(file).Length; }
+            try { sum += file.Length; }
             catch { }
         }
         return sum;
@@ -356,6 +362,15 @@ internal static class Library
 
     public static void ChangeRoot(string newRoot, bool move, Line line)
     {
+        // 后台导入不能在迁移清单生成与根目录切换之间写入旧目录。
+        lock (Gate) ChangeRootCore(newRoot, move, line);
+        EnsureScan();
+        RaiseChanged();
+        Log.Info("图库位置 " + Root);
+    }
+
+    private static void ChangeRootCore(string newRoot, bool move, Line line)
+    {
         if (AppSettings.Current.LoadCorrupted) throw new IOException("请先修复 settings.json 并重启系图");
         var migration = Migration;
         if (migration.Pending) throw new IOException("已有图库迁移等待恢复");
@@ -381,9 +396,6 @@ internal static class Library
         HashIndex.Reset();
         ClearPendingWatch();
         Watch(_dispatcher);
-        EnsureScan();
-        RaiseChanged();
-        Log.Info("图库位置 " + dest);
     }
 
     private static List<LibraryMigration.Entry> PlanMigration(string source, string destination)
@@ -469,7 +481,11 @@ internal static class Library
             try
             {
                 var fingerprint = LibraryMigration.Fingerprint.Read(file);
-                var dest = ImportFile(file, InferLegacy(Path.GetFileName(file)));
+                // 迁移随后会回收源文件，复用副本前必须重新核验磁盘内容。
+                if (IsOwned(file)) continue;
+                var source = InferLegacy(Path.GetFileName(file));
+                var prepared = PrepareImage(ImageLimits.ReadBoundedFile(file), source == LibrarySource.Clipboard);
+                var dest = ImportEncodedPng(prepared.Png, source, File.GetLastWriteTime(file), prepared.Digest, verifyDisk: true);
                 if (!LibraryPaths.Same(file, dest))
                     imported.Add(file, (dest, fingerprint, LibraryMigration.Fingerprint.Read(dest)));
             }
@@ -552,51 +568,52 @@ internal static class Library
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
-    private static bool LooksPng(byte[] bytes) =>
-        bytes.Length > 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47;
-
-    private static void ValidateImageHeader(byte[] bytes)
+    internal static (byte[] Png, string? Digest) PrepareImage(byte[] bytes, bool needPixelDigest)
     {
         ImageLimits.EnsureValidByteCount(bytes.Length);
-        if (ImageLimits.TryReadPngDimensions(bytes, out var pngWidth, out var pngHeight))
-            ImageLimits.EnsureValidDimensions(pngWidth, pngHeight);
+        var png = ImageLimits.TryReadPngDimensions(bytes, out var width, out var height);
+        if (png) ImageLimits.EnsureValidDimensions(width, height);
         using var stream = new MemoryStream(bytes, writable: false);
-        var probe = BitmapDecoder.Create(
-            stream,
-            BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,
-            BitmapCacheOption.None);
-        if (probe.Frames.Count == 0) throw new InvalidDataException("不是图片");
-        var meta = probe.Frames[0];
-        ImageLimits.EnsureValidDimensions(meta.PixelWidth, meta.PixelHeight);
-    }
-
-    internal static BitmapSource Decode(byte[] bytes)
-    {
-        ImageLimits.EnsureValidByteCount(bytes.Length);
-        if (ImageLimits.TryReadPngDimensions(bytes, out var pngWidth, out var pngHeight))
-            ImageLimits.EnsureValidDimensions(pngWidth, pngHeight);
-        using var stream = new MemoryStream(bytes, writable: false);
-        var probe = BitmapDecoder.Create(
-            stream,
-            BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,
-            BitmapCacheOption.None);
-        if (probe.Frames.Count == 0) throw new InvalidDataException("不是图片");
-        var meta = probe.Frames[0];
-        ImageLimits.EnsureValidDimensions(meta.PixelWidth, meta.PixelHeight);
-
-        stream.Position = 0;
-        var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad);
+        var decoder = BitmapDecoder.Create(stream,
+            BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.None);
         if (decoder.Frames.Count == 0) throw new InvalidDataException("不是图片");
         var frame = decoder.Frames[0];
         ImageLimits.EnsureValidDimensions(frame.PixelWidth, frame.PixelHeight);
-        return frame;
+        if (!needPixelDigest) return (png ? bytes : EncodePng(frame), null);
+
+        // WIC 延迟解码，先验证尺寸，再一次性取像素供摘要和编码复用。
+        var pixels = CopyBgra(frame);
+        var encoded = png ? bytes : EncodeBgra(pixels, frame.PixelWidth, frame.PixelHeight, frame.DpiX, frame.DpiY);
+        return (encoded, PixelDigest(frame.PixelWidth, frame.PixelHeight, pixels));
+    }
+
+    internal static BitmapSource? TryDecodeThumbnail(string path, int decodePixelWidth)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+            image.DecodePixelWidth = decodePixelWidth;
+            image.StreamSource = stream;
+            image.EndInit();
+            image.Freeze();
+            return image;
+        }
+        catch (Exception ex)
+        {
+            Log.Info("读取缩略图失败 " + path + ": " + ex.Message);
+            return null;
+        }
     }
 
     private static BitmapSource Normalize(BitmapSource source) => source.Format == PixelFormats.Bgra32
         ? source
         : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
 
-    internal static string PixelDigest(BitmapSource source)
+    internal static byte[] CopyBgra(BitmapSource source)
     {
         ImageLimits.EnsureValidDimensions(source.PixelWidth, source.PixelHeight);
         var normalized = Normalize(source);
@@ -604,10 +621,18 @@ internal static class Library
         var stride = checked(normalized.PixelWidth * 4);
         var pixels = new byte[checked(stride * normalized.PixelHeight)];
         normalized.CopyPixels(pixels, stride, 0);
+        return pixels;
+    }
+
+    internal static byte[] EncodeBgra(byte[] pixels, int width, int height, double dpiX, double dpiY) =>
+        EncodePng(BitmapSource.Create(width, height, dpiX, dpiY, PixelFormats.Bgra32, null, pixels, checked(width * 4)));
+
+    internal static string PixelDigest(int width, int height, byte[] pixels)
+    {
         // Standardize invisible color channels across PNG and clipboard encoders.
         for (var i = 0; i < pixels.Length; i += 4)
             if (pixels[i + 3] == 0) pixels.AsSpan(i, 3).Clear();
-        return RecentShotImports.PixelDigest(normalized.PixelWidth, normalized.PixelHeight, pixels);
+        return RecentShotImports.PixelDigest(width, height, pixels);
     }
 
     internal static byte[] EncodePng(BitmapSource source)

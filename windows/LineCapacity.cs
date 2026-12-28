@@ -17,13 +17,16 @@ internal static class LineCapacity
     public static IReadOnlyList<T> Restore<T>(IEnumerable<string> paths, int capacity, Func<string, int, T?> load)
         where T : class
     {
+        if (capacity <= 0) return Array.Empty<T>();
         // Read from newest to oldest so a missing file can be replaced by an older available one.
         var newestFirst = new List<T>();
         foreach (var (path, index) in paths.Select((path, index) => (path, index)).Reverse())
         {
             if (load(path, index) is { } item) newestFirst.Add(item);
+            if (newestFirst.Count == capacity) break;
         }
-        return newestFirst.Take(capacity).Reverse().ToArray();
+        newestFirst.Reverse();
+        return newestFirst;
     }
 
     /// 每块屏的绳子都挂同一串，按最窄那块算，免得窄屏两头挂出屏幕。没有屏时按上限。

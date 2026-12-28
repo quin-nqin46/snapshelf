@@ -52,7 +52,6 @@ Item {
     implicitHeight: card ? L.cardDrawerHeight(liveCount) : 0
 
     function sync() {
-        var ids = [];
         var rows = [];
         var count = 0;
         var limit = 1 + (card ? L.CardCols * L.CardRows : L.DrawerTileCount);
@@ -62,28 +61,25 @@ Item {
             if (e.gone) continue;
             count++;
             if (rows.length >= limit) continue;
-            ids.push(e.entryId);
             rows.push({ entryId: e.entryId, path: e.path });
         }
         liveCount = count;
-        if (ids.length === items.count) {
-            var same = true;
-            for (var j = 0; j < ids.length; j++)
-                if (items.get(j).entryId !== ids[j]) { same = false; break; }
-            if (same) {
-                for (var k = 0; k < rows.length; k++)
-                    if (items.get(k).path !== rows[k].path) items.setProperty(k, "path", rows[k].path);
-                return;
+        while (items.count > rows.length) items.remove(items.count - 1, 1);
+        for (var k = 0; k < rows.length; k++) {
+            if (k < items.count) {
+                var cur = items.get(k);
+                if (cur.entryId !== rows[k].entryId) items.setProperty(k, "entryId", rows[k].entryId);
+                if (cur.path !== rows[k].path) items.setProperty(k, "path", rows[k].path);
+            } else {
+                items.append(rows[k]);
             }
         }
-        items.clear();
-        for (var k = 0; k < rows.length; k++) items.append(rows[k]);
     }
 
     Connections {
         target: panel.shell.line
-        function onDataChanged() { panel.sync(); }
-        function onCountChanged() { panel.sync(); }
+        function onDataChanged() { Qt.callLater(panel.sync); }
+        function onCountChanged() { Qt.callLater(panel.sync); }
     }
     Component.onCompleted: panel.sync()
 

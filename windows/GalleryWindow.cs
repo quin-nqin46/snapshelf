@@ -42,14 +42,11 @@ internal sealed class GalleryWindow : Window
     private readonly Dictionary<string, LibraryItem> _itemByPath = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<GalleryGroupSpec> _groupSpecs = new();
     private readonly GalleryThumbLoader<BitmapSource> _thumbs;
-    private readonly object _cardThumbTokenLock = new();
-    private readonly Dictionary<GalleryCard, CancellationTokenSource> _cardThumbTokens = new();
     private CancellationToken _viewToken;
     private LibrarySource? _filter;
     private string? _anchor;
     private double _cardSlotHeight = GalleryViewportPlanner.DefaultCardSlotHeight;
-    private double _lastAvailableWidth;
-    private int _lastColumns;
+    private GalleryViewportPlanner.Layout? _layout;
     private int _filterFadeSeq;
     private bool _ready;
     private bool _favoritesOnly;
@@ -342,7 +339,6 @@ internal sealed class GalleryWindow : Window
 
     private void ClearRealized()
     {
-        CancelAllCardThumbs();
         foreach (var card in _cards.Values)
             card.ClearThumb();
         _canvas.Children.Clear();
@@ -356,6 +352,7 @@ internal sealed class GalleryWindow : Window
         _itemByPath.Clear();
         _order.Clear();
         _groupSpecs.Clear();
+        _layout = null;
 
         DateTime? currentDay = null;
         var groupStart = 0;
@@ -404,6 +401,14 @@ internal sealed class GalleryWindow : Window
             ? _scroll.ViewportHeight
             : Math.Max(0, Height - 36);
 
+    private GalleryViewportPlanner.Layout LayoutFor(double width)
+    {
+        if (_layout == null || _layout.Columns != GalleryViewportPlanner.ComputeColumns(width)
+            || _layout.CardHeight != _cardSlotHeight)
+            _layout = new(_groupSpecs, width, cardSlotHeight: _cardSlotHeight);
+        return _layout;
+    }
+
     private void OnViewportSizeChanged()
     {
         if (_closed || _busyLeave || _syncingViewport || _viewToken.IsCancellationRequested) return;
@@ -415,18 +420,10 @@ internal sealed class GalleryWindow : Window
 
         var availableWidth = CurrentAvailableWidth();
         var newColumns = GalleryViewportPlanner.ComputeColumns(availableWidth);
-        if (_lastColumns > 0 && newColumns != _lastColumns && _scroll.VerticalOffset > 0 && _lastAvailableWidth > 0)
+        if (_layout is { } previous && newColumns != previous.Columns && _scroll.VerticalOffset > 0)
         {
-            var anchorIndex = GalleryViewportPlanner.FindFirstVisibleItemIndex(
-                _groupSpecs,
-                _lastAvailableWidth,
-                _scroll.VerticalOffset,
-                cardSlotHeight: _cardSlotHeight);
-            var newTop = GalleryViewportPlanner.GetItemTop(
-                _groupSpecs,
-                anchorIndex,
-                availableWidth,
-                cardSlotHeight: _cardSlotHeight);
+            var anchorIndex = previous.FindFirstVisibleItemIndex(_scroll.VerticalOffset);
+            var newTop = LayoutFor(availableWidth).GetItemTop(anchorIndex);
             SyncViewport(scrollOffsetOverride: newTop);
             return;
         }
@@ -443,16 +440,7 @@ internal sealed class GalleryWindow : Window
             var availableWidth = CurrentAvailableWidth();
             var viewportHeight = CurrentViewportHeight();
             var scrollOffset = scrollOffsetOverride ?? _scroll.VerticalOffset;
-            var plan = GalleryViewportPlanner.Plan(
-                _groupSpecs,
-                availableWidth,
-                scrollOffset,
-                viewportHeight,
-                GalleryViewportPlanner.DefaultCardSlotWidth,
-                _cardSlotHeight);
-
-            _lastAvailableWidth = availableWidth;
-            _lastColumns = plan.Columns;
+            var plan = LayoutFor(availableWidth).Plan(scrollOffset, viewportHeight);
             _canvas.Height = plan.TotalHeight;
             if (scrollOffsetOverride is double target)
             {
@@ -499,7 +487,6 @@ internal sealed class GalleryWindow : Window
             {
                 if (wantedPaths.Contains(path)) continue;
                 var card = _cards[path];
-                CancelCardThumb(card);
                 card.ClearThumb();
                 _canvas.Children.Remove(card);
                 _cards.Remove(path);
@@ -581,17 +568,22 @@ internal sealed class GalleryWindow : Window
         _scroll.Visibility = list.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
 
         var wanted = list.Select(i => i.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var leavingAll = _itemByPath.Keys.Where(p => !wanted.Contains(p)).ToList();
         var entering = list.Where(i => !_itemByPath.ContainsKey(i.Path)).ToList();
-
-        foreach (var old in leavingAll.ToList())
+        var enteringSet = entering.Select(i => i.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var byName = entering.GroupBy(i => Path.GetFileName(i.Path), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => new Queue<LibraryItem>(g), StringComparer.OrdinalIgnoreCase);
+        var leavingRealized = new List<string>();
+        foreach (var old in _itemByPath.Keys)
         {
-            var name = Path.GetFileName(old);
-            var hit = entering.FirstOrDefault(i => Path.GetFileName(i.Path).Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (hit == null) continue;
+            if (wanted.Contains(old)) continue;
+            if (!byName.TryGetValue(Path.GetFileName(old), out var matches) || !matches.TryDequeue(out var hit))
+            {
+                if (_cards.ContainsKey(old)) leavingRealized.Add(old);
+                continue;
+            }
             if (_cards.TryGetValue(old, out var card))
             {
-                CancelCardThumb(card);
+                card.CancelThumb();
                 _cards.Remove(old);
                 _cards[hit.Path] = card;
                 card.Bind(hit);
@@ -599,16 +591,12 @@ internal sealed class GalleryWindow : Window
             }
             if (_selected.Remove(old)) _selected.Add(hit.Path);
             if (string.Equals(_anchor, old, StringComparison.OrdinalIgnoreCase)) _anchor = hit.Path;
-            leavingAll.Remove(old);
-            entering.Remove(hit);
+            enteringSet.Remove(hit.Path);
         }
 
         UpdateCatalog(list);
         _selected.RemoveWhere(p => !_itemByPath.ContainsKey(p));
         if (_anchor != null && !_itemByPath.ContainsKey(_anchor)) _anchor = null;
-
-        var enteringSet = entering.Select(i => i.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var leavingRealized = leavingAll.Where(p => _cards.ContainsKey(p)).ToList();
 
         if (leavingRealized.Count > 0)
         {
@@ -660,7 +648,6 @@ internal sealed class GalleryWindow : Window
     private void DetachCard(string path)
     {
         if (!_cards.TryGetValue(path, out var card)) return;
-        CancelCardThumb(card);
         card.ClearThumb();
         _canvas.Children.Remove(card);
         _cards.Remove(path);
@@ -851,14 +838,7 @@ internal sealed class GalleryWindow : Window
         _screens?.PeekUnderCursor();
     }
 
-    private void ToggleFavorite()
-    {
-        foreach (var path in _selected.ToList())
-        {
-            var next = Library.SetFavorite(path, !Library.IsFavorite(path));
-            _line.Relocate(path, next);
-        }
-    }
+    private void ToggleFavorite() => Library.ToggleFavorites(_selected.ToArray(), _line.Relocate);
 
     private void Reveal()
     {
@@ -910,18 +890,13 @@ internal sealed class GalleryWindow : Window
             MessageBoxButton.OKCancel,
             MessageBoxImage.Warning);
         if (ask != MessageBoxResult.OK) return;
-        var succeeded = 0;
-        var failed = 0;
-        foreach (var path in _selected.ToList())
+        var recycled = Library.RecycleMany(_selected.ToArray());
+        var succeeded = recycled.Count;
+        var failed = n - succeeded;
+        foreach (var path in recycled)
         {
-            if (!Library.Recycle(path))
-            {
-                failed++;
-                continue;
-            }
             _line.RemoveByPath(path);
             _selected.Remove(path);
-            succeeded++;
         }
         Log.Info($"图库删除完成，已回收 {succeeded} 张，失败 {failed} 张");
         if (failed > 0)
@@ -934,137 +909,35 @@ internal sealed class GalleryWindow : Window
         var version = item.LastWriteUtcTicks;
         if (_thumbs.TryGetCached(path, version, out var cached) && cached != null)
         {
-            CancelCardThumb(card);
+            card.CancelThumb();
             card.SetThumb(cached, instant: true);
             return;
         }
 
-        var viewToken = _viewToken;
-        if (viewToken.IsCancellationRequested) return;
-
-        CancellationTokenSource cts;
-        try
-        {
-            cts = CancellationTokenSource.CreateLinkedTokenSource(viewToken);
-        }
-        catch (ObjectDisposedException)
-        {
-            return;
-        }
-
-        CancellationTokenSource? previous;
-        lock (_cardThumbTokenLock)
-        {
-            _cardThumbTokens.TryGetValue(card, out previous);
-            _cardThumbTokens[card] = cts;
-        }
-        CancelAndDispose(previous);
-
-        CancellationToken token;
-        try
-        {
-            token = cts.Token;
-        }
-        catch (ObjectDisposedException)
-        {
-            ReleaseCardThumb(card, cts);
-            return;
-        }
-
+        if (_viewToken.IsCancellationRequested) return;
+        var token = card.BeginThumb(_viewToken);
         var generation = _thumbs.Generation;
-        var dispatcher = Dispatcher;
         _ = ApplyThumbAsync();
 
         async Task ApplyThumbAsync()
         {
             try
             {
-                var bmp = await _thumbs.LoadAsync(path, version, token).ConfigureAwait(false);
-                if (bmp == null || token.IsCancellationRequested || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
-                await dispatcher.InvokeAsync(() =>
-                {
-                    if (_closed || token.IsCancellationRequested || _thumbs.Generation != generation) return;
-                    if (!_cards.TryGetValue(path, out var current) || !ReferenceEquals(current, card)) return;
-                    if (!string.Equals(card.Item.Path, path, StringComparison.OrdinalIgnoreCase)) return;
-                    if (card.Item.LastWriteUtcTicks != version) return;
-                    card.SetThumb(bmp);
-                }).Task.ConfigureAwait(false);
+                // 保留 UI 同步上下文，卡片和令牌的生命周期均由 Dispatcher 管理。
+                var bmp = await _thumbs.LoadAsync(path, version, token);
+                if (bmp == null || _closed || token.IsCancellationRequested || _thumbs.Generation != generation) return;
+                if (!_cards.TryGetValue(path, out var current) || !ReferenceEquals(current, card)) return;
+                if (!string.Equals(card.Item.Path, path, StringComparison.OrdinalIgnoreCase)) return;
+                if (card.Item.LastWriteUtcTicks == version) card.SetThumb(bmp);
             }
             catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                Log.Info($"缩略图加载失败：{ex.Message}");
-            }
-            finally
-            {
-                ReleaseCardThumb(card, cts);
-            }
+            catch (Exception ex) { Log.Info($"缩略图加载失败：{ex.Message}"); }
+            finally { card.EndThumb(token); }
         }
     }
 
-    private void CancelCardThumb(GalleryCard card)
-    {
-        CancellationTokenSource? cts;
-        lock (_cardThumbTokenLock)
-        {
-            if (!_cardThumbTokens.Remove(card, out cts)) return;
-        }
-        CancelAndDispose(cts);
-    }
-
-    private void ReleaseCardThumb(GalleryCard card, CancellationTokenSource cts)
-    {
-        lock (_cardThumbTokenLock)
-        {
-            if (!_cardThumbTokens.TryGetValue(card, out var current) || !ReferenceEquals(current, cts)) return;
-            _cardThumbTokens.Remove(card);
-        }
-        try { cts.Dispose(); } catch (ObjectDisposedException) { }
-    }
-
-    private void CancelAllCardThumbs()
-    {
-        List<CancellationTokenSource> toCancel;
-        lock (_cardThumbTokenLock)
-        {
-            if (_cardThumbTokens.Count == 0) return;
-            toCancel = new List<CancellationTokenSource>(_cardThumbTokens.Values);
-            _cardThumbTokens.Clear();
-        }
-        foreach (var cts in toCancel)
-            CancelAndDispose(cts);
-    }
-
-    private static void CancelAndDispose(CancellationTokenSource? cts)
-    {
-        if (cts == null) return;
-        try { cts.Cancel(); } catch (ObjectDisposedException) { }
-        try { cts.Dispose(); } catch (ObjectDisposedException) { }
-    }
-
-    private static BitmapSource? DecodeThumb(string path, CancellationToken token)
-    {
-        if (token.IsCancellationRequested) return null;
-        try
-        {
-            var bytes = File.ReadAllBytes(path);
-            if (token.IsCancellationRequested) return null;
-            using var stream = new MemoryStream(bytes);
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
-            bmp.DecodePixelWidth = 336;
-            bmp.StreamSource = stream;
-            bmp.EndInit();
-            bmp.Freeze();
-            return bmp;
-        }
-        catch
-        {
-            return null;
-        }
-    }
+    private static BitmapSource? DecodeThumb(string path, CancellationToken token) =>
+        token.IsCancellationRequested ? null : Library.TryDecodeThumbnail(path, 336);
 
     private static bool TryLoadBitmap(string path, out BitmapSource? bitmap)
     {
@@ -1178,6 +1051,31 @@ internal sealed class GalleryWindow : Window
 internal sealed class GalleryCard : Border
 {
     public LibraryItem Item { get; private set; }
+    private CancellationTokenSource? _thumb;
+
+    public CancellationToken BeginThumb(CancellationToken viewToken)
+    {
+        CancelThumb();
+        _thumb = CancellationTokenSource.CreateLinkedTokenSource(viewToken);
+        return _thumb.Token;
+    }
+
+    public void CancelThumb()
+    {
+        var pending = _thumb;
+        _thumb = null;
+        if (pending == null) return;
+        pending.Cancel();
+        pending.Dispose();
+    }
+
+    public void EndThumb(CancellationToken token)
+    {
+        if (_thumb == null || _thumb.Token != token) return;
+        _thumb.Dispose();
+        _thumb = null;
+    }
+
     public bool HasThumb => _image.Source != null;
     public event Action<GalleryCard>? StarClicked;
     public event Action<GalleryCard>? SelectedByA11y;
@@ -1345,6 +1243,7 @@ internal sealed class GalleryCard : Border
 
     public void ClearThumb()
     {
+        CancelThumb();
         _image.Source = null;
     }
 

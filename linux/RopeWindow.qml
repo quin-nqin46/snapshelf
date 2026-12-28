@@ -319,83 +319,11 @@ PanelWindow {
         }
     }
 
-    function formatsOf(drop) {
-        if (!drop || !drop.formats) return "";
-        var out = [];
-        for (var i = 0; i < drop.formats.length; i++) out.push(String(drop.formats[i]));
-        return out.join(", ");
-    }
-
-    function urlsOf(drop) {
-        var out = [];
-        if (drop.hasUrls && drop.urls) {
-            for (var i = 0; i < drop.urls.length; i++) out.push(String(drop.urls[i]));
-        }
-        try {
-            if (out.length === 0 && drop.formats && drop.getDataAsString) {
-                for (var j = 0; j < drop.formats.length; j++) {
-                    var f = String(drop.formats[j]).toLowerCase();
-                    if (f !== "text/uri-list" && f !== "text/x-moz-url" && f !== "text/plain") continue;
-                    var text = drop.getDataAsString(String(drop.formats[j]));
-                    if (!text) continue;
-                    if (f === "text/x-moz-url") {
-                        var first = text.split("\n")[0].replace(/\0/g, "").trim();
-                        if (first !== "") out.push(first);
-                    } else {
-                        var lines = text.split(/\r?\n/);
-                        for (var k = 0; k < lines.length; k++) {
-                            var line = lines[k].trim();
-                            if (line !== "" && line.charAt(0) !== "#") out.push(line);
-                        }
-                    }
-                }
-            }
-        } catch (e) { shell.log("读拖放地址失败 " + e); }
-        if (out.length === 0 && drop.hasText && drop.text) {
-            var t = String(drop.text).trim();
-            if (/^(file:|https?:|data:image\/)/i.test(t)) out.push(t);
-        }
-        return out;
-    }
-
-    function imageB64(drop) {
-        if (!drop.formats || !drop.getDataAsArrayBuffer) return "";
-        var prefer = ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp", "image/tiff"];
-        var found = "";
-        var i;
-        for (i = 0; i < drop.formats.length; i++) {
-            if (prefer.indexOf(String(drop.formats[i]).toLowerCase()) >= 0) {
-                found = String(drop.formats[i]);
-                break;
-            }
-        }
-        if (found === "") {
-            for (i = 0; i < drop.formats.length; i++) {
-                var g = String(drop.formats[i]).toLowerCase();
-                if (g.indexOf("image/") === 0) { found = String(drop.formats[i]); break; }
-            }
-        }
-        if (found === "") return "";
-        try {
-            var buf = drop.getDataAsArrayBuffer(found);
-            if (!buf || !(buf.byteLength > 0)) return "";
-            if (buf.byteLength > 30 * 1024 * 1024) {
-                shell.log("拖入图片超过 30 MB");
-                return "";
-            }
-            return L.base64(buf);
-        } catch (e) {
-            shell.log("读拖放图像失败 " + e);
-            return "";
-        }
-    }
-
     function takeDrop(drop) {
         if (drop && drop.acceptProposedAction) drop.acceptProposedAction();
-        var urls = urlsOf(drop);
-        var b64 = imageB64(drop);
-        if (shell.ingestDrop(urls, b64)) holdOpen();
-        else shell.log("拖进来的内容里没有可用的图片，格式：" + formatsOf(drop));
+        var urls = L.dropUrls(drop, shell.log);
+        if (shell.ingestDrop(urls, function() { return L.dropImageB64(drop, shell.log); })) holdOpen();
+        else shell.log("拖进来的内容里没有可用的图片，格式：" + L.dropFormats(drop));
         noteDrag(false);
     }
 

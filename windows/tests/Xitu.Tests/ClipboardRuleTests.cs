@@ -20,6 +20,15 @@ public class ClipboardRuleTests
         => ClipboardRule.Decide(f, collect, () => html);
 
     [Fact]
+    public void OnlyScreenshotsWithAnActiveFolderWatcherWaitForTheFile()
+    {
+        Assert.Equal(TimeSpan.Zero, ClipboardRule.FolderGrace(ClipboardVerdict.CopiedImage, true));
+        Assert.Equal(TimeSpan.Zero, ClipboardRule.FolderGrace(ClipboardVerdict.CopiedImage, false));
+        Assert.Equal(TimeSpan.Zero, ClipboardRule.FolderGrace(ClipboardVerdict.Screenshot, false));
+        Assert.Equal(TimeSpan.FromMilliseconds(500), ClipboardRule.FolderGrace(ClipboardVerdict.Screenshot, true));
+    }
+
+    [Fact]
     public void BitmapOnlyIsScreenshot()
     {
         Assert.Equal(ClipboardVerdict.Screenshot, Decide(BitmapOnly));
