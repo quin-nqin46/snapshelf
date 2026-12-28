@@ -74,7 +74,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -887,6 +887,13 @@ IMAGE_FORMATS = {"png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "avi
 FORMAT_KEYS = {"format", "wx_fmt", "fm", "ext", "img_format"}
 
 
+X_PHOTO_HOSTS = {
+    "x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com",
+    "mobile.twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com",
+}
+X_PHOTO_PATH = re.compile(r"/([A-Za-z0-9_]{1,30})/status/([0-9]{1,25})/photo/([1-4])/?", re.I | re.ASCII)
+
+
 def _http_parts(url):
     if len(url) > 4096 or re.search(r"[\s\x00-\x1f\x7f]", url):
         raise ValueError("无效的链接")
@@ -912,6 +919,11 @@ def parse_clipboard_image_url(text):
         parts = _http_parts(text)
     except ValueError:
         return None
+    if parts.hostname.lower() in X_PHOTO_HOSTS:
+        match = X_PHOTO_PATH.fullmatch(parts.path)
+        if match:
+            user, tweet_id, index = match.groups()
+            return "x_photo", f"{user}/status/{tweet_id}/photo/{index}"
     name = parts.path.rsplit("/", 1)[-1].lower()
     for candidate in (name, re.sub(r"[:!@].*$", "", name)):
         _, dot, ext = candidate.rpartition(".")
@@ -1087,24 +1099,42 @@ def _connect_public(address_pair, timeout, source_address=None):
     raise last_error
 
 
-def _download_clipboard_image(url):
+class _DownloadTimeoutError(TimeoutError):
+    """整个下载链已超时，不能再尝试备用接口。"""
+
+
+@contextmanager
+def _download_timeout():
     # clip 是独立命令。为整个请求链计时，覆盖 DNS 以及持续慢速发送的响应。
     import signal
 
     def expired(signum, frame):
-        raise TimeoutError("图片下载超时")
+        raise _DownloadTimeoutError("图片下载超时")
 
     previous = signal.signal(signal.SIGALRM, expired)
     try:
         signal.setitimer(signal.ITIMER_REAL, FETCH_TIMEOUT)
-        return _fetch_public_image(url)
+        yield
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
 
 
+def _download_clipboard_image(url):
+    with _download_timeout():
+        return _fetch_public_image(url)
+
+
 def _fetch_public_image(url):
-    headers = {"User-Agent": "SnapShelf/1.0", "Accept": "image/*,*/*;q=0.8"}
+    return _fetch_public(url, accept="image/*,*/*;q=0.8", limit=FETCH_MAX, image=True)
+
+
+def _fetch_public_json(url):
+    return json.loads(_fetch_public(url, accept="application/json", limit=1024 * 1024))
+
+
+def _fetch_public(url, *, accept, limit, image=False):
+    headers = {"User-Agent": "SnapShelf/1.0", "Accept": accept}
     for hop in range(6):
         parts = _http_parts(url)
         try:
@@ -1125,22 +1155,88 @@ def _fetch_public_image(url):
                     url = urllib.parse.urljoin(url, location)
                     continue
                 if response.status != 200:
-                    raise ValueError("图片下载失败")
+                    raise ValueError("请求失败")
                 mime = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
-                if not re.fullmatch(r"image/[a-z0-9.+_-]+", mime) or mime == "image/svg+xml":
+                if image and (not re.fullmatch(r"image/[a-z0-9.+_-]+", mime) or mime == "image/svg+xml"):
                     raise ValueError("不是位图")
                 length = response.getheader("Content-Length")
-                if length is not None and (not length.isdecimal() or int(length) > FETCH_MAX):
-                    raise ValueError("图片长度无效或过大")
-                data = _read_bounded(response, FETCH_MAX)
+                if length is not None and (not length.isdecimal() or int(length) > limit):
+                    raise ValueError("响应长度无效或过大")
+                data = _read_bounded(response, limit)
                 if not data or (length is not None and len(data) != int(length)):
-                    raise ValueError("图片为空、过大或不完整")
+                    raise ValueError("响应为空、过大或不完整")
                 return data
+
+
+def _media_url(items, index, media_type=None, *, raw=False):
+    if not isinstance(items, list) or not 1 <= index <= min(4, len(items)):
+        return None
+    item = items[index - 1]
+    if raw:
+        url = item
+    else:
+        if not isinstance(item, dict) or (media_type and item.get("type") != media_type):
+            return None
+        url = item.get("url")
+    if not isinstance(url, str):
+        return None
+    try:
+        _http_parts(url)
+    except ValueError:
+        return None
+    return url
+
+
+def _extract_fxtwitter_photo_url(payload, index):
+    tweet = payload.get("tweet") if isinstance(payload, dict) else None
+    media = tweet.get("media") if isinstance(tweet, dict) else None
+    if not isinstance(media, dict):
+        return None
+    return (_media_url(media.get("all"), index, "photo")
+            or _media_url(media.get("photos"), index))
+
+
+def _extract_vxtwitter_photo_url(payload, index):
+    if not isinstance(payload, dict):
+        return None
+    extended = payload.get("media_extended")
+    if isinstance(extended, list):
+        url = _media_url(extended, index, "image")
+        if url:
+            return url
+        images = [item for item in extended if isinstance(item, dict) and item.get("type") == "image"]
+        url = _media_url(images, index)
+        if url:
+            return url
+    return _media_url(payload.get("mediaURLs"), index, raw=True)
+
+
+def _download_x_photo(spec):
+    user, _, tweet_id, _, index = spec.split("/")
+    sources = (("api.fxtwitter.com", _extract_fxtwitter_photo_url),
+               ("api.vxtwitter.com", _extract_vxtwitter_photo_url))
+    with _download_timeout():
+        for host, extract in sources:
+            try:
+                payload = _fetch_public_json(f"https://{host}/{user}/status/{tweet_id}")
+                url = extract(payload, int(index))
+                if url:
+                    return _fetch_public_image(url)
+            except _DownloadTimeoutError:
+                break
+            except (ValueError, OSError, http.client.HTTPException, RecursionError):
+                continue
+    raise ValueError("X 图片链接解析失败")
 
 
 def _import_clipboard_url(kind, value):
     try:
-        data = base64.b64decode(value, validate=True) if kind == "data" else _download_clipboard_image(value)
+        if kind == "data":
+            data = base64.b64decode(value, validate=True)
+        elif kind == "x_photo":
+            data = _download_x_photo(value)
+        else:
+            data = _download_clipboard_image(value)
         if not data or len(data) > FETCH_MAX:
             raise ValueError("无效的图片长度")
         path, recent_match, err = _import_bytes_with_error(data, "剪贴板", from_clipboard=True)

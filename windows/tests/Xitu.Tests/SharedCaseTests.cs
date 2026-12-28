@@ -47,7 +47,13 @@ public class SharedCaseTests
         {
             var expected = c.GetProperty("kind").GetString();
             var actual = ImageUrlRule.TryParse(c.GetProperty("text").GetString(), out var url)
-                ? url.Kind.ToString().ToLowerInvariant() : null;
+                ? url.Kind switch
+                {
+                    ImageUrlKind.Http => "http",
+                    ImageUrlKind.Data => "data",
+                    ImageUrlKind.XPhoto => "x_photo",
+                    _ => throw new ArgumentOutOfRangeException()
+                } : null;
             Assert.True(expected == actual, c.GetProperty("name").GetString() + " → " + actual);
         }
     }

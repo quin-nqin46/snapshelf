@@ -2,6 +2,8 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
 
 namespace Clothesline;
 
@@ -65,6 +67,96 @@ internal static class RemoteImageFetcher
         },
     };
 
+    private static JsonElement Property(JsonElement item, string name) =>
+        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) ? value : default;
+
+    private static JsonElement MediaAt(JsonElement items, int index) =>
+        items.ValueKind == JsonValueKind.Array && items.GetArrayLength() >= index ? items[index - 1] : default;
+
+    private static bool HasType(JsonElement item, string type) =>
+        Property(item, "type") is { ValueKind: JsonValueKind.String } value && value.ValueEquals(type);
+
+    private static bool TryHttpUrl(JsonElement value, out string imageUrl)
+    {
+        imageUrl = "";
+        if (value.ValueKind != JsonValueKind.String || value.GetString() is not { } url
+            || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || !ImageUrlRule.IsHttp(uri)) return false;
+        imageUrl = url;
+        return true;
+    }
+
+    internal static bool TryExtractFxTwitterPhotoUrl(string json, int index, out string imageUrl)
+    {
+        imageUrl = "";
+        if (index is < 1 or > 4) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var media = Property(Property(document.RootElement, "tweet"), "media");
+            var item = MediaAt(Property(media, "all"), index);
+            if (HasType(item, "photo") && TryHttpUrl(Property(item, "url"), out imageUrl)) return true;
+            return TryHttpUrl(Property(MediaAt(Property(media, "photos"), index), "url"), out imageUrl);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException) { return false; }
+    }
+
+    internal static bool TryExtractVxTwitterPhotoUrl(string json, int index, out string imageUrl)
+    {
+        imageUrl = "";
+        if (index is < 1 or > 4) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            var media = Property(root, "media_extended");
+            if (media.ValueKind == JsonValueKind.Array)
+            {
+                var item = MediaAt(media, index);
+                if (HasType(item, "image") && TryHttpUrl(Property(item, "url"), out imageUrl)) return true;
+                var photo = media.EnumerateArray().Where(m => HasType(m, "image")).ElementAtOrDefault(index - 1);
+                if (TryHttpUrl(Property(photo, "url"), out imageUrl)) return true;
+            }
+            return TryHttpUrl(MediaAt(Property(root, "mediaURLs"), index), out imageUrl);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException) { return false; }
+    }
+
+    internal static async Task<byte[]> FetchXPhotoAsync(string spec, CancellationToken cancellationToken,
+        HttpMessageHandler? handler = null, Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null,
+        int maxBytes = ImageLimits.MaxEncodedBytes)
+    {
+        if (!ImageUrlRule.TryParseXPhotoSpec(spec, out var user, out var tweetId, out var index))
+            throw new InvalidDataException("X 图片链接解析失败");
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
+        // 两个服务的解析和原图下载共用总时限。
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        foreach (var provider in new[] { "fxtwitter", "vxtwitter" })
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                var api = $"https://api.{provider}.com/{user}/status/{tweetId}";
+                var bytes = await FetchBytesAsync(api, token, handler, resolve, 1024 * 1024, json: true)
+                    .ConfigureAwait(false);
+                var json = Encoding.UTF8.GetString(bytes);
+                string imageUrl;
+                var found = provider == "fxtwitter"
+                    ? TryExtractFxTwitterPhotoUrl(json, index, out imageUrl)
+                    : TryExtractVxTwitterPhotoUrl(json, index, out imageUrl);
+                if (found) return await FetchAsync(imageUrl, token, handler, resolve, maxBytes).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException
+                or SocketException or FormatException or ArgumentException or OperationCanceledException)
+            {
+                token.ThrowIfCancellationRequested();
+            }
+        }
+        token.ThrowIfCancellationRequested();
+        throw new InvalidDataException("X 图片链接解析失败");
+    }
+
     internal static async Task<byte[]> FetchAsync(string url, CancellationToken cancellationToken,
         HttpMessageHandler? handler = null, Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null,
         int maxBytes = ImageLimits.MaxEncodedBytes)
@@ -73,7 +165,13 @@ internal static class RemoteImageFetcher
         maxBytes = Math.Min(maxBytes, ImageLimits.MaxEncodedBytes);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        var token = timeout.Token;
+        return await FetchBytesAsync(url, timeout.Token, handler, resolve, maxBytes, json: false).ConfigureAwait(false);
+    }
+
+    private static async Task<byte[]> FetchBytesAsync(string url, CancellationToken token,
+        HttpMessageHandler? handler, Func<string, CancellationToken, Task<IPAddress[]>>? resolve,
+        int maxBytes, bool json)
+    {
         resolve ??= Dns.GetHostAddressesAsync;
         var uri = new Uri(url, UriKind.Absolute);
         for (var redirects = 0; ; redirects++)
@@ -89,7 +187,7 @@ internal static class RemoteImageFetcher
 
             using var client = new HttpClient(handler ?? PinnedHandler(addresses), disposeHandler: handler == null);
             client.DefaultRequestHeaders.UserAgent.ParseAdd("SnapShelf/1.0");
-            client.DefaultRequestHeaders.Accept.ParseAdd("image/*,*/*;q=0.8");
+            client.DefaultRequestHeaders.Accept.ParseAdd(json ? "application/json" : "image/*,*/*;q=0.8");
             using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
             if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308)
             {
@@ -101,8 +199,8 @@ internal static class RemoteImageFetcher
             response.EnsureSuccessStatusCode();
             var headers = response.Content.Headers;
             var type = headers.ContentType?.MediaType;
-            if (type == null || !type.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
-                || type.Equals("image/svg+xml", StringComparison.OrdinalIgnoreCase))
+            if (!json && (type == null || !type.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
+                || type.Equals("image/svg+xml", StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException("不支持的图片类型");
             if (headers.ContentLength is long length) ImageLimits.EnsureValidByteCount(length, maxBytes);
             using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);

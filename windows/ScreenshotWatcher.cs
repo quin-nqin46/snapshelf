@@ -347,7 +347,8 @@ internal sealed class ScreenshotWatcher : IDisposable
         if (verdict == ClipboardVerdict.CopiedImageUrl)
         {
             if (_disposed) return;
-            if (imageUrl.Kind == ImageUrlKind.Http && !_downloading.TryAdd(imageUrl.Value, 0)) return;
+            if ((imageUrl.Kind is ImageUrlKind.Http or ImageUrlKind.XPhoto)
+                && !_downloading.TryAdd(imageUrl.Value, 0)) return;
             var token = _shutdown.Token;
             var when = DateTime.Now;
             _ = Task.Run(() => CollectUrlAsync(imageUrl, when, token));
@@ -410,6 +411,8 @@ internal sealed class ScreenshotWatcher : IDisposable
             byte[] bytes;
             if (url.Kind == ImageUrlKind.Http)
                 bytes = await RemoteImageFetcher.FetchAsync(url.Value, token).ConfigureAwait(false);
+            else if (url.Kind == ImageUrlKind.XPhoto)
+                bytes = await RemoteImageFetcher.FetchXPhotoAsync(url.Value, token).ConfigureAwait(false);
             else if (!ImageUrlRule.TryDecodeDataImage(url.Value, out bytes))
             {
                 Log.Info("剪贴板图片的 base64 数据无效");
@@ -436,7 +439,7 @@ internal sealed class ScreenshotWatcher : IDisposable
         }
         finally
         {
-            if (url.Kind == ImageUrlKind.Http) _downloading.TryRemove(url.Value, out _);
+            if (url.Kind is ImageUrlKind.Http or ImageUrlKind.XPhoto) _downloading.TryRemove(url.Value, out _);
         }
     }
 

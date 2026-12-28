@@ -101,7 +101,10 @@ public class ImageUrlTests
         {
             Calls++;
             Assert.Equal("SnapShelf/1.0", request.Headers.UserAgent.ToString());
-            Assert.Collection(request.Headers.Accept,
+            Assert.False(request.Headers.Contains("Cookie"));
+            if (request.RequestUri!.Host is "api.fxtwitter.com" or "api.vxtwitter.com")
+                Assert.Equal("application/json", Assert.Single(request.Headers.Accept).MediaType);
+            else Assert.Collection(request.Headers.Accept,
                 first => Assert.Equal("image/*", first.MediaType),
                 second =>
                 {
@@ -124,6 +127,110 @@ public class ImageUrlTests
 
     private static HttpResponseMessage Redirect(string location) =>
         new(HttpStatusCode.Found) { Headers = { Location = new Uri(location, UriKind.RelativeOrAbsolute) } };
+
+    private static HttpResponseMessage Json(string json) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json") };
+
+    [Fact]
+    public void FxUsesMediaPositionThenPhotos()
+    {
+        const string json = """
+            {"tweet":{"media":{
+                "all":[{"type":"video","url":"https://cdn/video"},{"type":"photo","url":"https://cdn/first"}],
+                "photos":[{"url":"https://cdn/first"},{"url":"https://cdn/second"},{"url":"https://cdn/third"}]
+            }}}
+            """;
+        Assert.True(RemoteImageFetcher.TryExtractFxTwitterPhotoUrl(json, 1, out var first));
+        Assert.Equal("https://cdn/first", first);
+        Assert.True(RemoteImageFetcher.TryExtractFxTwitterPhotoUrl(json, 2, out var second));
+        Assert.Equal("https://cdn/first", second);
+        Assert.True(RemoteImageFetcher.TryExtractFxTwitterPhotoUrl(json, 3, out var third));
+        Assert.Equal("https://cdn/third", third);
+        Assert.False(RemoteImageFetcher.TryExtractFxTwitterPhotoUrl(json, 4, out _));
+    }
+
+    [Fact]
+    public void VxUsesMediaPositionThenImagePositionThenMediaUrls()
+    {
+        const string json = """
+            {"media_extended":[{"type":"video"},{"type":"image","url":"https://cdn/a"},
+                {"type":"image","url":"https://cdn/b"}],
+             "mediaURLs":["https://cdn/1","https://cdn/2","https://cdn/3","https://cdn/4"]}
+            """;
+        Assert.True(RemoteImageFetcher.TryExtractVxTwitterPhotoUrl(json, 1, out var first));
+        Assert.Equal("https://cdn/a", first);
+        Assert.True(RemoteImageFetcher.TryExtractVxTwitterPhotoUrl(json, 2, out var second));
+        Assert.Equal("https://cdn/a", second);
+        Assert.True(RemoteImageFetcher.TryExtractVxTwitterPhotoUrl(json, 4, out var fourth));
+        Assert.Equal("https://cdn/4", fourth);
+    }
+
+    [Fact]
+    public async Task XPhotoDropsTrackingAndDownloadsFxPhoto()
+    {
+        Assert.True(ImageUrlRule.TryParse("https://WWW.X.COM/A_b/Status/123/PHOTO/1/?s=20&format=jpg#tag", out var url));
+        Assert.Equal(new ParsedImageUrl(ImageUrlKind.XPhoto, "A_b/status/123/photo/1"), url);
+        using var handler = new Handler(request => request.RequestUri!.AbsoluteUri switch
+        {
+            "https://api.fxtwitter.com/A_b/status/123" =>
+                Json("""{"tweet":{"media":{"all":[{"type":"photo","url":"https://example.com/a.png"}]}}}"""),
+            Url => Image(),
+            _ => throw new InvalidOperationException()
+        });
+        var bytes = await RemoteImageFetcher.FetchXPhotoAsync(url.Value, default, handler, PublicDns, maxBytes: 3);
+        Assert.Equal(new byte[] { 1, 2, 3 }, bytes);
+        Assert.Equal(2, handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("invalid")]
+    [InlineData("""{"tweet":{"media":{"photos":[{"url":"http://127.0.0.1/private"}]}}}""")]
+    public async Task FallsBackToVxOnFxParseOrImageFailure(string fx)
+    {
+        var requests = new List<string>();
+        using var handler = new Handler(request =>
+        {
+            requests.Add(request.RequestUri!.AbsoluteUri);
+            return requests.Count switch
+            {
+                1 => Json(fx),
+                2 => Json("""{"mediaURLs":["https://example.com/a.png"]}"""),
+                _ => Image()
+            };
+        });
+        var bytes = await RemoteImageFetcher.FetchXPhotoAsync("A/status/123/photo/1", default, handler, PublicDns);
+        Assert.Equal(new byte[] { 1, 2, 3 }, bytes);
+        Assert.Equal(new[] { "https://api.fxtwitter.com/A/status/123", "https://api.vxtwitter.com/A/status/123", Url }, requests);
+    }
+
+    [Fact]
+    public async Task RejectsOversizedFxAndUnsafeVx()
+    {
+        using var handler = new Handler(request => request.RequestUri!.Host == "api.fxtwitter.com"
+            ? Json("""{"tweet":{"media":{"photos":[{"url":"https://example.com/a.png"}]}}}""" + new string(' ', 1024 * 1024))
+            : Json("""{"mediaURLs":["https://user:pass@example.com/a.png"]}"""));
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            RemoteImageFetcher.FetchXPhotoAsync("A/status/123/photo/1", default, handler, PublicDns));
+        Assert.Equal("X 图片链接解析失败", error.Message);
+        Assert.Equal(2, handler.Calls);
+    }
+
+    [Fact]
+    public async Task XPhotoRejectsInvalidSpecAndDoesNotRetryCancellation()
+    {
+        using var cancel = new CancellationTokenSource();
+        using var handler = new Handler(_ =>
+        {
+            cancel.Cancel();
+            throw new OperationCanceledException(cancel.Token);
+        });
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            RemoteImageFetcher.FetchXPhotoAsync("A/status/123/photo/1?tracking", default, handler, PublicDns));
+        Assert.Equal(0, handler.Calls);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            RemoteImageFetcher.FetchXPhotoAsync("A/status/123/photo/1", cancel.Token, handler, PublicDns));
+        Assert.Equal(1, handler.Calls);
+    }
 
     [Fact]
     public async Task FollowsFiveRedirectsAndChecksDnsEachTime()

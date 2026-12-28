@@ -23,7 +23,11 @@
     {"name": "带文件列表的图片链接不收", "formats": ["files", "text"], "text": "https://example.com/pic.png", "collect": "all", "collectImageUrls": true, "take": false},
     {"name": "纯文本普通网页链接不收", "formats": ["text"], "text": "https://example.com/article/123", "collect": "all", "collectImageUrls": true, "take": false},
     {"name": "纯文本 data:image base64 链接", "formats": ["text"], "text": "data:image/png;base64,iVBORw0KGgo=", "collect": "all", "collectImageUrls": true, "take": true},
-    {"name": "纯文本 data:image/svg+xml 不收", "formats": ["text"], "text": "data:image/svg+xml;base64,PHN2Zz4=", "collect": "all", "collectImageUrls": true, "take": false}
+    {"name": "纯文本 data:image/svg+xml 不收", "formats": ["text"], "text": "data:image/svg+xml;base64,PHN2Zz4=", "collect": "all", "collectImageUrls": true, "take": false},
+    {"name": "X 照片页链接，默认开启", "formats": ["text"], "text": "https://x.com/desu_228/status/2137135217429164272/photo/1", "collect": "all", "collectImageUrls": true, "take": true},
+    {"name": "X 照片页链接，关闭开关", "formats": ["text"], "text": "https://x.com/desu_228/status/2137135217429164272/photo/1", "collect": "all", "collectImageUrls": false, "take": false},
+    {"name": "X 照片页链接，只要截图", "formats": ["text"], "text": "https://x.com/desu_228/status/2137135217429164272/photo/1", "collect": "screenshots", "collectImageUrls": true, "take": false},
+    {"name": "X 普通推文链接不收", "formats": ["text"], "text": "https://x.com/desu_228/status/2137135217429164272", "collect": "all", "collectImageUrls": true, "take": false}
   ],
   "imageUrls": [
     {"name": "标准 PNG 链接", "text": "https://example.com/a.png", "kind": "http"},
@@ -40,6 +44,15 @@
     {"name": "阿里云 OSS 图片处理参数", "text": "https://bucket.example.com/object123?x-oss-process=image/resize,w_800", "kind": "http"},
     {"name": "七牛 imageView2 参数", "text": "https://cdn.example.com/object123?imageView2/2/w/800", "kind": "http"},
     {"name": "COS imageMogr2 参数", "text": "https://cdn.example.com/object123?imageMogr2/thumbnail/500x", "kind": "http"},
+    {"name": "X 照片页 photo/1", "text": "https://x.com/desu_228/status/2137135217429164272/photo/1", "kind": "x_photo"},
+    {"name": "Twitter 照片页带追踪参数", "text": "https://twitter.com/KiraKiraction/status/2137182371678204027/photo/2/?s=20&t=abc", "kind": "x_photo"},
+    {"name": "Mobile X 照片页 photo/4", "text": "https://mobile.x.com/user_1/status/123456789/photo/4", "kind": "x_photo"},
+    {"name": "fxtwitter 照片页", "text": "https://fxtwitter.com/user_1/status/123456789/photo/1", "kind": "x_photo"},
+    {"name": "X 普通推文链接拒绝", "text": "https://x.com/desu_228/status/2137135217429164272", "kind": null},
+    {"name": "X 视频页链接拒绝", "text": "https://x.com/desu_228/status/2137135217429164272/video/1", "kind": null},
+    {"name": "X 照片序号越界拒绝", "text": "https://x.com/desu_228/status/2137135217429164272/photo/5", "kind": null},
+    {"name": "X 照片序号 0 拒绝", "text": "https://x.com/desu_228/status/2137135217429164272/photo/0", "kind": null},
+    {"name": "伪装域名 x.com 拒绝", "text": "https://notx.com/desu_228/status/2137135217429164272/photo/1", "kind": null},
     {"name": "data:image/png base64", "text": "data:image/png;base64,iVBORw0KGgo=", "kind": "data"},
     {"name": "data:image/jpeg 带参数 base64", "text": "data:image/jpeg;charset=utf-8;base64,/9j/4AAQ", "kind": "data"},
     {"name": "普通网页链接", "text": "https://example.com/posts/123", "kind": null},

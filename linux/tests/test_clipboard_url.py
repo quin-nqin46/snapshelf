@@ -82,6 +82,14 @@ def server(helper, monkeypatch, sample_png):
                 self.end_headers()
                 return
             self.send_response(200)
+            if self.path in ("/api", "/large"):
+                body = b'{"ok":true}'
+                size = len(body) if self.path == "/api" else 1024 * 1024 + 1
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             mime = {"/html.png": "text/html", "/svg.png": "image/svg+xml; charset=UTF-8"}
             self.send_header("Content-Type", mime.get(self.path, "image/png"))
             if self.path != "/stream.png":
@@ -178,3 +186,128 @@ def test_timeout_includes_dns(helper, monkeypatch, clipboard, library, capsys):
 def test_ipv6_literal(helper, host):
     with pytest.raises(ValueError, match="非公网"):
         helper._download_clipboard_image(f"http://{host}/a.png")
+
+
+def test_x_photo_normalization(helper):
+    for host in helper.X_PHOTO_HOSTS:
+        url = f"https://{host.upper()}/User_1/STATUS/123/PHOTO/4/?format=jpg#secret"
+        assert helper.parse_clipboard_image_url(url) == ("x_photo", "User_1/status/123/photo/4")
+    for user in ("a" * 31, "a-b", "K"):
+        assert helper.parse_clipboard_image_url(f"https://x.com/{user}/status/1/photo/1") is None
+
+
+FIRST = "http://images.test/first.png"
+SECOND = "http://images.test/ok.png"
+VIDEO = {"type": "video", "url": "http://images.test/video.mp4"}
+PHOTO = {"type": "photo", "url": SECOND}
+IMAGE = {"type": "image", "url": SECOND}
+
+
+@pytest.mark.parametrize("media,index", [
+    ({"all": [PHOTO]}, 1),
+    ({"all": [{"type": "photo", "url": FIRST}, PHOTO]}, 2),
+    ({"all": [VIDEO, PHOTO], "photos": [{"url": FIRST}]}, 2),
+    ({"all": [VIDEO], "photos": [{"url": SECOND}]}, 1),
+])
+def test_fx_photo(helper, media, index):
+    assert helper._extract_fxtwitter_photo_url({"tweet": {"media": media}}, index) == SECOND
+
+
+@pytest.mark.parametrize("payload,index", [
+    ({"media_extended": [VIDEO, IMAGE, {"type": "image", "url": FIRST}]}, 2),
+    ({"media_extended": [VIDEO, IMAGE]}, 1),
+    ({"mediaURLs": [FIRST, SECOND]}, 2),
+])
+def test_vx_photo(helper, payload, index):
+    assert helper._extract_vxtwitter_photo_url(payload, index) == SECOND
+
+
+@pytest.mark.parametrize("failure", ["network", "json", "missing", "download"])
+def test_x_photo_fallback(helper, monkeypatch, clipboard, library, server, sample_png, capsys, failure):
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        if len(calls) == 1:
+            if failure == "network":
+                raise OSError("secret")
+            if failure == "json":
+                return json.loads("invalid")
+            if failure == "missing":
+                return {}
+            return {"tweet": {"media": {"all": [VIDEO, {"type": "photo", "url": "http://images.test/html.png"}]}}}
+        return {"media_extended": [VIDEO, IMAGE]}
+
+    monkeypatch.setattr(helper, "_fetch_public_json", fetch)
+    assert clipboard("https://x.com/User/status/123/photo/2?s=20&t=secret#private") == 0
+    assert calls == ["https://api.fxtwitter.com/User/status/123", "https://api.vxtwitter.com/User/status/123"]
+    assert [path for path, _ in server] == (["/html.png", "/ok.png"] if failure == "download" else ["/ok.png"])
+    path = Path(capsys.readouterr().out.strip())
+    assert path.name.startswith("剪贴板_")
+    assert path.read_bytes() == sample_png
+    assert list(library.rglob("*.png")) == [path]
+
+
+@pytest.mark.parametrize("failure", ["network", "video", "index", "url", "mime"])
+def test_x_photo_silent_failure(helper, monkeypatch, clipboard, library, server, capsys, failure):
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        if failure == "network":
+            raise ValueError("secret")
+        if failure == "video":
+            return {"tweet": {"media": {"all": [VIDEO]}}, "media_extended": [VIDEO]}
+        target = {"url": "file:///secret", "mime": "http://images.test/html.png"}.get(failure, FIRST)
+        return {"tweet": {"media": {"photos": [{"url": target}]}}, "mediaURLs": [target]}
+
+    monkeypatch.setattr(helper, "_fetch_public_json", fetch)
+    index = 2 if failure == "index" else 1
+    assert clipboard(f"https://twitter.com/User/status/123/photo/{index}?t=secret") == 0
+    assert len(calls) == 2
+    assert len(server) == (2 if failure == "mime" else 0)
+    assert capsys.readouterr().out == ""
+    assert not list(library.rglob("*.png"))
+    log = helper.LOG_FILE.read_text()
+    assert "X 图片链接解析失败" in log
+    assert "secret" not in log and "http" not in log
+
+
+def test_public_json(helper, server):
+    assert helper._fetch_public_json("http://images.test/api") == {"ok": True}
+    _, headers = server[0]
+    assert headers["Accept"] == "application/json"
+    assert headers["User-Agent"] == "SnapShelf/1.0"
+    assert "Cookie" not in headers
+    with pytest.raises(ValueError, match="过大"):
+        helper._fetch_public_json("http://images.test/large")
+    with pytest.raises(ValueError, match="非公网"):
+        helper._fetch_public_json("http://images.test/private.png")
+
+
+def test_x_photo_primary(helper, monkeypatch, clipboard, library, server, sample_png, capsys):
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        return {"tweet": {"media": {"all": [VIDEO, PHOTO]}}}
+
+    monkeypatch.setattr(helper, "_fetch_public_json", fetch)
+    check_import(clipboard, "https://x.com/User/status/123/photo/2?s=20&t=secret", library, sample_png, capsys)
+    assert calls == ["https://api.fxtwitter.com/User/status/123"] * 2
+
+
+def test_x_photo_total_timeout(helper, monkeypatch, clipboard, capsys):
+    calls = []
+
+    def slow_api(url):
+        calls.append(url)
+        threading.Event().wait(0.3)
+        pytest.fail("未中止超时请求")
+
+    monkeypatch.setattr(helper, "_fetch_public_json", slow_api)
+    monkeypatch.setattr(helper, "FETCH_TIMEOUT", 0.05)
+    assert clipboard("https://x.com/User/status/123/photo/1") == 0
+    assert len(calls) == 1
+    assert capsys.readouterr().out == ""
+    assert "X 图片链接解析失败" in helper.LOG_FILE.read_text()

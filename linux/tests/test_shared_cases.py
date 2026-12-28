@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -40,6 +41,10 @@ def test_image_urls(helper, case):
     parsed = helper.parse_clipboard_image_url(case["text"])
     if case["kind"] is None:
         assert parsed is None
+    elif case["kind"] == "x_photo":
+        assert parsed[0] == "x_photo"
+        user, _, tweet_id, _, index = urlsplit(case["text"].strip()).path.strip("/").split("/")
+        assert parsed[1] == f"{user}/status/{tweet_id}/photo/{index}"
     else:
         value = case["text"].strip()
         assert parsed == (case["kind"], value.split(",", 1)[1] if case["kind"] == "data" else value)
