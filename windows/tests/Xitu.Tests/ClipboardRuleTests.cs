@@ -94,6 +94,28 @@ public class ClipboardRuleTests
     }
 
     [Fact]
+    public void TextIsOnlyReadForEligibleClipboardFormatsAndSettings()
+    {
+        var reads = 0;
+        string ReadText() { reads++; return "https://example.com/a.jpg"; }
+        var text = BitmapOnly with { Bitmap = false, Text = true };
+        ClipboardVerdict Check(ClipboardFormats f, string mode = CollectMode.All, bool enabled = true)
+            => ClipboardRule.Decide(f, mode, enabled, () => BrowserHtml, ReadText);
+
+        Assert.Equal(ClipboardVerdict.OwnOnly, Check(text, CollectMode.Own));
+        Assert.Equal(ClipboardVerdict.NoBitmap, Check(text, CollectMode.Screenshots));
+        Assert.Equal(ClipboardVerdict.NoBitmap, Check(text, enabled: false));
+        Assert.Equal(ClipboardVerdict.NoBitmap, Check(text with { Text = false }));
+        Assert.Equal(ClipboardVerdict.RichText, Check(text with { Rtf = true }));
+        Assert.Equal(ClipboardVerdict.FileCopy, Check(text with { FileDrop = true, Rtf = true }));
+        Assert.Equal(ClipboardVerdict.TextOrTable, Check(text with { Bitmap = true }));
+        Assert.Equal(ClipboardVerdict.CopiedImage, Check(text with { Bitmap = true, Html = true }));
+        Assert.Equal(0, reads);
+        Assert.Equal(ClipboardVerdict.CopiedImageUrl, Check(text));
+        Assert.Equal(1, reads);
+    }
+
+    [Fact]
     public void HtmlIsNotReadUnlessNeeded()
     {
         var reads = 0;

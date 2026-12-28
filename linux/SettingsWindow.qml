@@ -566,6 +566,22 @@ FloatingWindow {
                 }
                 Note { text: "拖进来的和用快捷键挂上的不受这项影响。"; width: parent.width }
 
+                Switch {
+                    width: parent.width
+                    text: "自动收入复制的图片链接"
+                    font.family: F.ui
+                    font.pixelSize: 13
+                    palette.windowText: win.paletteTheme.galleryFg
+                    enabled: win.info.collect === "all"
+                    opacity: enabled ? 1 : 0.45
+                    checked: win.info.collectImageUrls === true
+                    onClicked: win.setValue("CollectImageUrls", checked)
+                }
+                Note {
+                    width: parent.width
+                    text: "仅在『截图和复制的图片』下生效；识别图片后缀、常见图床参数与 data:image。"
+                }
+
                 Rectangle {
                     visible: win.shell.standalone
                     width: parent.width

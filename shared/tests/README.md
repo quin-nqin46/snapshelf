@@ -7,5 +7,5 @@
 
 改规则时先改这里的用例，两边的测试都会跟着跑。只改了一边，另一边的检查就会红。
 
-- `clipboard.json`：剪贴板里的位图收不收（和设置 `Collect` 一起）
+- `clipboard.json`：剪贴板里的位图与图片链接收不收（和设置 `Collect`、`CollectImageUrls` 一起），以及图片链接解析规则
 - `layout.json`：绳上能挂几张、顶边感应段、保存时间的显示文字

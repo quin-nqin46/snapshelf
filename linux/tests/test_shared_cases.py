@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -30,7 +31,23 @@ def test_clipboard(helper, monkeypatch, case):
     html = case.get("html", "")
     monkeypatch.setattr(helper, "html_is_lone_image", lambda: helper.html_lone_image(html))
     types = [MIME[f] for f in case["formats"]]
-    assert helper.clip_should_take(types, {"Collect": case["collect"]}) is case["take"]
+    monkeypatch.setattr(helper, "_read_clipboard_text", lambda mime: case.get("text", ""))
+    settings = {"Collect": case["collect"], "CollectImageUrls": case.get("collectImageUrls", True)}
+    assert helper.clip_should_take(types, settings) is case["take"]
+
+
+@pytest.mark.parametrize("case", CLIP["imageUrls"], ids=lambda c: c["name"])
+def test_image_urls(helper, case):
+    parsed = helper.parse_clipboard_image_url(case["text"])
+    if case["kind"] is None:
+        assert parsed is None
+    elif case["kind"] == "x_photo":
+        assert parsed[0] == "x_photo"
+        user, _, tweet_id, _, index = urlsplit(case["text"].strip()).path.strip("/").split("/")
+        assert parsed[1] == f"{user}/status/{tweet_id}/photo/{index}"
+    else:
+        value = case["text"].strip()
+        assert parsed == (case["kind"], value.split(",", 1)[1] if case["kind"] == "data" else value)
 
 
 @pytest.mark.parametrize("case", LAYOUT["retentionLabel"], ids=lambda c: str(c["days"]))

@@ -96,7 +96,15 @@ internal static class Library
         return ImportEncodedPng(png, source, when, digest);
     }
 
-    // 仅接收已验证或本地编码的 PNG，外部输入须走 ImportBytes。
+    // 解码、取像素和编码在同一工作线程完成，只有字节和摘要交给 UI 线程。
+    internal static (byte[] Png, string Digest) PrepareClipboardImage(byte[] bytes)
+    {
+        var image = Decode(bytes);
+        var digest = PixelDigest(image);
+        return (LooksPng(bytes) ? bytes : EncodePng(image), digest);
+    }
+
+    // 仅接收已验证或本地编码的 PNG。
     internal static string ImportEncodedPng(byte[] png, LibrarySource source, DateTime? when, string? digest)
     {
         if (RecoveryRequired) throw new IOException("请重启系图以恢复图库迁移");

@@ -34,8 +34,28 @@ public class SharedCaseTests
             Html: formats.Contains("html"),
             Text: formats.Contains("text"));
         var html = c.TryGetProperty("html", out var h) ? h.GetString() ?? "" : "";
-        var verdict = ClipboardRule.Decide(f, c.GetProperty("collect").GetString()!, () => html);
+        var enabled = !c.TryGetProperty("collectImageUrls", out var flag) || flag.GetBoolean();
+        var verdict = ClipboardRule.Decide(f, c.GetProperty("collect").GetString()!, enabled, () => html,
+            () => c.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "");
         Assert.True(c.GetProperty("take").GetBoolean() == ClipboardRule.Takes(verdict), name + " → " + verdict);
+    }
+
+    [Fact]
+    public void ClipboardImageUrls()
+    {
+        foreach (var c in Load("clipboard.json").GetProperty("imageUrls").EnumerateArray())
+        {
+            var expected = c.GetProperty("kind").GetString();
+            var actual = ImageUrlRule.TryParse(c.GetProperty("text").GetString(), out var url)
+                ? url.Kind switch
+                {
+                    ImageUrlKind.Http => "http",
+                    ImageUrlKind.Data => "data",
+                    ImageUrlKind.XPhoto => "x_photo",
+                    _ => throw new ArgumentOutOfRangeException()
+                } : null;
+            Assert.True(expected == actual, c.GetProperty("name").GetString() + " → " + actual);
+        }
     }
 
     [Fact]

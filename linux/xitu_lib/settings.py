@@ -34,6 +34,11 @@ def save_settings(path, data):
     tmp.replace(path)
 
 
+def collect_image_urls(settings):
+    value = settings.get("CollectImageUrls")
+    return value if isinstance(value, bool) else True
+
+
 def retention_days(settings):
     days = settings.get("RetentionDays")
     if days is None:

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Windows;
 using System.Windows.Interop;
@@ -34,6 +35,8 @@ internal sealed class ScreenshotWatcher : IDisposable
     private HwndSource? _clipboardWindow;
     private bool _listeningClipboard;
     private bool _disposed;
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly ConcurrentDictionary<string, byte> _downloading = new(StringComparer.Ordinal);
 
     private readonly Dictionary<string, DispatcherTimer> _pendingClips = new(StringComparer.Ordinal);
 
@@ -61,6 +64,8 @@ internal sealed class ScreenshotWatcher : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _shutdown.Cancel();
+        _shutdown.Dispose();
         _poll?.Stop();
         DetachFolderWatcher();
         foreach (var pending in _pendingClips.Values) pending.Stop();
@@ -332,7 +337,23 @@ internal sealed class ScreenshotWatcher : IDisposable
             Log.Info("忽略自己写入的剪贴板");
             return;
         }
-        if (!ShouldTakeClipboard()) return;
+        if (_disposed || Library.RecoveryRequired) return;
+        var settings = AppSettings.Current;
+        var verdict = ClipboardRule.Decide(GetClipboardFormats(), settings.Collect, settings.CollectImageUrls,
+            ReadClipboardHtml, ReadClipboardText, out var imageUrl);
+        if (verdict != ClipboardVerdict.Screenshot && verdict != ClipboardVerdict.NoBitmap)
+            Log.Info("剪贴板：" + ClipboardRule.Describe(verdict));
+        if (!ClipboardRule.Takes(verdict)) return;
+        if (verdict == ClipboardVerdict.CopiedImageUrl)
+        {
+            if (_disposed) return;
+            if ((imageUrl.Kind is ImageUrlKind.Http or ImageUrlKind.XPhoto)
+                && !_downloading.TryAdd(imageUrl.Value, 0)) return;
+            var token = _shutdown.Token;
+            var when = DateTime.Now;
+            _ = Task.Run(() => CollectUrlAsync(imageUrl, when, token));
+            return;
+        }
 
         BitmapSource? image;
         try
@@ -382,11 +403,47 @@ internal sealed class ScreenshotWatcher : IDisposable
         }
     }
 
-    /// 判断规则在 ClipboardRule（纯逻辑，有单测）；这里只取剪贴板上有哪些格式。
-    private static bool ShouldTakeClipboard()
+    private async Task CollectUrlAsync(ParsedImageUrl url, DateTime when, CancellationToken token)
     {
-        if (Library.RecoveryRequired) return false;
-        var formats = new ClipboardFormats(
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            byte[] bytes;
+            if (url.Kind == ImageUrlKind.Http)
+                bytes = await RemoteImageFetcher.FetchAsync(url.Value, token).ConfigureAwait(false);
+            else if (url.Kind == ImageUrlKind.XPhoto)
+                bytes = await RemoteImageFetcher.FetchXPhotoAsync(url.Value, token).ConfigureAwait(false);
+            else if (!ImageUrlRule.TryDecodeDataImage(url.Value, out bytes))
+            {
+                Log.Info("剪贴板图片的 base64 数据无效");
+                return;
+            }
+            token.ThrowIfCancellationRequested();
+            var (png, digest) = Library.PrepareClipboardImage(bytes);
+            await _dispatcher.InvokeAsync(() =>
+            {
+                if (_disposed || Library.RecoveryRequired || AppSettings.Current.Collect != CollectMode.All
+                    || !AppSettings.Current.CollectImageUrls) return;
+                var path = Library.ImportEncodedPng(png, LibrarySource.Clipboard, when, digest);
+                if (_line.Hang(path)) _peek();
+            }, DispatcherPriority.Background, token);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!token.IsCancellationRequested) Log.Info("剪贴板图片下载超时");
+        }
+        catch (Exception ex)
+        {
+            // 链接可能含签名或临时凭证，不把异常中的地址写进日志。
+            Log.Error("剪贴板图片链接收入失败：" + ex.GetType().Name);
+        }
+        finally
+        {
+            if (url.Kind is ImageUrlKind.Http or ImageUrlKind.XPhoto) _downloading.TryRemove(url.Value, out _);
+        }
+    }
+
+    private static ClipboardFormats GetClipboardFormats() => new(
             Bitmap: NativeMethods.IsClipboardFormatAvailable(NativeMethods.CfBitmap)
                 || NativeMethods.IsClipboardFormatAvailable(NativeMethods.CfDib)
                 || NativeMethods.IsClipboardFormatAvailable(NativeMethods.CfDibV5),
@@ -395,10 +452,15 @@ internal sealed class ScreenshotWatcher : IDisposable
             Html: NativeMethods.IsClipboardFormatAvailable(HtmlFormat),
             Text: NativeMethods.IsClipboardFormatAvailable(NativeMethods.CfText)
                 || NativeMethods.IsClipboardFormatAvailable(NativeMethods.CfUnicodeText));
-        var verdict = ClipboardRule.Decide(formats, AppSettings.Current.Collect, ReadClipboardHtml);
-        if (verdict != ClipboardVerdict.Screenshot && verdict != ClipboardVerdict.NoBitmap)
-            Log.Info("剪贴板：" + ClipboardRule.Describe(verdict));
-        return ClipboardRule.Takes(verdict);
+
+    private static string ReadClipboardText()
+    {
+        try { return Clipboard.GetText(); }
+        catch (Exception ex)
+        {
+            Log.Info("读取剪贴板文字失败: " + ex.GetType().Name);
+            return "";
+        }
     }
 
     private static string ReadClipboardHtml()

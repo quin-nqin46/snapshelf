@@ -367,6 +367,23 @@ internal sealed class SettingsWindow : Window
         }
         copy.Checked += (_, _) => ChangeCopy(true);
         copy.Unchecked += (_, _) => ChangeCopy(false);
+        var imageUrls = new CheckBox
+        {
+            Content = "自动收入复制的图片链接",
+            IsChecked = AppSettings.Current.CollectImageUrls,
+            IsEnabled = AppSettings.Current.Collect == CollectMode.All,
+            Margin = new Thickness(0, 4, 0, 4),
+        };
+        imageUrls.Click += (_, _) =>
+        {
+            if (!_ready) return;
+            var previous = AppSettings.Current.CollectImageUrls;
+            AppSettings.Current.CollectImageUrls = imageUrls.IsChecked == true;
+            if (AppSettings.Current.Save()) return;
+            AppSettings.Current.CollectImageUrls = previous;
+            imageUrls.IsChecked = previous;
+            ShowSettingsSaveError();
+        };
         var collect = new ComboBox { Margin = new Thickness(0, 4, 0, 8), MinWidth = 200, HorizontalAlignment = HorizontalAlignment.Left };
         foreach (var (value, label) in CollectMode.Options)
             collect.Items.Add(new ComboBoxItem { Content = label, Tag = value });
@@ -377,7 +394,11 @@ internal sealed class SettingsWindow : Window
             var previous = AppSettings.Current.Collect;
             if (value == previous) return;
             AppSettings.Current.Collect = value;
-            if (AppSettings.Current.Save()) Log.Info("收集来源改为 " + value);
+            if (AppSettings.Current.Save())
+            {
+                imageUrls.IsEnabled = value == CollectMode.All;
+                Log.Info("收集来源改为 " + value);
+            }
             else
             {
                 AppSettings.Current.Collect = previous;
@@ -394,6 +415,13 @@ internal sealed class SettingsWindow : Window
         stack.Children.Add(copy);
         stack.Children.Add(collectLabel);
         stack.Children.Add(collect);
+        stack.Children.Add(imageUrls);
+        stack.Children.Add(new TextBlock
+        {
+            Text = "仅在「截图和复制的图片」下生效。支持图片后缀、常见图床参数和 data:image。",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.75,
+        });
         return new Border { Child = stack };
     }
 

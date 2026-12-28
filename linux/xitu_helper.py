@@ -45,7 +45,7 @@
   edit <路径>            用编辑器打开系图自己的文件：$XITU_EDITOR，否则 satty / swappy（存回原文件），否则 xdg-open。
                          输出编辑器名字，不等编辑器退出
   settings-get           设置窗口用：一行 JSON，当前图库位置、保存时间、Collect、主题和各自的可选项，图库张数和占用
-  settings-set <键> <值> 改 RetentionDays（7/30/90/365/0）或 Collect（all/screenshots/own），其他字段保留
+  settings-set <键> <值> 改 RetentionDays、Collect、CollectImageUrls 或 ui，其他字段保留
   library-move <目录> <0|1>  换图库位置；1 时把系图自己的文件搬过去（同 Library.ChangeRoot），
                          输出一行 JSON：root、moved（[旧, 新] 路径对）
   pick-folder [起点]     用 zenity / kdialog 选文件夹，输出路径；取消时不输出，两个都没有时退出码 3
@@ -54,12 +54,16 @@
 文件名「来源_yyyyMMdd_HHmmss[_n].png」。只认这种文件，别的一概不碰。
 """
 
+import base64
 import hashlib
+import http.client
+import ipaddress
 import io
 import json
 import os
 import re
 import selectors
+import socket
 from stat import S_ISREG
 import struct
 import subprocess
@@ -70,7 +74,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -84,7 +88,7 @@ from xitu_lib.gallery import (FAVORITES, LABELS, MONTH_FOLDER, NAME_PATTERN,
                               _is_owned, _stamp_of, iter_owned_entries,
                               unique_named, unique_path)
 from xitu_lib.settings import (COLLECT_OPTIONS, DEFAULT_CAPTURE_LABEL, RETENTION_OPTIONS,
-                               _key_name, capture_label, retention_days, retention_label)
+                               _key_name, capture_label, collect_image_urls, retention_days, retention_label)
 from xitu_lib.themes import (_COLOR, _COLOR_TOKEN, THEME_FALLBACK, THEME_ID, _color, _num,
                              normalize_theme as _normalize_theme)
 
@@ -693,7 +697,6 @@ def _read_file_bounded(path, max_bytes=None):
 
 
 def cmd_import_b64(label):
-    import base64
     raw = _read_bounded(sys.stdin.buffer, _b64_read_limit())
     if raw is None:
         print(_size_limit_message(), file=sys.stderr)
@@ -880,23 +883,102 @@ def collect_mode(settings):
     return v if v in COLLECT_MODES else "all"
 
 
+IMAGE_FORMATS = {"png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "avif"}
+FORMAT_KEYS = {"format", "wx_fmt", "fm", "ext", "img_format"}
+
+
+X_PHOTO_HOSTS = {
+    "x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com",
+    "mobile.twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com",
+}
+X_PHOTO_PATH = re.compile(r"/([A-Za-z0-9_]{1,30})/status/([0-9]{1,25})/photo/([1-4])/?", re.I | re.ASCII)
+
+
+def _http_parts(url):
+    if len(url) > 4096 or re.search(r"[\s\x00-\x1f\x7f]", url):
+        raise ValueError("无效的链接")
+    parts = urllib.parse.urlsplit(url)
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or parts.username is not None or parts.password is not None or parts.port == 0):
+        raise ValueError("无效的 HTTP 地址")
+    return parts
+
+
+def parse_clipboard_image_url(text):
+    text = text.strip()
+    if not text or re.search(r"\s", text):
+        return None
+    if text[:5].lower() == "data:":
+        header, _, payload = text.partition(",")
+        match = re.fullmatch(r"data:image/([a-z]+)(?:;[^;=,]+=[^;,]+)*;base64", header, re.I | re.ASCII)
+        if (match and match[1].lower() in IMAGE_FORMATS and len(payload) <= _b64_read_limit(FETCH_MAX)
+                and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", payload)):
+            return "data", payload
+        return None
+    try:
+        parts = _http_parts(text)
+    except ValueError:
+        return None
+    if parts.hostname.lower() in X_PHOTO_HOSTS:
+        match = X_PHOTO_PATH.fullmatch(parts.path)
+        if match:
+            user, tweet_id, index = match.groups()
+            return "x_photo", f"{user}/status/{tweet_id}/photo/{index}"
+    name = parts.path.rsplit("/", 1)[-1].lower()
+    for candidate in (name, re.sub(r"[:!@].*$", "", name)):
+        _, dot, ext = candidate.rpartition(".")
+        if dot and ext in IMAGE_FORMATS:
+            return "http", text
+    for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
+        key, value = key.lower(), value.lower()
+        if ((key in FORMAT_KEYS and value.strip(".") in IMAGE_FORMATS)
+                or (key == "x-oss-process" and value.startswith("image/"))
+                or key.startswith(("imageview2", "imagemogr2"))):
+            return "http", text
+    return None
+
+
 def clip_should_take(types, settings):
-    """规则同 Windows 版 ScreenshotWatcher.ShouldTakeClipboard：
-    只有图片格式的是截图，收。带文件列表的是复制文件，带 RTF 的是办公软件复制，都不收。
-    带 HTML（可能还带文字）的：HTML 里只有一张图就是复制图片，Collect 为 all 才收；否则不收。
-    Collect 为 own 时剪贴板一概不收。"""
-    if collect_mode(settings) == "own":
-        return False
+    return _clip_source(types, settings) is not None
+
+
+def _clip_source(types, settings):
+    """一次判定并保留读到的链接，避免剪贴板变化后再取一次文本。"""
+    mode = collect_mode(settings)
     bases = [t.split(";")[0].strip().lower() for t in types]
-    if not any(t.startswith("image/") for t in bases):
-        return False
-    if any(t == "text/uri-list" or t in RICH_TYPES for t in bases):
-        return False
-    has_html = "text/html" in bases
-    has_text = any((t.startswith("text/") and t != "text/html") or t in PLAIN_TEXT_ATOMS for t in bases)
-    if not has_html and not has_text:
-        return True
-    return has_html and collect_mode(settings) == "all" and html_is_lone_image()
+    if mode == "own" or any(t == "text/uri-list" or t in RICH_TYPES for t in bases):
+        return None
+    images = [t for t, base in zip(types, bases) if base.startswith("image/")]
+    if images:
+        # 只有位图的是截图。带 HTML 的仅收浏览器复制的单张图片。
+        has_html = "text/html" in bases
+        has_text = any(t.startswith("text/") or t in PLAIN_TEXT_ATOMS for t in bases)
+        if not has_text or (has_html and mode == "all" and html_is_lone_image()):
+            return "bitmap", "image/png" if "image/png" in images else images[0]
+        return None
+    if mode == "all" and collect_image_urls(settings):
+        text_mime = _pick_plain_text_mime(types, bases)
+        if text_mime is not None:
+            return parse_clipboard_image_url(_read_clipboard_text(text_mime))
+    return None
+
+
+def _pick_plain_text_mime(types, bases):
+    candidates = [(mime, base) for mime, base in zip(types, bases)
+                  if base == "text/plain" or base in PLAIN_TEXT_ATOMS]
+    if not candidates:
+        return None
+    for preferred in ("text/plain;charset=utf-8", "text/plain"):
+        for mime, _ in candidates:
+            if mime.replace(" ", "").lower() == preferred:
+                return mime
+    for mime, base in candidates:
+        if base == "text/plain":
+            return mime
+    for mime, base in candidates:
+        if base == "utf8_string":
+            return mime
+    return candidates[0][0]
 
 
 def _terminate_proc(proc):
@@ -953,11 +1035,231 @@ def _read_clipboard_image(image_type, max_bytes=None, timeout=5):
             _terminate_proc(proc)
 
 
+def _read_clipboard_text(text_type, max_bytes=None, timeout=5):
+    limit = _b64_read_limit(FETCH_MAX) + 4096 if max_bytes is None else max_bytes
+    try:
+        status, data = _read_clipboard_image(text_type, limit, timeout)
+        if status == "ok":
+            return data.decode("utf-8")
+        log("剪贴板文本过长，跳过")
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        log("剪贴板文本读取失败")
+    return ""
+
+
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_ip_literal(host):
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_public_or_domain_fake_ip(ip, is_ip_literal):
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if (ip.is_global and not ip.is_private and not ip.is_loopback and not ip.is_link_local
+            and not ip.is_multicast and not ip.is_reserved and not ip.is_unspecified):
+        return True
+    # 透明代理（Clash/Mihomo/sing-box 等）常把公网域名解析到 RFC 2544 FakeIP 段，
+    # 仅放行域名解析结果，仍拒绝直接访问裸 IP。
+    return not is_ip_literal and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET
+
+
+def _resolve_public_addresses(host, port):
+    is_literal = _is_ip_literal(host)
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not addresses:
+        raise ValueError("域名没有可用地址")
+    for _, _, _, _, address in addresses:
+        ip = ipaddress.ip_address(address[0])
+        if not _is_public_or_domain_fake_ip(ip, is_literal):
+            raise ValueError("拒绝非公网地址")
+    return addresses
+
+
+def _connect_public(address_pair, timeout, source_address=None):
+    # 只连接本轮解析并逐个检查过的数字地址。HTTP Host、TLS SNI 和证书校验仍用原域名。
+    addresses = _resolve_public_addresses(*address_pair)
+    for family, socktype, proto, _, address in addresses:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(address)
+            return sock
+        except TimeoutError:
+            sock.close()
+            raise
+        except OSError as exc:
+            sock.close()
+            last_error = exc
+    raise last_error
+
+
+class _DownloadTimeoutError(TimeoutError):
+    """整个下载链已超时，不能再尝试备用接口。"""
+
+
+@contextmanager
+def _download_timeout():
+    # clip 是独立命令。为整个请求链计时，覆盖 DNS 以及持续慢速发送的响应。
+    import signal
+
+    def expired(signum, frame):
+        raise _DownloadTimeoutError("图片下载超时")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, FETCH_TIMEOUT)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def _download_clipboard_image(url):
+    with _download_timeout():
+        return _fetch_public_image(url)
+
+
+def _fetch_public_image(url):
+    return _fetch_public(url, accept="image/*,*/*;q=0.8", limit=FETCH_MAX, image=True)
+
+
+def _fetch_public_json(url):
+    return json.loads(_fetch_public(url, accept="application/json", limit=1024 * 1024))
+
+
+def _fetch_public(url, *, accept, limit, image=False):
+    headers = {"User-Agent": "SnapShelf/1.0", "Accept": accept}
+    for hop in range(6):
+        parts = _http_parts(url)
+        try:
+            ipaddress.ip_address(parts.hostname)
+            host = parts.hostname
+        except ValueError:
+            host = parts.hostname.encode("idna").decode("ascii")
+        cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        with closing(cls(host, parts.port or cls.default_port, timeout=FETCH_TIMEOUT)) as conn:
+            conn._create_connection = _connect_public
+            target = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
+            conn.request("GET", urllib.parse.quote(target, safe="/?%&=:+,;@!$'()*~-._"), headers=headers)
+            with conn.getresponse() as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    location = response.getheader("Location")
+                    if not location or hop == 5:
+                        raise ValueError("无效或过多的重定向")
+                    url = urllib.parse.urljoin(url, location)
+                    continue
+                if response.status != 200:
+                    raise ValueError("请求失败")
+                mime = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
+                if image and (not re.fullmatch(r"image/[a-z0-9.+_-]+", mime) or mime == "image/svg+xml"):
+                    raise ValueError("不是位图")
+                length = response.getheader("Content-Length")
+                if length is not None and (not length.isdecimal() or int(length) > limit):
+                    raise ValueError("响应长度无效或过大")
+                data = _read_bounded(response, limit)
+                if not data or (length is not None and len(data) != int(length)):
+                    raise ValueError("响应为空、过大或不完整")
+                return data
+
+
+def _media_url(items, index, media_type=None, *, raw=False):
+    if not isinstance(items, list) or not 1 <= index <= min(4, len(items)):
+        return None
+    item = items[index - 1]
+    if raw:
+        url = item
+    else:
+        if not isinstance(item, dict) or (media_type and item.get("type") != media_type):
+            return None
+        url = item.get("url")
+    if not isinstance(url, str):
+        return None
+    try:
+        _http_parts(url)
+    except ValueError:
+        return None
+    return url
+
+
+def _extract_fxtwitter_photo_url(payload, index):
+    tweet = payload.get("tweet") if isinstance(payload, dict) else None
+    media = tweet.get("media") if isinstance(tweet, dict) else None
+    if not isinstance(media, dict):
+        return None
+    return (_media_url(media.get("all"), index, "photo")
+            or _media_url(media.get("photos"), index))
+
+
+def _extract_vxtwitter_photo_url(payload, index):
+    if not isinstance(payload, dict):
+        return None
+    extended = payload.get("media_extended")
+    if isinstance(extended, list):
+        url = _media_url(extended, index, "image")
+        if url:
+            return url
+        images = [item for item in extended if isinstance(item, dict) and item.get("type") == "image"]
+        url = _media_url(images, index)
+        if url:
+            return url
+    return _media_url(payload.get("mediaURLs"), index, raw=True)
+
+
+def _download_x_photo(spec):
+    user, _, tweet_id, _, index = spec.split("/")
+    sources = (("api.fxtwitter.com", _extract_fxtwitter_photo_url),
+               ("api.vxtwitter.com", _extract_vxtwitter_photo_url))
+    with _download_timeout():
+        for host, extract in sources:
+            try:
+                payload = _fetch_public_json(f"https://{host}/{user}/status/{tweet_id}")
+                url = extract(payload, int(index))
+                if url:
+                    return _fetch_public_image(url)
+            except _DownloadTimeoutError:
+                break
+            except (ValueError, OSError, http.client.HTTPException, RecursionError):
+                continue
+    raise ValueError("X 图片链接解析失败")
+
+
+def _import_clipboard_url(kind, value):
+    try:
+        if kind == "data":
+            data = base64.b64decode(value, validate=True)
+        elif kind == "x_photo":
+            data = _download_x_photo(value)
+        else:
+            data = _download_clipboard_image(value)
+        if not data or len(data) > FETCH_MAX:
+            raise ValueError("无效的图片长度")
+        path, recent_match, err = _import_bytes_with_error(data, "剪贴板", from_clipboard=True)
+        if err:
+            log("剪贴板链接图片解码失败：" + err)
+        elif path and not recent_match:
+            print(path)
+    except ValueError as exc:
+        # 仅记录内部安全短消息，不记录 URL 原文。
+        log(f"剪贴板图片链接导入失败：{exc}")
+    except (OSError, http.client.HTTPException) as exc:
+        # URL 可能带有签名或私密参数，日志不记录原文。
+        log(f"剪贴板图片链接导入失败：{type(exc).__name__}")
+    return 0
+
+
 def cmd_clip():
-    types = clip_types()
-    if not clip_should_take(types, load_settings()):
+    source = _clip_source(clip_types(), load_settings())
+    if source is None:
         return 0
-    image = next((t for t in types if t == "image/png"), None) or next(t for t in types if t.startswith("image/"))
+    kind, image = source
+    if kind != "bitmap":
+        return _import_clipboard_url(kind, image)
     # timeout 到了抛 TimeoutExpired，不会把半截 stdout 当成成功结果返回。
     # 复制刚发生时读取偶尔会超时，隔一秒再试一次。
     status = "timeout"
@@ -1904,6 +2206,7 @@ def cmd_settings_get():
         "retentionDays": days if days in [d for d, _ in RETENTION_OPTIONS] else 30,
         "retentionOptions": [{"days": d, "label": label} for d, label in RETENTION_OPTIONS],
         "collect": collect_mode(settings),
+        "collectImageUrls": collect_image_urls(settings),
         "collectOptions": [{"value": v, "label": label} for v, label in COLLECT_OPTIONS],
         "ui": "rope" if settings.get("ui") == "rope" else "drawer",
         "theme": current_theme_id(),
@@ -1930,6 +2233,11 @@ def cmd_settings_set(key, value):
             print(f"Collect 只能是 {', '.join(COLLECT_MODES)}", file=sys.stderr)
             return 1
         parsed = value
+    elif key == "CollectImageUrls":
+        if value.lower() not in ("true", "false", "1", "0"):
+            print("CollectImageUrls 只能是 true、false、1 或 0", file=sys.stderr)
+            return 1
+        parsed = value.lower() in ("true", "1")
     elif key == "ui":
         if value not in ("drawer", "rope"):
             print("ui 只能是 drawer 或 rope", file=sys.stderr)

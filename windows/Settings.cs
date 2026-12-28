@@ -66,6 +66,7 @@ internal sealed class AppSettings
     public bool CopyToClipboard { get; set; } = true;
     /// 自动收哪些图："all" | "screenshots" | "own"，见 <see cref="CollectMode"/>。Linux 版读同名字段 Collect。
     public string Collect { get; set; } = CollectMode.All;
+    public bool CollectImageUrls { get; set; } = true;
     public string LibraryPath { get; set; } = "";
     /// 绳子主题 id，见 shared/themes。Linux 版读同名字段。
     public string Theme { get; set; } = ThemeSpec.DefaultId;
@@ -97,6 +98,7 @@ internal sealed class AppSettings
                 Gallery = gallery.IsBindable ? gallery : default,
                 CopyToClipboard = dto.CopyToClipboard,
                 Collect = CollectMode.Normalize(dto.Collect),
+                CollectImageUrls = dto.CollectImageUrls ?? true,
                 LibraryPath = dto.LibraryPath ?? "",
                 Theme = ThemeSpec.IsValidId(dto.Theme) ? dto.Theme! : ThemeSpec.DefaultId,
                 RetentionDays = dto.RetentionDays ?? 30,
@@ -145,6 +147,7 @@ internal sealed class AppSettings
                 GalleryKey = Gallery.Key,
                 CopyToClipboard = CopyToClipboard,
                 Collect = Collect,
+                CollectImageUrls = CollectImageUrls,
                 LibraryPath = libraryPath,
                 Theme = Theme,
                 RetentionDays = RetentionDays,
@@ -175,6 +178,7 @@ internal sealed class AppSettings
         public uint GalleryKey { get; set; }
         public bool CopyToClipboard { get; set; } = true;
         public string? Collect { get; set; }
+        public bool? CollectImageUrls { get; set; }
         public string? LibraryPath { get; set; }
         public string? Theme { get; set; }
         public int? RetentionDays { get; set; }
