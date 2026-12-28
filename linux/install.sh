@@ -16,6 +16,7 @@ SRC=$(cd "$(dirname "$0")/.." && pwd)
 DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
 APP="$DATA_HOME/Xitu/app"
 BIN="$HOME/.local/bin"
+QS_LINK="$BIN/snapshelf-qs"
 CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}
 HYPR_DIR="$CONFIG/hypr"
 HYPR_CONF="$HYPR_DIR/hyprland.conf"
@@ -389,6 +390,7 @@ if [ "$mode" = uninstall ]; then
     rm -rf "$APP"
     [ -f "$BIN/snapshelf" ] && grep -q 'Xitu/app' "$BIN/snapshelf" && rm -f "$BIN/snapshelf"
     if [ -L "$BIN/xitu" ]; then rm -f "$BIN/xitu"; elif [ -f "$BIN/xitu" ] && grep -q 'Xitu/app' "$BIN/xitu"; then rm -f "$BIN/xitu"; fi
+    [ -L "$QS_LINK" ] && rm -f "$QS_LINK"
     rm -f "$XITU_CONF" "$SWAY_XITU" "$NIRI_DIR/xitu.kdl"
     if [ -f "$AUTOSTART" ] && grep -q 'xitu start' "$AUTOSTART"; then rm -f "$AUTOSTART"; fi
     if [ -f "$KDE_SHORTCUT" ]; then
@@ -460,8 +462,17 @@ fi
 STAGE_DIR=""
 say "程序装到了 $APP"
 
-# 生成主启动器 $BIN/snapshelf（绑定实际解析出的 qs 与 python3，原子替换），并建 $BIN/xitu 兼容软链
+# 生成主启动器 $BIN/snapshelf（绑定实际解析出的 qs 与 python3，原子替换），并建 $BIN/xitu 兼容软链。
+# 用独立软链名 snapshelf-qs 启动 Quickshell，避免进程名停留在裸 qs/quickshell
+# 与依赖 `pgrep -x 'quickshell|qs|hyprlock'` 的锁屏恢复脚本（如 Omarchy）冲突。
 mkdir -p "$BIN"
+LAUNCHER_QS="$QS_BIN"
+if [ -n "$QS_BIN" ] && [ -x "$QS_BIN" ]; then
+    if [ "$QS_BIN" != "$QS_LINK" ]; then
+        ln -sf "$QS_BIN" "$QS_LINK"
+    fi
+    LAUNCHER_QS="$QS_LINK"
+fi
 launcher_tmp=$(mktemp "$BIN/.snapshelf.XXXXXX")
 cat > "$launcher_tmp" <<EOF
 #!/bin/sh
@@ -470,7 +481,7 @@ cat > "$launcher_tmp" <<EOF
 #   snapshelf         已经在跑就展开 / 收起，没在跑就启动
 #   snapshelf capture | toggle | gallery | settings | clear | quit ...   发给正在跑的实例
 APP="$APP/linux"
-QS_BIN="\${XITU_QS:-$QS_BIN}"
+QS_BIN="\${XITU_QS:-$LAUNCHER_QS}"
 if [ -z "\$QS_BIN" ] || [ ! -x "\$QS_BIN" ]; then
     QS_BIN=\$(command -v qs 2>/dev/null || echo qs)
 fi

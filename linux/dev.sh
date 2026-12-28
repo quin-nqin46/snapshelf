@@ -19,9 +19,13 @@ if [ -z "$PY_BIN" ]; then
 fi
 
 mkdir -p "$DATA_DIR"
+DEV_QS="$DATA_DIR/snapshelf-qs"
+if [ "$QS_BIN" != "$DEV_QS" ]; then
+    ln -sf "$QS_BIN" "$DEV_QS"
+fi
 export XITU_DATA_DIR="$DATA_DIR"
 export XITU_PYTHON="$PY_BIN"
 export QS_APP_ID=io.github.quin_nqin46.Xitu.dev
 
 echo "[xitu-dev] repo=$REPO/linux data=$XITU_DATA_DIR python=$XITU_PYTHON"
-exec "$QS_BIN" -p "$REPO/linux" "$@"
+exec "$DEV_QS" -p "$REPO/linux" "$@"

@@ -130,11 +130,12 @@ def test_install_sh_upgrade_preserve_rollback_and_uninstall(tmp_path):
     hypr_conf = hypr_dir / "hyprland.conf"
     hypr_conf.write_text("# user\nsource = ~/.config/hypr/my-xitu.conf\n", encoding="utf-8")
 
-    # 假 qs 替身（默认支持 ipc themes/appInfo/quit）
+    # 假 qs 替身（默认支持 ipc themes/appInfo/quit，并可记录 argv0 验证进程名隔离）
     fake_qs = stubs / "qs"
     _make_exec(
         fake_qs,
         "#!/bin/sh\n"
+        "if [ -n \"${XITU_FAKE_ARGV0_LOG:-}\" ]; then printf '%s\\n' \"$0\" >> \"$XITU_FAKE_ARGV0_LOG\"; fi\n"
         "if [ \"$1\" = ipc ]; then\n"
         "  if [ \"${XITU_FAKE_FAIL:-0}\" = 1 ]; then exit 1; fi\n"
         "  exit 0\n"
@@ -159,6 +160,20 @@ def test_install_sh_upgrade_preserve_rollback_and_uninstall(tmp_path):
     assert (app / "shared" / "themes" / "polaroid-blue.json").is_file()
     assert (home / ".local" / "bin" / "snapshelf").is_file()
     assert (home / ".local" / "bin" / "xitu").is_symlink()
+    qs_link = home / ".local" / "bin" / "snapshelf-qs"
+    assert qs_link.is_symlink()
+    assert os.readlink(qs_link) == str(fake_qs)
+    launcher_text = (home / ".local" / "bin" / "snapshelf").read_text(encoding="utf-8")
+    assert str(qs_link) in launcher_text
+
+    # 未覆写 XITU_QS 时，启动器通过 snapshelf-qs 软链拉起进程（避免裸 qs 撞上锁屏恢复检测）
+    argv0_log = tmp_path / "argv0.log"
+    run_env = env.copy()
+    run_env.pop("XITU_QS", None)
+    run_env["XITU_FAKE_ARGV0_LOG"] = str(argv0_log)
+    r_launch = subprocess.run([str(home / ".local" / "bin" / "snapshelf"), "start"], env=run_env, capture_output=True, text=True)
+    assert r_launch.returncode == 0, r_launch.stdout + r_launch.stderr
+    assert Path(argv0_log.read_text(encoding="utf-8").strip()).name == "snapshelf-qs"
 
     # 2. 升级默认保留用户自定义快捷键
     xitu_conf = hypr_dir / "xitu.conf"
@@ -190,6 +205,7 @@ def test_install_sh_upgrade_preserve_rollback_and_uninstall(tmp_path):
     r5 = subprocess.run(["sh", str(REPO / "linux" / "install.sh"), "--uninstall"], env=env, capture_output=True, text=True)
     assert r5.returncode == 0, r5.stdout + r5.stderr
     assert not app.exists()
+    assert not qs_link.exists() and not qs_link.is_symlink()
     remaining = hypr_conf.read_text(encoding="utf-8")
     assert "my-xitu.conf" in remaining
     assert str(xitu_conf) not in remaining
