@@ -32,6 +32,7 @@ internal enum ClipboardVerdict
     Screenshot,
     /// HTML 里只有一张图：浏览器「复制图片」。收。
     CopiedImage,
+    CopiedImageUrl,
     /// 是复制的图片，但 Collect 不是 all。
     CopiedImageOff,
     /// Collect 为 own：剪贴板一概不看。
@@ -48,25 +49,41 @@ internal enum ClipboardVerdict
 internal static class ClipboardRule
 {
     public static ClipboardVerdict Decide(ClipboardFormats f, string collect, Func<string> readHtml)
+        => Decide(f, collect, false, readHtml, () => "");
+
+    public static ClipboardVerdict Decide(ClipboardFormats f, string collect, bool collectImageUrls,
+        Func<string> readHtml, Func<string> readText)
+        => Decide(f, collect, collectImageUrls, readHtml, readText, out _);
+
+    // 直接交出解析结果，避免在剪贴板回调里重复扫描和复制大型 data URL。
+    public static ClipboardVerdict Decide(ClipboardFormats f, string collect, bool collectImageUrls,
+        Func<string> readHtml, Func<string> readText, out ParsedImageUrl imageUrl)
     {
-        if (!f.Bitmap) return ClipboardVerdict.NoBitmap;
+        imageUrl = default;
         if (collect == CollectMode.Own) return ClipboardVerdict.OwnOnly;
         if (f.FileDrop) return ClipboardVerdict.FileCopy;
         if (f.Rtf) return ClipboardVerdict.RichText;
+        if (!f.Bitmap)
+        {
+            if (!f.Text || collect != CollectMode.All || !collectImageUrls) return ClipboardVerdict.NoBitmap;
+            return ImageUrlRule.TryParse(readText(), out imageUrl)
+                ? ClipboardVerdict.CopiedImageUrl : ClipboardVerdict.NoBitmap;
+        }
         if (!f.Html && !f.Text) return ClipboardVerdict.Screenshot;
         if (!f.Html || !HtmlIsLoneImage(readHtml())) return ClipboardVerdict.TextOrTable;
         return collect == CollectMode.All ? ClipboardVerdict.CopiedImage : ClipboardVerdict.CopiedImageOff;
     }
 
-    public static bool Takes(ClipboardVerdict v) => v is ClipboardVerdict.Screenshot or ClipboardVerdict.CopiedImage;
+    public static bool Takes(ClipboardVerdict v) => v is ClipboardVerdict.Screenshot or ClipboardVerdict.CopiedImage or ClipboardVerdict.CopiedImageUrl;
 
     public static string Describe(ClipboardVerdict v) => v switch
     {
+        ClipboardVerdict.CopiedImageUrl => "复制的图片链接，尝试收入",
         ClipboardVerdict.CopiedImage => "复制的图片，挂上",
         ClipboardVerdict.CopiedImageOff => "复制的图片，设置为只要截图，忽略",
         ClipboardVerdict.OwnOnly => "设置为只要系图自己截的图，忽略",
-        ClipboardVerdict.FileCopy => "同时有文件列表和位图，按文件复制忽略",
-        ClipboardVerdict.RichText => "位图附带 RTF，按复制内容忽略",
+        ClipboardVerdict.FileCopy => "有文件列表，按文件复制忽略",
+        ClipboardVerdict.RichText => "带有 RTF，按复制内容忽略",
         ClipboardVerdict.TextOrTable => "位图附带文字/表格，按复制内容忽略",
         ClipboardVerdict.Screenshot => "截图",
         _ => "没有位图",
