@@ -140,11 +140,17 @@ def test_size_and_invalid_data(helper, monkeypatch, clipboard, library, server, 
     assert not list(library.rglob("*.png"))
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "169.254.169.254", "10.0.0.1", "::1",
-                                  "::ffff:127.0.0.1", "224.0.0.1", "0.0.0.0", "ff02::1"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "169.254.169.254", "10.0.0.1", "198.18.2.170",
+                                  "::1", "::ffff:127.0.0.1", "224.0.0.1", "0.0.0.0", "ff02::1"])
 def test_private_address(helper, host):
     with pytest.raises(ValueError, match="非公网"):
         helper._resolve_public_addresses(host, 80)
+
+
+def test_domain_fake_ip_allowed(helper, monkeypatch):
+    answers = socket.getaddrinfo("198.18.2.170", 443, type=socket.SOCK_STREAM)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: answers)
+    assert helper._resolve_public_addresses("pbs.twimg.com", 443) == answers
 
 
 def test_mixed_dns(helper, monkeypatch):

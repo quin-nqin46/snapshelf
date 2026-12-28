@@ -31,6 +31,17 @@ internal static class RemoteImageFetcher
             && !(b[0] == 0x3f && b[1] == 0xff && b[2] < 0x10);
     }
 
+    internal static bool IsFakeIpAddress(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        if (address.AddressFamily != AddressFamily.InterNetwork) return false;
+        var b = address.GetAddressBytes();
+        return b[0] == 198 && b[1] is 18 or 19;
+    }
+
+    internal static bool IsAllowedResolvedAddress(IPAddress address, bool isIpLiteral)
+        => IsPublicIpAddress(address) || (!isIpLiteral && IsFakeIpAddress(address));
+
     // 每跳独立建连，保留原域名供 Host 和 TLS 校验，套接字仅使用本次验证过的地址。
     private static SocketsHttpHandler PinnedHandler(IPAddress[] addresses) => new()
     {
@@ -70,9 +81,10 @@ internal static class RemoteImageFetcher
             token.ThrowIfCancellationRequested();
             if (!ImageUrlRule.IsHttp(uri)) throw new InvalidDataException("不允许的图片链接");
             var host = uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6 ? uri.DnsSafeHost : uri.IdnHost;
-            IPAddress[] addresses = IPAddress.TryParse(host, out var literal)
-                ? [literal] : await resolve(host, token).ConfigureAwait(false);
-            if (addresses.Length == 0 || !addresses.All(IsPublicIpAddress))
+            var isIpLiteral = IPAddress.TryParse(host, out var literal);
+            IPAddress[] addresses = isIpLiteral
+                ? [literal!] : await resolve(host, token).ConfigureAwait(false);
+            if (addresses.Length == 0 || !addresses.All(ip => IsAllowedResolvedAddress(ip, isIpLiteral)))
                 throw new InvalidDataException("图片地址不是公网单播地址");
 
             using var client = new HttpClient(handler ?? PinnedHandler(addresses), disposeHandler: handler == null);

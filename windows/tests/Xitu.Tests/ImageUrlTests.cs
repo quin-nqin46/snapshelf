@@ -187,6 +187,20 @@ public class ImageUrlTests
     }
 
     [Fact]
+    public async Task AllowsDomainResolvedFakeIpButRejectsLiteralFakeIp()
+    {
+        using var handler = new Handler(_ => Image());
+        var bytes = await RemoteImageFetcher.FetchAsync(Url, default, handler,
+            (_, _) => Task.FromResult(new[] { IPAddress.Parse("198.18.2.170") }));
+        Assert.Equal(new byte[] { 1, 2, 3 }, bytes);
+        Assert.Equal(1, handler.Calls);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            RemoteImageFetcher.FetchAsync("https://198.18.2.170/a.png", default, handler, PublicDns));
+        Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
     public async Task CancellationPreventsNetworkAccess()
     {
         using var handler = new Handler(_ => Image());

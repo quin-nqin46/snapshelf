@@ -1035,16 +1035,36 @@ def _read_clipboard_text(text_type, max_bytes=None, timeout=5):
     return ""
 
 
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_ip_literal(host):
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_public_or_domain_fake_ip(ip, is_ip_literal):
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if (ip.is_global and not ip.is_private and not ip.is_loopback and not ip.is_link_local
+            and not ip.is_multicast and not ip.is_reserved and not ip.is_unspecified):
+        return True
+    # 透明代理（Clash/Mihomo/sing-box 等）常把公网域名解析到 RFC 2544 FakeIP 段，
+    # 仅放行域名解析结果，仍拒绝直接访问裸 IP。
+    return not is_ip_literal and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET
+
+
 def _resolve_public_addresses(host, port):
+    is_literal = _is_ip_literal(host)
     addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     if not addresses:
         raise ValueError("域名没有可用地址")
     for _, _, _, _, address in addresses:
         ip = ipaddress.ip_address(address[0])
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
-        if (not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+        if not _is_public_or_domain_fake_ip(ip, is_literal):
             raise ValueError("拒绝非公网地址")
     return addresses
 
@@ -1128,7 +1148,10 @@ def _import_clipboard_url(kind, value):
             log("剪贴板链接图片解码失败：" + err)
         elif path and not recent_match:
             print(path)
-    except (OSError, ValueError, http.client.HTTPException) as exc:
+    except ValueError as exc:
+        # 仅记录内部安全短消息，不记录 URL 原文。
+        log(f"剪贴板图片链接导入失败：{exc}")
+    except (OSError, http.client.HTTPException) as exc:
         # URL 可能带有签名或私密参数，日志不记录原文。
         log(f"剪贴板图片链接导入失败：{type(exc).__name__}")
     return 0
