@@ -3,7 +3,6 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Effects
 import Quickshell
-import Quickshell.Io
 import Quickshell.Wayland
 import "fonts.js" as F
 import "ui-format.js" as Format
@@ -75,6 +74,7 @@ PanelWindow {
     property string filterKey: "all"
     property int scanRev: 0
     property bool loaded: false
+    property bool scanRunning: false
     property bool scanAgain: false
     property real savedY: 0
     property string retention: "30 天"
@@ -205,11 +205,26 @@ PanelWindow {
 
     function reload() {
         savedY = listView.contentY;
-        if (scanProc.running) {
+        if (scanRunning) {
             scanAgain = true;
             return;
         }
-        scanProc.running = true;
+        scanRunning = true;
+        win.shell.rpc("scan", {}, doc => {
+            scanRunning = false;
+            win.applyScanDoc(doc);
+            if (win.scanAgain) {
+                win.scanAgain = false;
+                win.reload();
+            }
+        }, err => {
+            scanRunning = false;
+            if (err) win.shell.log(err);
+            if (win.scanAgain) {
+                win.scanAgain = false;
+                win.reload();
+            }
+        });
     }
 
     function fileUrl(path) {
@@ -296,10 +311,8 @@ PanelWindow {
         Qt.callLater(function() { listView.contentY = y; });
     }
 
-    function applyScan(text) {
-        var doc;
-        try { doc = JSON.parse(text); }
-        catch (e) {
+    function applyScanDoc(doc) {
+        if (!doc || typeof doc !== "object") {
             shell.log("图库列表解析失败");
             return;
         }
@@ -492,23 +505,6 @@ PanelWindow {
     Connections {
         target: win.shell
         function onLibraryTickChanged() { if (win.visible) win.reload(); }
-    }
-
-    Process {
-        id: scanProc
-        command: [win.shell.pythonBin, win.shell.helper, "scan"]
-        stdout: StdioCollector {
-            onStreamFinished: win.applyScan(text)
-        }
-        stderr: StdioCollector {
-            onStreamFinished: if (text.trim() !== "") win.shell.log(text.trim())
-        }
-        onExited: {
-            if (win.scanAgain) {
-                win.scanAgain = false;
-                scanProc.running = true;
-            }
-        }
     }
 
     Item {

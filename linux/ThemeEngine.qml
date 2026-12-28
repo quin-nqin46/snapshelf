@@ -10,6 +10,7 @@ import Quickshell.Io
 Item {
     id: engine
 
+    required property var shell
     required property string helper
     property string pythonBin: Quickshell.env("XITU_PYTHON") || "python3"
     required property string home
@@ -245,8 +246,6 @@ Item {
         { id: "omarchy", name: "跟随 Omarchy" }
     ]
     readonly property string themeLines: themeOptions.map(option => option.id + " " + option.name).join("\n")
-    property var queue: []
-    property bool busy: false
 
     readonly property string stateDir: {
         var e = Quickshell.env("XDG_STATE_HOME");
@@ -472,13 +471,7 @@ Item {
             caelestiaPalette = next;
     }
 
-    function applyJson(text) {
-        var data;
-        try { data = JSON.parse(text); }
-        catch (e) {
-            log("主题 JSON 解析失败，保持现状");
-            return;
-        }
+    function applyThemeSpec(data) {
         if (!data || !data.rope) {
             log("主题内容不完整，保持现状");
             return;
@@ -491,51 +484,12 @@ Item {
         log("主题 " + themeId + " " + themeName);
     }
 
-    function take(kind, text) {
-        var body = String(text || "").trim();
-        if (kind === "theme-list") {
-            if (body === "") return;
-            try {
-                var options = JSON.parse(body);
-                if (Array.isArray(options)) themeOptions = options;
-            } catch (error) {
-                log("主题列表解析失败，保留当前列表");
-            }
-            return;
-        }
-        if (body !== "")
-            applyJson(body);
-    }
-
-    function enqueue(args) {
-        var q = queue.slice();
-        q.push(args);
-        queue = q;
-        pump();
-    }
-
-    function pump() {
-        if (busy || queue.length === 0)
-            return;
-        busy = true;
-        var args = queue[0];
-        queue = queue.slice(1);
-        themeJob.createObject(engine, { kind: args[0], args: args });
-    }
-
-    function jobDone() {
-        busy = false;
-        pump();
-    }
-
     function setTheme(id) {
-        enqueue(["theme-set", id]);
-        enqueue(["theme-list", "--json", "--previews"]);
+        shell.rpc("theme-set", { id: id }, applyThemeSpec, err => { if (err) log(err); });
     }
 
     function nextTheme() {
-        enqueue(["theme-next"]);
-        enqueue(["theme-list", "--json", "--previews"]);
+        shell.rpc("theme-next", {}, applyThemeSpec, err => { if (err) log(err); });
     }
 
     function themes() { return themeLines; }
@@ -585,14 +539,15 @@ Item {
 
     Component.onCompleted: {
         updateAccent();
-        enqueue(["theme-current"]);
-        enqueue(["theme-list", "--json", "--previews"]);
+        shell.rpc("theme-init", {}, res => {
+            if (res && res.current) applyThemeSpec(res.current);
+            if (res && Array.isArray(res.options)) themeOptions = res.options;
+        }, err => { if (err) log(err); });
     }
 
     Process {
         running: engine.themeId === "omarchy"
-        command: [engine.pythonBin, engine.helper, "run",
-                  engine.pythonBin, engine.helper, "watch-omarchy"]
+        command: [engine.pythonBin, engine.helper, "watch-omarchy"]
         stdout: SplitParser {
             onRead: line => {
                 try {
@@ -679,27 +634,6 @@ Item {
             if (engine.followKde) {
                 kdeWatch.running = true;
                 kdeGlobals.reload();
-            }
-        }
-    }
-
-    Component {
-        id: themeJob
-        Process {
-            id: proc
-            property string kind
-            property var args: []
-            running: true
-            command: [engine.pythonBin, engine.helper].concat(args)
-            stdout: StdioCollector {
-                onStreamFinished: engine.take(proc.kind, text)
-            }
-            stderr: StdioCollector {
-                onStreamFinished: if (String(text).trim() !== "") engine.log(String(text).trim())
-            }
-            onExited: {
-                engine.jobDone();
-                destroy();
             }
         }
     }

@@ -195,13 +195,6 @@ PanelWindow {
         }
     }
 
-    function formatsOf(drop) {
-        if (!drop || !drop.formats) return "";
-        var out = [];
-        for (var i = 0; i < drop.formats.length; i++) out.push(String(drop.formats[i]));
-        return out.join(", ");
-    }
-
     function takeDrop(drop) {
         if (drop && drop.acceptProposedAction) drop.acceptProposedAction();
         if (drawerPanel.ownDragging) {
@@ -209,9 +202,8 @@ PanelWindow {
             return;
         }
         var urls = L.dropUrls(drop, shell.log);
-        var b64 = L.dropImageB64(drop, shell.log);
-        if (shell.ingestDrop(urls, b64)) holdOpen();
-        else shell.log("拖进来的内容里没有可用的图片，格式：" + formatsOf(drop));
+        if (shell.ingestDrop(urls, function() { return L.dropImageB64(drop, shell.log); })) holdOpen();
+        else shell.log("拖进来的内容里没有可用的图片，格式：" + L.dropFormats(drop));
         noteDrag(false);
     }
 

@@ -68,141 +68,116 @@ internal static class GalleryViewportPlanner
         double cardSlotWidth = DefaultCardSlotWidth,
         double cardSlotHeight = DefaultCardSlotHeight,
         double headerHeight = DefaultHeaderHeight,
-        double? overscanPx = null)
-    {
-        if (groups.Count == 0) return GalleryViewportPlan.Empty;
+        double? overscanPx = null) =>
+        new Layout(groups, availableWidth, cardSlotWidth, cardSlotHeight, headerHeight).Plan(scrollOffset, viewportHeight, overscanPx);
 
-        var columns = ComputeColumns(availableWidth, cardSlotWidth);
-        var safeOffset = double.IsNaN(scrollOffset) || scrollOffset < 0 ? 0 : scrollOffset;
-        var safeViewport = double.IsNaN(viewportHeight) || viewportHeight < 0 ? 0 : viewportHeight;
-        var overscan = overscanPx ?? (DefaultOverscanRows * cardSlotHeight);
-        if (overscan < 0) overscan = 0;
-
-        var minY = Math.Max(0, safeOffset - overscan);
-        var maxY = safeOffset + safeViewport + overscan;
-
-        var visibleGroups = new List<GalleryGroupLayout>();
-        var visibleSlots = new List<GalleryCardSlot>();
-
-        double y = 0;
-        for (var g = 0; g < groups.Count; g++)
-        {
-            var group = groups[g];
-            if (group.ItemCount <= 0) continue;
-
-            var rowCount = (group.ItemCount + columns - 1) / columns;
-            var groupTop = y;
-            var itemsTop = groupTop + headerHeight;
-            var groupHeight = headerHeight + rowCount * cardSlotHeight;
-            var groupBottom = groupTop + groupHeight;
-
-            if (groupBottom >= minY && groupTop <= maxY)
-            {
-                var layout = new GalleryGroupLayout(
-                    group.Day,
-                    group.StartIndex,
-                    group.ItemCount,
-                    groupTop,
-                    itemsTop,
-                    groupHeight,
-                    rowCount);
-                visibleGroups.Add(layout);
-
-                var firstRow = (int)Math.Floor((minY - itemsTop) / cardSlotHeight);
-                if (firstRow < 0) firstRow = 0;
-                var lastRow = (int)Math.Floor((maxY - itemsTop) / cardSlotHeight);
-                if (lastRow >= rowCount) lastRow = rowCount - 1;
-
-                for (var row = firstRow; row <= lastRow; row++)
-                {
-                    var rowTop = itemsTop + row * cardSlotHeight;
-                    var startInGroup = row * columns;
-                    var endInGroup = Math.Min(group.ItemCount, startInGroup + columns);
-                    for (var i = startInGroup; i < endInGroup; i++)
-                    {
-                        var col = i - startInGroup;
-                        visibleSlots.Add(new GalleryCardSlot(
-                            group.StartIndex + i,
-                            group.Day,
-                            col * cardSlotWidth,
-                            rowTop));
-                    }
-                }
-            }
-
-            y = groupBottom;
-        }
-
-        return new GalleryViewportPlan(columns, y, visibleGroups, visibleSlots);
-    }
-
-    /// 查找当前滚动位置顶部对应的第一个条目索引，用于窗口缩放列数变化时保持滚动锚点。
     public static int FindFirstVisibleItemIndex(
         IReadOnlyList<GalleryGroupSpec> groups,
         double availableWidth,
         double scrollOffset,
         double cardSlotWidth = DefaultCardSlotWidth,
         double cardSlotHeight = DefaultCardSlotHeight,
-        double headerHeight = DefaultHeaderHeight)
-    {
-        if (groups.Count == 0) return -1;
-        var columns = ComputeColumns(availableWidth, cardSlotWidth);
-        var targetY = Math.Max(0, double.IsNaN(scrollOffset) ? 0 : scrollOffset);
+        double headerHeight = DefaultHeaderHeight) =>
+        new Layout(groups, availableWidth, cardSlotWidth, cardSlotHeight, headerHeight).FindFirstVisibleItemIndex(scrollOffset);
 
-        double y = 0;
-        for (var g = 0; g < groups.Count; g++)
-        {
-            var group = groups[g];
-            if (group.ItemCount <= 0) continue;
-
-            var rowCount = (group.ItemCount + columns - 1) / columns;
-            var itemsTop = y + headerHeight;
-            var groupBottom = itemsTop + rowCount * cardSlotHeight;
-
-            if (groupBottom > targetY)
-            {
-                if (targetY <= itemsTop) return group.StartIndex;
-                var row = Math.Clamp((int)Math.Floor((targetY - itemsTop) / cardSlotHeight), 0, rowCount - 1);
-                return Math.Min(group.StartIndex + group.ItemCount - 1, group.StartIndex + row * columns);
-            }
-
-            y = groupBottom;
-        }
-
-        var last = groups[^1];
-        return last.ItemCount > 0 ? last.StartIndex + last.ItemCount - 1 : -1;
-    }
-
-    /// 计算指定条目索引在给定列宽下的顶部 Y 坐标。
     public static double GetItemTop(
         IReadOnlyList<GalleryGroupSpec> groups,
         int itemIndex,
         double availableWidth,
         double cardSlotWidth = DefaultCardSlotWidth,
         double cardSlotHeight = DefaultCardSlotHeight,
-        double headerHeight = DefaultHeaderHeight)
+        double headerHeight = DefaultHeaderHeight) =>
+        new Layout(groups, availableWidth, cardSlotWidth, cardSlotHeight, headerHeight).GetItemTop(itemIndex);
+
+    // 分组按目录索引升序且不重叠。滚动时只访问与视口相交的分组。
+    internal sealed class Layout
     {
-        if (groups.Count == 0 || itemIndex < 0) return 0;
-        var columns = ComputeColumns(availableWidth, cardSlotWidth);
+        private readonly List<GalleryGroupLayout> _groups;
+        private readonly double _width;
+        private readonly int _lastIndex;
+        private readonly double _totalHeight;
+        public int Columns { get; }
+        public double CardHeight { get; }
 
-        double y = 0;
-        for (var g = 0; g < groups.Count; g++)
+        public Layout(IReadOnlyList<GalleryGroupSpec> groups, double availableWidth,
+            double cardSlotWidth = DefaultCardSlotWidth, double cardSlotHeight = DefaultCardSlotHeight,
+            double headerHeight = DefaultHeaderHeight)
         {
-            var group = groups[g];
-            if (group.ItemCount <= 0) continue;
-
-            var itemsTop = y + headerHeight;
-            if (itemIndex >= group.StartIndex && itemIndex < group.StartIndex + group.ItemCount)
+            Columns = ComputeColumns(availableWidth, cardSlotWidth);
+            CardHeight = cardSlotHeight;
+            _width = cardSlotWidth;
+            _groups = new(groups.Count);
+            _lastIndex = groups.Count == 0 || groups[^1].ItemCount <= 0
+                ? -1 : groups[^1].StartIndex + groups[^1].ItemCount - 1;
+            foreach (var group in groups)
             {
-                var offsetInGroup = itemIndex - group.StartIndex;
-                var row = offsetInGroup / columns;
-                return itemsTop + row * cardSlotHeight;
+                if (group.ItemCount <= 0) continue;
+                var rows = 1 + (group.ItemCount - 1) / Columns;
+                var height = headerHeight + rows * CardHeight;
+                _groups.Add(new(group.Day, group.StartIndex, group.ItemCount,
+                    _totalHeight, _totalHeight + headerHeight, height, rows));
+                _totalHeight += height;
             }
-
-            var rowCount = (group.ItemCount + columns - 1) / columns;
-            y = itemsTop + rowCount * cardSlotHeight;
         }
 
-        return y;
+        private int FirstMatch(Func<GalleryGroupLayout, bool> matches)
+        {
+            int lo = 0, hi = _groups.Count;
+            while (lo < hi)
+            {
+                var mid = lo + (hi - lo) / 2;
+                if (matches(_groups[mid])) hi = mid;
+                else lo = mid + 1;
+            }
+            return lo;
+        }
+
+        private static double NonNegative(double value) => double.IsNaN(value) ? 0 : Math.Max(0, value);
+
+        public GalleryViewportPlan Plan(double scrollOffset, double viewportHeight, double? overscanPx = null)
+        {
+            if (_groups.Count == 0) return GalleryViewportPlan.Empty;
+            var offset = NonNegative(scrollOffset);
+            var overscan = NonNegative(overscanPx ?? DefaultOverscanRows * CardHeight);
+            var min = Math.Max(0, offset - overscan);
+            var max = offset + NonNegative(viewportHeight) + overscan;
+            var visible = new List<GalleryGroupLayout>();
+            var slots = new List<GalleryCardSlot>();
+            var first = FirstMatch(g => g.Top + g.Height >= min);
+            for (var i = first; i < _groups.Count && _groups[i].Top <= max; i++)
+            {
+                var g = _groups[i];
+                visible.Add(g);
+                var firstRow = Math.Max(0, (int)Math.Floor((min - g.ItemsTop) / CardHeight));
+                var lastRow = (int)Math.Min(g.RowCount - 1, Math.Floor((max - g.ItemsTop) / CardHeight));
+                for (var row = firstRow; row <= lastRow; row++)
+                {
+                    var start = row * Columns;
+                    var count = Math.Min(Columns, g.ItemCount - start);
+                    for (var col = 0; col < count; col++)
+                        slots.Add(new(g.StartIndex + start + col, g.Day, col * _width, g.ItemsTop + row * CardHeight));
+                }
+            }
+            return new(Columns, _totalHeight, visible, slots);
+        }
+
+        public int FindFirstVisibleItemIndex(double scrollOffset)
+        {
+            var y = NonNegative(scrollOffset);
+            var index = FirstMatch(g => g.Top + g.Height > y);
+            if (index == _groups.Count) return _lastIndex;
+            var group = _groups[index];
+            var row = Math.Clamp((int)Math.Floor((y - group.ItemsTop) / CardHeight), 0, group.RowCount - 1);
+            return group.StartIndex + row * Columns;
+        }
+
+        public double GetItemTop(int itemIndex)
+        {
+            if (itemIndex < 0) return 0;
+            var index = FirstMatch(g => g.StartIndex + g.ItemCount > itemIndex);
+            if (index == _groups.Count || itemIndex < _groups[index].StartIndex) return _totalHeight;
+            var group = _groups[index];
+            return group.ItemsTop + (itemIndex - group.StartIndex) / Columns * CardHeight;
+        }
     }
 }

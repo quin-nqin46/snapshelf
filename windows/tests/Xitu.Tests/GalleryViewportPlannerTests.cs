@@ -118,4 +118,42 @@ public sealed class GalleryViewportPlannerTests
         Assert.Equal(6, plan.Columns);
         Assert.Contains(plan.VisibleSlots, s => s.ItemIndex == 48);
     }
+
+    [Fact]
+    public void CachedLayoutKeepsGroupBoundariesAndSkipsEmptyGroups()
+    {
+        var day = new DateTime(2026, 6, 15);
+        var groups = new List<GalleryGroupSpec>
+        {
+            new(day, 0, 3), new(day.AddDays(-1), 3, 0), new(day.AddDays(-2), 3, 2),
+        };
+        var layout = new GalleryViewportPlanner.Layout(groups, 200, 100, 50, 10);
+        groups.Clear();
+
+        Assert.Equal(2, layout.FindFirstVisibleItemIndex(109));
+        Assert.Equal(3, layout.FindFirstVisibleItemIndex(110));
+        Assert.Equal(4, layout.FindFirstVisibleItemIndex(170));
+        Assert.Equal(120, layout.GetItemTop(4));
+        Assert.Equal(170, layout.GetItemTop(5));
+        var header = layout.Plan(110, 9, 0);
+        Assert.Equal(2, header.VisibleGroups.Count);
+        Assert.Empty(header.VisibleSlots);
+        Assert.Equal(new[] { 3, 4 }, layout.Plan(120, 1, 0).VisibleSlots.Select(slot => slot.ItemIndex).ToArray());
+    }
+
+    [Fact]
+    public void CachedLayoutMatchesFullPlanAtEveryRow()
+    {
+        var groups = Enumerable.Range(0, 256)
+            .Select(i => new GalleryGroupSpec(DateTime.UnixEpoch.AddDays(i), i * 7, 7)).ToArray();
+        var layout = new GalleryViewportPlanner.Layout(groups, 800);
+        var all = layout.Plan(0, 200000, 0);
+        Assert.Equal(256 * 7, all.VisibleSlots.Count);
+        foreach (var row in all.VisibleSlots.GroupBy(slot => slot.Top))
+        {
+            Assert.Equal(row.First().ItemIndex, layout.FindFirstVisibleItemIndex(row.Key));
+            Assert.Equal(row.Key, layout.GetItemTop(row.Last().ItemIndex));
+            Assert.Equal(row.ToArray(), layout.Plan(row.Key, 1, 0).VisibleSlots.ToArray());
+        }
+    }
 }

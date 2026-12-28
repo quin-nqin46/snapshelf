@@ -88,17 +88,19 @@ internal sealed class Line
         }
 
         var restored = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var oldestAttempt = paths.Count;
         _items.AddRange(LineCapacity.Restore<Pegged>(paths, MaxItems, (path, index) =>
         {
+            oldestAttempt = index;
             try
             {
                 var full = Path.GetFullPath(path);
                 var lib = AppSettings.Current.LoadCorrupted ? full : Library.Ensure(full);
                 if (restored.Contains(lib)) return null;
-                if (TryLoadThumb(lib, out var thumb, out var w, out var h) && thumb != null)
+                if (Library.TryDecodeThumbnail(lib, 480) is { } thumb)
                 {
                     restored.Add(lib);
-                    return new Pegged(lib, thumb, w, h);
+                    return new Pegged(lib, thumb, thumb.PixelWidth, thumb.PixelHeight);
                 }
             }
             catch (Exception ex)
@@ -108,6 +110,9 @@ internal sealed class Line
             _unavailable.Add((path, index));
             return null;
         }));
+        // 满额后不再解码旧图，仍保留离线文件，避免下次保存时丢失路径。
+        for (var i = oldestAttempt - 1; i >= 0; i--)
+            if (!File.Exists(paths[i])) _unavailable.Add((paths[i], i));
         _unavailable.Reverse();
         Changed?.Invoke(this, EventArgs.Empty);
         Log.Info($"从 state.json 恢复 {_items.Count} 张");
@@ -135,7 +140,12 @@ internal sealed class Line
     public bool Hang(string path, bool quiet = false) => TryHang(path, quiet, flying: false) != null;
 
     /// flying 为真时卡片先隐藏，等 <see cref="Land"/>。
-    public Guid? TryHang(string path, bool quiet = false, bool flying = false)
+    public Guid? TryHang(string path, bool quiet = false, bool flying = false) =>
+        TryHang(path, quiet, flying, null);
+
+    public bool Hang(string path, BitmapSource thumbnail) => TryHang(path, false, false, thumbnail) != null;
+
+    private Guid? TryHang(string path, bool quiet, bool flying, BitmapSource? thumbnail)
     {
         string full;
         try { full = Path.GetFullPath(path); }
@@ -151,10 +161,9 @@ internal sealed class Line
             return null;
         }
 
-        if (!TryLoadThumb(full, out var thumb, out var w, out var h) || thumb == null)
-            return null;
-
-        var item = new Pegged(full, thumb, w, h, flying);
+        thumbnail ??= Library.TryDecodeThumbnail(full, 480);
+        if (thumbnail == null) return null;
+        var item = new Pegged(full, thumbnail, thumbnail.PixelWidth, thumbnail.PixelHeight, flying);
         _unavailable.RemoveAll(p => string.Equals(p.Path, full, StringComparison.OrdinalIgnoreCase));
         _items.Add(item);
         while (_items.Count > MaxItems)
@@ -305,37 +314,8 @@ internal sealed class Line
     {
         var item = _items.FirstOrDefault(i => string.Equals(i.Path, path, StringComparison.OrdinalIgnoreCase));
         if (item == null) return;
-        if (!TryLoadThumb(item.Path, out var thumb, out var w, out var h) || thumb == null) return;
-        item.ReplaceThumb(thumb, w, h);
+        if (Library.TryDecodeThumbnail(item.Path, 480) is not { } thumb) return;
+        item.ReplaceThumb(thumb, thumb.PixelWidth, thumb.PixelHeight);
         Changed?.Invoke(this, EventArgs.Empty);
-    }
-
-    private static bool TryLoadThumb(string path, out ImageSource? thumb, out double width, out double height)
-    {
-        thumb = null;
-        width = 0;
-        height = 0;
-        try
-        {
-            var bytes = File.ReadAllBytes(path);
-            using var stream = new MemoryStream(bytes);
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
-            bmp.StreamSource = stream;
-            bmp.DecodePixelWidth = 480;
-            bmp.EndInit();
-            bmp.Freeze();
-            thumb = bmp;
-            width = bmp.PixelWidth;
-            height = bmp.PixelHeight;
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Log.Error("读图失败 " + path + ": " + ex.Message);
-            return false;
-        }
     }
 }

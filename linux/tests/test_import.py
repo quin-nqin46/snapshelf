@@ -323,7 +323,7 @@ def test_fetch_downloads_into_library(helper, library, image_server, sample_png,
     assert os.path.basename(out).startswith("拖入_")
     with open(out, "rb") as f:
         assert f.read() == sample_png
-    assert list((helper.DATA / "fetch-tmp").iterdir()) == []
+    assert not (helper.DATA / "fetch-tmp").exists()
 
 
 def test_fetch_rejects_non_image(helper, library, image_server, capsys):
@@ -591,7 +591,7 @@ def test_fetch_rejects_oversized_pixel_dimensions(helper, library, monkeypatch, 
         assert "解不开" in err
         assert "像素数超过上限" in err
         assert list(library.rglob("*.png")) == []
-        assert list((helper.DATA / "fetch-tmp").iterdir()) == []
+        assert not (helper.DATA / "fetch-tmp").exists()
     finally:
         server.shutdown()
 

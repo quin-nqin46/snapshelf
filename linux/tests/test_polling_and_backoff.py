@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -176,39 +177,90 @@ def test_theme_engine_removes_5s_blocking_reloads():
     assert "engine.reloadAccent()" not in other and "schemeFile.reload()" not in other
 
 
-def test_xitu_core_uses_persistent_missing_daemon_and_gated_polling():
+def test_xitu_core_uses_persistent_worker_and_gated_polling():
     source = (LINUX_DIR / "XituCore.qml").read_text(encoding="utf-8")
 
-    prune_proc = _qml_block(source, "Process", "pruneProc")
-    assert '"run"' in prune_proc
-    assert '"missing-daemon"' in prune_proc
-    assert "stdinEnabled: true" in prune_proc
-    assert "takeOffPath" in prune_proc
-    assert "root.save()" in prune_proc
+    worker_proc = _qml_block(source, "Process", "workerProc")
+    assert '"worker"' in worker_proc
+    assert '"--watch"' in worker_proc
+    assert "stdinEnabled: true" in worker_proc
+    assert "handleWorkerLine" in worker_proc
 
     prune_timer = _qml_block(source, "Timer", "pruneTimer")
     assert "60000" in prune_timer
     assert "root.checkMissing()" in prune_timer
-    assert '"missing"' not in source
+    assert '"missing-daemon"' not in source
+
+
+def test_worker_subprocess_rpc_roundtrips(tmp_path):
+    lib = tmp_path / "library"
+    data = tmp_path / "data"
+    data.mkdir()
+    lib.mkdir()
+    (data / "settings.json").write_text(json.dumps({"LibraryPath": str(lib)}), encoding="utf-8")
+    f1 = tmp_path / "a.png"
+    f2 = tmp_path / "b.png"
+    f1.write_bytes(b"1")
+    f2.write_bytes(b"2")
+
+    env = dict(os.environ)
+    env["XITU_DATA_DIR"] = str(data)
+    proc = subprocess.Popen(
+        [sys.executable, str(HELPER_SCRIPT), "worker"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        def call(req_id, cmd, args=None):
+            proc.stdin.write(json.dumps({"id": req_id, "cmd": cmd, "args": args or {}}) + "\n")
+            proc.stdin.flush()
+            return json.loads(proc.stdout.readline())
+
+        assert call(1, "save-state", {"paths": [str(f1), str(f2)]})["ok"] is True
+        assert call(2, "load-state")["result"] == [str(f1), str(f2)]
+        assert call(3, "missing", {"paths": [str(f1), str(f2)]})["result"] == []
+        f2.unlink()
+        assert call(4, "missing", {"paths": [str(f1), str(f2)]})["result"] == [str(f2)]
+        ti = call(5, "theme-init")
+        assert ti["ok"] is True and ti["result"]["current"]["id"] == "polaroid-blue"
+        assert any(o["id"] == "red-rope" for o in ti["result"]["options"])
+        ss = call(6, "settings-set", {"key": "RetentionDays", "value": 90})
+        assert ss["ok"] is True and ss["result"]["value"] == 90
+        sg = call(7, "settings-get")
+        assert sg["ok"] is True and sg["result"]["retentionDays"] == 90 and "themes" not in sg["result"]
+        sc = call(8, "scan")
+        assert sc["ok"] is True and sc["result"]["items"] == []
+
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="requires node")
 def test_missing_races_and_daemon_recovery():
-    """Run the actual QML handlers with deterministic process and timer doubles."""
+    """Run the actual QML worker RPC handlers with deterministic process and timer doubles."""
     source = (LINUX_DIR / "XituCore.qml").read_text(encoding="utf-8")
-    proc = _qml_block(source, "Process", "pruneProc")
+    proc = _qml_block(source, "Process", "workerProc")
     timeout = _qml_block(source, "Timer", "pruneTimeout")
-    restart = _qml_block(source, "Timer", "restartPrune")
+    restart = _qml_block(source, "Timer", "restartWorker")
     assert "interval: 15000" in timeout
-    assert "pruneProc.running = true" in restart
+    assert "workerProc.running = true" in restart
 
     def body(text, marker):
         return _body(text, text.index(marker))
 
     handlers = {
+        "rpc(cmd, args, onOk, onErr)": body(source, "    function rpc("),
+        "flushWorkerQueue()": body(source, "    function flushWorkerQueue("),
+        "handleWorkerLine(line)": body(source, "    function handleWorkerLine("),
         "checkMissing()": body(source, "    function checkMissing("),
         "setFavorites(pairs)": body(source, "    function setFavorites("),
-        "read(line)": body(proc, "            onRead:"),
         "started()": body(proc, "        onStarted:"),
         "exited(exitCode, exitStatus)": body(proc, "        onExited:"),
         "expire()": body(timeout, "        onTriggered:"),
@@ -219,47 +271,52 @@ const assert = require('node:assert/strict');
 const root = globalThis;
 const sent = [], removed = [], delays = [], signals = [], logs = [];
 const livePaths = () => ['a', 'b'];
-const favJob = { createObject() {} };
-const pruneProc = {running:true, write: s => sent.push(JSON.parse(s)), signal: n => signals.push(n)};
+const workerProc = {running:true, write: s => sent.push(JSON.parse(s)), signal: n => signals.push(n)};
 const pruneTimeout = {restart(){this.running=true}, stop(){this.running=false}};
-const restartPrune = {restart(){this.running=true; delays.push(this.interval)}};
-Object.assign(root, {restored:true, version:1, pruneReady:true, prunePending:false,
-    pruneQueued:false, pruneDelay:1000, movingPaths:[], checkMissing,
-    log:s=>logs.push(s), save(){}, takeOffPath:p=>removed.push(p)});
+const restartWorker = {restart(){this.running=true; delays.push(this.interval)}};
+Object.assign(root, {restored:true, restoreInFlight:false, depsChecked:true, version:1,
+    workerReady:true, workerDelay:1000, rpcSeq:0, pendingRpc:{}, workerQueue:[],
+    prunePending:false, pruneQueued:false, pruneVersion:-1, movingPaths:[],
+    pendingSavePaths:null, saveInFlight:false, sweepInFlight:false, libRootInFlight:false,
+    rpc, flushWorkerQueue, handleWorkerLine, checkMissing, flushSave(){},
+    log:s=>logs.push(s), save(){}, takeOffPath:p=>removed.push(p), hang(){}, relocate(){return false}});
+
 checkMissing();
+const id1 = sent.at(-1).id;
+assert.deepEqual(sent.at(-1).args.paths, ['a', 'b']);
 setFavorites([{path:'a',want:true}]);
-assert.equal(pruneQueued,false);
-read('["a"]');
-assert.deepEqual(removed,[]);
+assert.equal(pruneQueued, false);
+handleWorkerLine(JSON.stringify({id: id1, ok: true, result: ['a']}));
+assert.deepEqual(removed, []);
 checkMissing();
-assert.deepEqual(sent.at(-1),['b']);
+const id2 = sent.at(-1).id;
+assert.deepEqual(sent.at(-1).args.paths, ['b']);
 root.version++; // Same path re-hung while the check was in flight.
-read('["b"]');
-assert.deepEqual(removed,[]);
-assert.equal(sent.length,3);
+handleWorkerLine(JSON.stringify({id: id2, ok: true, result: ['b']}));
+assert.deepEqual(removed, []);
+assert.equal(sent.at(-1).cmd, 'missing');
 assert.ok(pruneTimeout.running);
 expire();
-assert.deepEqual(signals,[9]);
-read('["b"]'); // Late output before process exit.
-assert.deepEqual(removed,[]);
-for (let i=0;i<8;i++) {
-    pruneProc.running=false;
-    exited(1,1);
+assert.deepEqual(signals, [9]);
+handleWorkerLine(JSON.stringify({id: sent.at(-1).id, ok: true, result: ['b']})); // Late output before exit.
+assert.deepEqual(removed, []);
+for (let i=0; i<8; i++) {
+    workerProc.running = false;
+    exited(1, 1);
     assert.ok(pruneQueued);
     if (i === 0) checkMissing();
-    assert.equal(pruneProc.running,false);
-    restartPrune.running=false;
-    pruneProc.running=true;
+    assert.equal(workerProc.running, false);
+    restartWorker.running = false;
+    workerProc.running = true;
     started();
-    assert.equal(sent.length,4+i);
     assert.ok(prunePending);
 }
-assert.deepEqual(delays,[1000,2000,4000,8000,16000,32000,60000,60000]);
-assert.ok(logs.length>=9);
-read('["b"]');
-assert.deepEqual(removed,['b']);
-assert.equal(pruneDelay,1000);
-assert.equal(pruneTimeout.running,false);
+assert.deepEqual(delays, [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]);
+assert.ok(logs.length >= 9);
+handleWorkerLine(JSON.stringify({id: sent.at(-1).id, ok: true, result: ['b']}));
+assert.deepEqual(removed, ['b']);
+assert.equal(workerDelay, 1000);
+assert.equal(pruneTimeout.running, false);
 """
     subprocess.run(["node", "-"], input=script, text=True, check=True)
 
@@ -268,34 +325,33 @@ assert.equal(pruneTimeout.running,false);
 def test_batch_jobs_protect_paths_and_save_once():
     source = (LINUX_DIR / "XituCore.qml").read_text(encoding="utf-8")
     script = ""
-    for name in ("setFavorites", "relocate", "takeOffPath"):
+    for name in ("setFavorites", "trashOwned", "relocate", "takeOffPath"):
         start = source.index("function " + name + "(")
         script += source[start:source.index("{", start)] + _body(source, start) + "\n"
-    for job in ("favJob", "trashJob"):
-        block = _qml_block(source, "Component", job)
-        script += f"function {job}Done(text) " + _body(block, block.index("onStreamFinished:")) + "\n"
     script += """
 const assert = require('node:assert/strict');
-const root = globalThis, favProc = {}, saves = [];
+const root = globalThis, saves = [], calls = [];
 const rows = [{path:'a'}, {path:'b'}];
-const favJob = {createObject(_, props){Object.assign(favProc, props)}};
 const lineModel = {count:2, get:i=>rows[i], setProperty(i,k,v){
     assert.deepEqual(movingPaths,['a','b']);
     rows[i][k]=v;
 }};
 function takeOff(i){rows[i].gone=true}
+function rpc(cmd, args, onOk, onErr){ calls.push({cmd, args, onOk, onErr}); }
 Object.assign(root, {movingPaths:[], version:0, libraryTick:0, restored:true,
-    relocate, takeOffPath, save(){saves.push(rows.filter(r=>!r.gone).map(r=>r.path))}});
+    rpc, relocate, takeOffPath, log(){}, save(){saves.push(rows.filter(r=>!r.gone).map(r=>r.path))}});
 setFavorites(rows.map(r=>({path:r.path,want:true})));
 assert.deepEqual(movingPaths,['a','b']);
-favJobDone('[{"old":"a","new":"x","ok":true},{"old":"b","new":"y","ok":true}]');
+calls.at(-1).onOk([{old:'a',new:'x',ok:true},{old:'b',new:'y',ok:true}]);
 assert.deepEqual(movingPaths,[]);
 assert.deepEqual(saves,[['x','y']]);
 assert.deepEqual([version,libraryTick],[1,1]);
-trashJobDone('[{"path":"x","ok":true},{"path":"y","ok":true}]');
+trashOwned(['x','y']);
+calls.at(-1).onOk([{path:'x',ok:true},{path:'y',ok:true}]);
 assert.deepEqual(saves,[['x','y'],[]]);
 assert.deepEqual([version,libraryTick],[2,2]);
-trashJobDone('[{"path":"x","ok":true}]');
+trashOwned(['x']);
+calls.at(-1).onOk([{path:'x',ok:true}]);
 assert.deepEqual([version,libraryTick,saves.length],[2,3,2]);
 """
     subprocess.run(["node", "-"], input=script, text=True, check=True)

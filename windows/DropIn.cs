@@ -5,7 +5,6 @@ using System.Runtime.InteropServices;
 using ComTypes = System.Runtime.InteropServices.ComTypes;
 using System.Text;
 using System.Windows;
-using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
 namespace Clothesline;
@@ -107,7 +106,7 @@ internal static class DropIn
             Log.Info("拖入虚拟文件 " + name);
             var content = ReadFileContentsAt(data, 0);
             if (content == null || content.Length == 0) return null;
-            return Normalize(content);
+            return Library.PrepareImage(content, needPixelDigest: false).Png;
         }
         catch (Exception ex)
         {
@@ -178,52 +177,9 @@ internal static class DropIn
     {
         try
         {
-            if (data.GetData(DataFormats.Bitmap) is BitmapSource bitmap) return Encode(bitmap);
+            if (data.GetData(DataFormats.Bitmap) is BitmapSource bitmap) return Library.EncodePng(bitmap);
         }
         catch (Exception ex) { Log.Info("读取拖入位图失败: " + ex.Message); }
         return null;
-    }
-
-    /// 虚拟文件可能是 jpg/webp/gif，统一转成 png 再进图库。
-    private static byte[]? Normalize(byte[] bytes)
-    {
-        if (!ImageLimits.IsValidByteCount(bytes.Length))
-        {
-            Log.Info($"跳过过大的拖入图片（{bytes.Length} 字节）");
-            return null;
-        }
-        if (ImageLimits.TryReadPngDimensions(bytes, out var pngWidth, out var pngHeight)
-            && !ImageLimits.IsValidDimensions(pngWidth, pngHeight))
-        {
-            Log.Info($"跳过尺寸超限的拖入 PNG（{pngWidth}x{pngHeight}）");
-            return null;
-        }
-        using var stream = new MemoryStream(bytes, writable: false);
-        var probe = BitmapDecoder.Create(
-            stream,
-            BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,
-            BitmapCacheOption.None);
-        if (probe.Frames.Count == 0) return null;
-        var meta = probe.Frames[0];
-        if (!ImageLimits.IsValidDimensions(meta.PixelWidth, meta.PixelHeight))
-        {
-            Log.Info($"跳过尺寸超限的拖入图片（{meta.PixelWidth}x{meta.PixelHeight}）");
-            return null;
-        }
-        stream.Position = 0;
-        var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad);
-        return decoder.Frames.Count == 0 ? null : Encode(decoder.Frames[0]);
-    }
-
-    private static byte[] Encode(BitmapSource source)
-    {
-        ImageLimits.EnsureValidDimensions(source.PixelWidth, source.PixelHeight);
-        if (source.Format != PixelFormats.Bgra32 && source.Format != PixelFormats.Pbgra32 && source.Format != PixelFormats.Bgr32)
-            source = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
-        var encoder = new PngBitmapEncoder();
-        encoder.Frames.Add(BitmapFrame.Create(source));
-        using var output = new MemoryStream();
-        encoder.Save(output);
-        return output.ToArray();
     }
 }

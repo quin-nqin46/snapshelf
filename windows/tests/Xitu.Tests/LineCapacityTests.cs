@@ -28,4 +28,20 @@ public class LineCapacityTests
     {
         Assert.Equal(LineCapacity.MaxItemsCap, LineCapacity.ForScreens(Array.Empty<double>()));
     }
+
+    [Fact]
+    public void RestoreStopsAtCapacityAndPreservesOriginalIndices()
+    {
+        var attempts = new List<int>();
+        string? Load(string path, int index)
+        {
+            attempts.Add(index);
+            return path == "missing" ? null : path;
+        }
+
+        string[] paths = ["old", "middle", "missing", "new"];
+        Assert.Empty(LineCapacity.Restore<string>(paths, 0, Load));
+        Assert.Equal(new[] { "middle", "new" }, LineCapacity.Restore<string>(paths, 2, Load).ToArray());
+        Assert.Equal(new[] { 3, 2, 1 }, attempts.ToArray());
+    }
 }

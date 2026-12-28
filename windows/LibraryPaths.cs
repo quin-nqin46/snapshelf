@@ -81,8 +81,7 @@ internal static class LibraryPaths
         try
         {
             if (!NamePattern.IsMatch(Path.GetFileName(path))) return false;
-            return getAttributes(path) is FileAttributes attributes
-                && (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
+            return getAttributes(path) is FileAttributes attributes && IsRegularFile(attributes);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
@@ -90,10 +89,17 @@ internal static class LibraryPaths
         }
     }
 
-    public static IEnumerable<string> OwnedFiles(string root) => OwnedFiles(root, TryAttributes);
+    private static bool IsRegularFile(FileAttributes attributes) =>
+        (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
 
-    internal static IEnumerable<string> OwnedFiles(string root, Func<string, FileAttributes?> getAttributes)
+    public static IEnumerable<string> OwnedFiles(string root) => OwnedFileInfos(root).Select(file => file.FullName);
+
+    internal static IEnumerable<string> OwnedFiles(string root, Func<string, FileAttributes?> getAttributes) =>
+        OwnedFileInfos(root, getAttributes).Select(file => file.FullName);
+
+    internal static IEnumerable<FileInfo> OwnedFileInfos(string root, Func<string, FileAttributes?>? inspect = null)
     {
+        Func<string, FileAttributes?> getAttributes = inspect ?? TryAttributes;
         if (!Directory.Exists(root)) yield break;
         IEnumerable<string> dirs;
         try
@@ -106,18 +112,33 @@ internal static class LibraryPaths
         foreach (var dir in dirs)
         {
             if (!IsLibraryFolder(Path.GetFileName(dir))) continue;
-            IEnumerable<string> files;
+            IEnumerator<FileInfo> files;
             try
             {
                 if (getAttributes(dir) is not FileAttributes dirAttrs
                     || (dirAttrs & FileAttributes.Directory) == 0
                     || (dirAttrs & FileAttributes.ReparsePoint) != 0)
                     continue;
-                files = Directory.GetFiles(dir, "*.png");
+                files = new DirectoryInfo(dir).EnumerateFiles("*.png").GetEnumerator();
             }
             catch { continue; }
-            foreach (var file in files)
-                if (IsOwnedLeaf(file, getAttributes)) yield return file;
+            using (files)
+            {
+                while (true)
+                {
+                    FileInfo file;
+                    try
+                    {
+                        if (!files.MoveNext()) break;
+                        file = files.Current;
+                        if (inspect != null ? !IsOwnedLeaf(file.FullName, inspect)
+                            : !NamePattern.IsMatch(file.Name) || !IsRegularFile(file.Attributes))
+                            continue;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { break; }
+                    yield return file;
+                }
+            }
         }
     }
 
